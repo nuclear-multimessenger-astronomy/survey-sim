@@ -39,15 +39,20 @@ fn band_wavelength_angstrom(band: &str) -> Option<f64> {
 /// Fraction of peak flux at explosion when a Bazin instance gives no explicit `t0`.
 pub const BAZIN_ONSET_FRACTION: f64 = 0.01;
 
-/// Unit-scale Bazin shape g(x) = exp(-x) / (1 + exp(-x / rho)), with x = (t - t0) / tau_fall and
-/// rho = tau_rise / tau_fall.
-fn bazin_shape(x: f64, rho: f64) -> f64 {
-    if x < 0.0 {
-        // same function, rearranged so neither exponential overflows far before the peak
-        (x * (1.0 / rho - 1.0)).exp() / ((x / rho).exp() + 1.0)
-    } else {
-        (-x).exp() / (1.0 + (-x / rho).exp())
-    }
+/// Natural log of the unit-scale Bazin shape g(x) = exp(-x) / (1 + exp(-x / rho)), with
+/// x = (t - t0) / tau_fall and rho = tau_rise / tau_fall. Working in ln g keeps every term finite
+/// far from the peak, and ln g is concave (minus x minus a softplus), which the solvers rely on.
+fn bazin_ln_shape(x: f64, rho: f64) -> f64 {
+    let u = -x / rho;
+    let softplus = if u > 0.0 { u + (-u).exp().ln_1p() } else { u.exp().ln_1p() };
+    -x - softplus
+}
+
+/// d/dx of `bazin_ln_shape`: -1 + sigmoid(-x / rho) / rho.
+fn bazin_ln_shape_slope(x: f64, rho: f64) -> f64 {
+    let u = -x / rho;
+    let sigmoid = if u >= 0.0 { 1.0 / (1.0 + (-u).exp()) } else { u.exp() / (1.0 + u.exp()) };
+    -1.0 + sigmoid / rho
 }
 
 /// Peak position of the unit-scale shape; it has a maximum only for 0 < rho < 1.
@@ -56,25 +61,33 @@ fn bazin_shape_peak(rho: f64) -> f64 {
 }
 
 /// Where the unit-scale shape crosses `frac` of its peak, on the rising (`rising = true`) or
-/// falling side. Bisection; the shape is monotone on each side of the peak.
+/// falling side. Newton's method on h(x) = ln g(x) - ln(frac g_peak), started outside the
+/// crossing (h < 0): because h is concave, each tangent step lands between the current point and
+/// the root, so the iteration converges monotonically without a bracket. It takes a few to ~15
+/// steps, against ~200 for bisection.
 fn bazin_shape_crossing(rho: f64, frac: f64, rising: bool) -> f64 {
     let x_pk = bazin_shape_peak(rho);
-    let target = frac * bazin_shape(x_pk, rho);
+    let target = bazin_ln_shape(x_pk, rho) + frac.ln();
     let dir = if rising { -1.0 } else { 1.0 };
     let mut step = 1.0;
-    while bazin_shape(x_pk + dir * step, rho) > target && step < 1e6 {
+    while bazin_ln_shape(x_pk + dir * step, rho) > target && step < 1e6 {
         step *= 2.0;
     }
-    let (mut near, mut far) = (x_pk, x_pk + dir * step);
-    for _ in 0..200 {
-        let mid = 0.5 * (near + far);
-        if bazin_shape(mid, rho) > target {
-            near = mid;
-        } else {
-            far = mid;
+    let mut x = x_pk + dir * step;
+    for _ in 0..100 {
+        let dx = (bazin_ln_shape(x, rho) - target) / bazin_ln_shape_slope(x, rho);
+        x -= dx;
+        if !(dx.abs() > 1e-12 * (1.0 + x.abs())) {
+            break;
         }
     }
-    0.5 * (near + far)
+    x
+}
+
+/// Fade-to-rise ratio of the half-light times of the unit-scale shape.
+fn bazin_half_time_ratio(rho: f64) -> f64 {
+    let x_pk = bazin_shape_peak(rho);
+    (bazin_shape_crossing(rho, 0.5, false) - x_pk) / (x_pk - bazin_shape_crossing(rho, 0.5, true))
 }
 
 /// Bazin e-folding times (tau_rise, tau_fall) whose light curve has the given rest-frame
@@ -84,24 +97,49 @@ fn bazin_shape_crossing(rho: f64, frac: f64, rising: bool) -> f64 {
 /// the sigmoid rise and the exponential fall overlap around the peak.
 ///
 /// Any ratio t_half_fade / t_half_rise is reachable: the ratio falls monotonically from infinity
-/// to 0 as rho = tau_rise / tau_fall goes from 0 to 1.
+/// to 0 as rho = tau_rise / tau_fall goes from 0 to 1. The ratio is solved for in log rho by the
+/// Illinois variant of regula falsi (bracketed, superlinear), so a conversion costs a few
+/// microseconds; population generators call this once per instance.
 pub fn bazin_taus_from_half_times(t_half_rise: f64, t_half_fade: f64) -> (f64, f64) {
-    let target = t_half_fade / t_half_rise;
-    let ratio = |rho: f64| {
-        let x_pk = bazin_shape_peak(rho);
-        (bazin_shape_crossing(rho, 0.5, false) - x_pk) / (x_pk - bazin_shape_crossing(rho, 0.5, true))
-    };
-    // bisection in log(rho) on the monotone ratio
-    let (mut lo, mut hi) = ((1e-6f64).ln(), (1.0f64 - 1e-6).ln());
-    for _ in 0..100 {
-        let mid = 0.5 * (lo + hi);
-        if ratio(mid.exp()) > target {
-            lo = mid;
-        } else {
-            hi = mid;
+    let ln_target = (t_half_fade / t_half_rise).ln();
+    let f = |u: f64| bazin_half_time_ratio(u.exp()).ln() - ln_target; // decreasing in u = ln rho
+    let (mut a, mut b) = ((1e-6f64).ln(), (1.0f64 - 1e-6).ln());
+    let (mut fa, mut fb) = (f(a), f(b));
+    let u = if fa <= 0.0 {
+        a // ratio beyond the reachable range: the closest end
+    } else if fb >= 0.0 {
+        b
+    } else {
+        let mut side = 0;
+        let mut c = b;
+        for _ in 0..200 {
+            c = (a * fb - b * fa) / (fb - fa);
+            let fc = f(c);
+            if fc == 0.0 || (b - a).abs() < 1e-13 {
+                break;
+            }
+            if fc.signum() == fb.signum() {
+                b = c;
+                fb = fc;
+                if side == -1 {
+                    fa *= 0.5;
+                }
+                side = -1;
+            } else {
+                a = c;
+                fa = fc;
+                if side == 1 {
+                    fb *= 0.5;
+                }
+                side = 1;
+            }
+            if fc.abs() < 1e-13 {
+                break;
+            }
         }
-    }
-    let rho = (0.5 * (lo + hi)).exp();
+        c
+    };
+    let rho = u.exp();
     let fade_unit = bazin_shape_crossing(rho, 0.5, false) - bazin_shape_peak(rho);
     let tau_fall = t_half_fade / fade_unit;
     (rho * tau_fall, tau_fall)
@@ -553,6 +591,24 @@ mod bazin_tests {
         let k_r = (0..k_pk).rev().find(|&k| m[k] > half).unwrap_or(0);
         let k_f = (k_pk..m.len()).find(|&k| m[k] > half).unwrap_or(m.len() - 1);
         (m_pk, k_pk, t[k_pk] - t[k_r], t[k_f] - t[k_pk])
+    }
+
+    /// Cost of the per-instance conversions (run with `--ignored --nocapture`): population
+    /// generation calls `bazin_taus_from_half_times` once per instance and every evaluation calls
+    /// `bazin_t0_for_onset`, so both must stay at the microsecond level.
+    #[test]
+    #[ignore]
+    fn bazin_conversion_timing() {
+        let n = 20_000;
+        let t = std::time::Instant::now();
+        let mut acc = 0.0;
+        for k in 0..n {
+            let tr = 0.3 + 5.7 * (k as f64 / n as f64);
+            let (a, b) = bazin_taus_from_half_times(tr, 1.0 + 14.0 * ((k * 7919 % n) as f64 / n as f64));
+            acc += a + b + bazin_t0_for_onset(a, b, BAZIN_ONSET_FRACTION);
+        }
+        let us = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+        println!("taus + t0: {us:.2} us per instance ({acc:.1})");
     }
 
     #[test]
