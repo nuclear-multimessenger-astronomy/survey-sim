@@ -5,6 +5,7 @@ use crate::types::{Cosmology, SkyCoord, TransientInstance, TransientType};
 
 use super::distributions::{self, *};
 use super::PopulationGenerator;
+use crate::lightcurve::parametric::bazin_taus_from_half_times;
 
 /// Kilonova population generator.
 pub struct KilonovaPopulation {
@@ -871,8 +872,9 @@ impl PopulationGenerator for TdePopulation {
 /// Parameters drawn from Ho et al. (2021, arXiv:2105.08811) Table 10:
 /// 38 FBOTs from ZTF Phase I (March 2018 – October 2020).
 ///
-/// Uses the Bazin model: F(t) = A × exp(-(t-t0)/tfall) / (1 + exp(-(t-t0)/trise)) + c
-/// with timescales drawn from the observed sample distributions.
+/// Uses the Bazin model: F(t) = A × exp(-(t-t0)/tfall) / (1 + exp(-(t-t0)/trise)), normalized to
+/// peak at `peak_abs_mag`, with half-light rise and fade times drawn from the observed sample
+/// distributions and converted exactly to the e-folding times `trise`, `tfall`.
 pub struct FbotPopulation {
     /// Volumetric rate in Gpc^-3 yr^-1.
     pub rate: f64,
@@ -912,22 +914,17 @@ impl PopulationGenerator for FbotPopulation {
 
             let mut params = HashMap::new();
 
-            // Bazin model params: [A, t0, tfall, trise, c]
-            // A=1.0 (normalized), t0=0.0 (peak offset), c=0.0 (baseline).
-            params.insert("A".to_string(), 1.0);
-            params.insert("t0".to_string(), 0.0);
-            params.insert("c".to_string(), 0.0);
-
-            // Rise time: Ho+2021 Table 10 t_1/2,rise ~ 0.5–4.6 days (g-band).
-            // Median ~2.5 days. Bazin trise is an e-folding time, roughly
-            // trise ~ t_1/2,rise / ln(2) ≈ t_1/2,rise / 0.69.
+            // Rest-frame half-light times (Ho+2021 Table 10, g band): rise ~0.5-4.6 d
+            // (median ~2.5 d), fade ~1.5-8 d (median ~5.5 d). They are converted exactly to Bazin
+            // e-folding times; t0 is left to ParametricModel, which places the explosion where the
+            // flux is 1% of peak, and the light curve is normalized to peak at `peak_abs_mag`.
             let t_half_rise = sample_gaussian_clamped(2.5, 1.2, 0.3, 6.0, rng);
-            params.insert("trise".to_string(), t_half_rise / 0.693);
-
-            // Fade time: Ho+2021 Table 10 t_1/2,fade ~ 1.5–8 days (g-band).
-            // Median ~5.5 days. Bazin tfall ~ t_1/2,fade / ln(2).
             let t_half_fade = sample_gaussian_clamped(5.5, 2.0, 1.0, 15.0, rng);
-            params.insert("tfall".to_string(), t_half_fade / 0.693);
+            let (tau_rise, tau_fall) = bazin_taus_from_half_times(t_half_rise, t_half_fade);
+            params.insert("t_half_rise".to_string(), t_half_rise);
+            params.insert("t_half_fade".to_string(), t_half_fade);
+            params.insert("trise".to_string(), tau_rise);
+            params.insert("tfall".to_string(), tau_fall);
 
             instances.push(TransientInstance {
                 coord: SkyCoord::new(ra, dec),
@@ -1072,6 +1069,24 @@ impl PopulationGenerator for ShockedCocoonPopulation {
             params.insert("shocked_fraction".to_string(), sample_gaussian_clamped(0.15, 0.05, 0.05, 0.30, rng));
             params.insert("cos_theta_cocoon".to_string(), sample_gaussian_clamped(0.85, 0.08, 0.70, 0.98, rng));
             params.insert("log10_kappa".to_string(), sample_gaussian_clamped(-0.47, 0.15, -1.0, 0.5, rng));
+
+            // Light-curve timescales for the Bazin shape (ParametricModel's default for this
+            // type). No parametric model reads the physical keys above, so derive the photon
+            // diffusion time of the cocoon ejecta from them, t_d = sqrt(kappa M / (4 pi c v))
+            // (Piro & Kollmeier 2018), and set the half-light times to 0.5 t_d (rise) and t_d
+            // (fade): a fast, cooling-envelope-like transient peaking within about a day.
+            let t_diff_days = {
+                let m_g = 10f64.powf(params["log10_mej"]) * 1.989e33;
+                let v_cms = 10f64.powf(params["log10_vej"]) * 2.998e10;
+                let kappa = 10f64.powf(params["log10_kappa"]);
+                (kappa * m_g / (4.0 * std::f64::consts::PI * 2.998e10 * v_cms)).sqrt() / 86400.0
+            }
+            .clamp(0.05, 10.0);
+            let (tau_rise, tau_fall) = bazin_taus_from_half_times(0.5 * t_diff_days, t_diff_days);
+            params.insert("t_half_rise".to_string(), 0.5 * t_diff_days);
+            params.insert("t_half_fade".to_string(), t_diff_days);
+            params.insert("trise".to_string(), tau_rise);
+            params.insert("tfall".to_string(), tau_fall);
 
             instances.push(TransientInstance {
                 coord: SkyCoord::new(ra, dec),
