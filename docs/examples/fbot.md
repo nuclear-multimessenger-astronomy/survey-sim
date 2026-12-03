@@ -4,6 +4,14 @@ This page summarizes FBOT detection simulations for both **ZTF** and **Rubin LSS
 
 ## Summary of results
 
+!!! warning "Results below predate the Bazin parameter-mapping fix"
+    The numbers on this page (and the FBOT and shocked-cocoon rows in the kilonova-imposter example)
+    were produced while `ParametricModel` passed Bazin parameters to lightcurve-fitting in the wrong
+    order and in linear rather than natural-log units. Those light curves peaked 9 to 33 mag brighter
+    than `peak_abs_mag` and faded with a fixed one-day e-folding time, so the efficiencies and yields
+    here are not valid and need to be regenerated.
+
+
 | Survey | Duration | z_max | Injections | Efficiency | Expected | Observed |
 |--------|----------|-------|-----------|------------|----------|----------|
 | **ZTF** (Ho+2021 validation) | 2.67 yr | 0.3 | 100K | 4.2% | 38.1 | 38 |
@@ -25,7 +33,7 @@ We use the **Bazin model** (Bazin et al. 2009), a simple analytical rise/fall pr
 
 $$F(t) = A \cdot \frac{e^{-(t-t_0)/\tau_\mathrm{fall}}}{1 + e^{-(t-t_0)/\tau_\mathrm{rise}}} + c$$
 
-This is a built-in Rust model evaluated via `ParametricModel()` — no Python callback or GPU required.
+This is a built-in Rust model evaluated via `ParametricModel()` — no Python callback or GPU required. The light curve is normalised so that its maximum is exactly `peak_abs_mag`, and $t_0$ is placed so the flux at explosion is 1% of peak (5 mag below).
 
 ### Timescale parameters
 
@@ -36,7 +44,7 @@ Drawn from distributions calibrated to the Ho et al. (2021) Table 10 sample (g-b
 | $t_{1/2,\mathrm{rise}}$ | $\mathcal{N}(2.5, 1.2)$, clamp [0.3, 6.0] days | 0.5–4.6 days |
 | $t_{1/2,\mathrm{fade}}$ | $\mathcal{N}(5.5, 2.0)$, clamp [1.0, 15.0] days | 1.5–8.0 days |
 
-The Bazin e-folding times are related to observed half-light times by $\tau \approx t_{1/2} / \ln 2$.
+The drawn half-light times are stored as `t_half_rise` and `t_half_fade` and converted to Bazin $\tau_\mathrm{rise}$, $\tau_\mathrm{fall}$ exactly (`bazin_taus_from_half_times`), so the simulated light curve reproduces both half-times. The common shortcut $\tau \approx t_{1/2}/\ln 2$ is only valid for $\tau_\mathrm{rise} \ll \tau_\mathrm{fall}$; for Ho+2021-like ratios it gives light curves 2 to 4 times slower than intended.
 
 ### Peak magnitudes
 
