@@ -1,0 +1,12 @@
+.git
+.github
+.venv
+target
+docs
+site
+__pycache__
+*.pyc
+*.db
+*.h5
+*.hdf5
+*.parquet
