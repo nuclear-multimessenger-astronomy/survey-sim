@@ -12,13 +12,14 @@ RUN apt-get update \
         curl \
         git \
         libhdf5-dev \
+        patchelf \
         pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
     | sh -s -- -y --profile minimal --default-toolchain stable
 
-RUN pip install --no-cache-dir "maturin>=1.0,<2.0"
+RUN pip install --no-cache-dir "maturin[patchelf]>=1.0,<2.0"
 
 WORKDIR /build
 COPY Cargo.toml Cargo.lock config.defaults.yaml ./
@@ -27,7 +28,7 @@ COPY python ./python
 COPY scripts ./scripts
 
 RUN cd /build/python \
-    && maturin build --release --interpreter python3 --out /wheels
+    && maturin build --release --compatibility linux --interpreter python3 --out /wheels
 
 FROM python:3.11-slim-bookworm AS runtime
 
