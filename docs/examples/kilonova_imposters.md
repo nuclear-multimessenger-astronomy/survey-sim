@@ -6,6 +6,13 @@ This page outlines the **Kilonova Imposter & Detection Efficiency Analysis Frame
 
 ## Summary of Results
 
+!!! warning "Parametric rows predate the Bazin and Villar parameter-mapping fixes"
+    The FBOT and shocked-cocoon rows were produced while Bazin parameters reached lightcurve-fitting
+    in the wrong order and units, and the SN Iax and CSM rows while the Villar mapping ignored their
+    timescale keys (so they used the SN II plateau defaults, and up to a third of CSM curves crossed
+    zero flux). Rows computed with `ParametricModel` need to be regenerated; rows from the fiesta
+    models are unaffected by these fixes.
+
 In wide-field surveys (e.g. ZTF and Rubin LSST), rapid transients satisfying kilonova color and fade rate criteria contaminate candidate samples. The table below summarizes contamination and rate recovery metrics for a representative 3-year survey with LVK fiducial rates ($R_\mathrm{true} = 45.0\,\mathrm{Gpc}^{-3}\,\mathrm{yr}^{-1}$):
 
 | Population | Volumetric Rate | Expected Detections | Sample Share | Role |

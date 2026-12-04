@@ -5,7 +5,67 @@ use crate::types::{Cosmology, SkyCoord, TransientInstance, TransientType};
 
 use super::distributions::{self, *};
 use super::PopulationGenerator;
-use crate::lightcurve::parametric::bazin_taus_from_half_times;
+use crate::lightcurve::parametric::{
+    bazin_taus_from_half_times, piro2021_diffusion_time_days, piro2021_r_band_half_times,
+    villar_beta_capped, villar_tau_rise_for_peak_time,
+};
+
+/// Rest-frame LSST r light-curve shapes of SALT3 (Kenworthy et al. 2021; `salt3` in sncosmo,
+/// c = 0) on a grid in x1, fitted with lightcurve-fitting's Bazin and Villar shapes in log flux
+/// over the points above 2% of peak, phases -20 to +80 d from B maximum, with the template start
+/// taken as the explosion. Columns: x1, Bazin (trise, tfall), Villar (tau_rise, tau_fall, gamma);
+/// the Villar plateau slope fits to zero at every x1. The Villar fits are made by continuation in
+/// x1, so the parameters vary smoothly and can be interpolated. RMS residuals: Villar 0.07-0.18
+/// mag, Bazin 0.08-0.19 mag (largest at the x1 = -3 and +3 ends, where the secondary r-band
+/// maximum is strongest).
+const SALT3_R_SHAPES: [[f64; 6]; 13] = [
+    [-3.0, 2.002, 17.20, 1.846, 16.75, 10.77],
+    [-2.5, 2.151, 18.46, 2.048, 18.06, 10.52],
+    [-2.0, 2.278, 19.73, 2.209, 19.34, 10.53],
+    [-1.5, 2.383, 21.04, 2.318, 20.63, 10.79],
+    [-1.0, 2.508, 22.32, 2.427, 21.92, 11.01],
+    [-0.5, 2.532, 23.79, 2.415, 23.25, 11.79],
+    [0.0, 2.559, 25.28, 2.399, 24.60, 12.48],
+    [0.5, 2.543, 26.91, 2.338, 26.00, 13.30],
+    [1.0, 2.576, 28.46, 2.329, 27.41, 13.79],
+    [1.5, 2.492, 30.37, 2.208, 28.89, 14.70],
+    [2.0, 2.481, 32.13, 2.166, 30.39, 15.20],
+    [2.5, 2.334, 34.42, 2.012, 31.97, 16.10],
+    [3.0, 2.290, 36.42, 1.957, 33.57, 16.52],
+];
+
+/// SALT3 shape for stretch `x1` (linear interpolation, clamped to [-3, 3]):
+/// (Bazin trise, Bazin tfall, Villar tau_rise, Villar tau_fall, Villar gamma).
+fn salt3_r_shape(x1: f64) -> (f64, f64, f64, f64, f64) {
+    let x = x1.clamp(-3.0, 3.0);
+    let i = (((x + 3.0) / 0.5).floor() as usize).min(SALT3_R_SHAPES.len() - 2);
+    let (a, b) = (&SALT3_R_SHAPES[i], &SALT3_R_SHAPES[i + 1]);
+    let w = (x - a[0]) / (b[0] - a[0]);
+    let lerp = |k: usize| a[k] + w * (b[k] - a[k]);
+    (lerp(1), lerp(2), lerp(3), lerp(4), lerp(5))
+}
+
+/// Villar shapes of stripped-envelope SN templates (Vincenzi et al. 2019; `v19-*` in sncosmo),
+/// rest-frame LSST r, fitted as for `SALT3_R_SHAPES` with the template start (about 19.5 d
+/// before peak) taken as the explosion. Columns: beta, gamma, t0, tau_rise, tau_fall; RMS
+/// residuals 0.09-0.10 mag. Rows: SN 2007Y (Ib), SN 2008D (Ib), SN 2007gr (Ic).
+const IBC_V19_VILLAR: [[f64; 5]; 3] = [
+    [0.02382, 28.53, 10.16, 2.964, 64.37],
+    [0.02286, 32.40, 10.43, 5.095, 52.81],
+    [0.02334, 34.38, 9.195, 2.449, 57.27],
+];
+
+/// Stores the Villar keys `tau_rise`, `tau_fall`, `gamma`, `beta` for a population that quotes
+/// a rise time to peak (`t_rise`, explosion to peak), an exponential decline time (`t_fall`), a
+/// plateau duration and a plateau slope. The slope is capped as in `villar_beta_capped` and the
+/// sigmoid e-folding time is solved so the light curve peaks `t_rise` days after explosion.
+fn insert_villar_from_rise_time(params: &mut HashMap<String, f64>, t_rise: f64, t_fall: f64, gamma: f64, beta: f64) {
+    let beta = villar_beta_capped(beta, gamma);
+    params.insert("tau_rise".to_string(), villar_tau_rise_for_peak_time(t_rise, beta, gamma, t_fall));
+    params.insert("tau_fall".to_string(), t_fall);
+    params.insert("gamma".to_string(), gamma);
+    params.insert("beta".to_string(), beta);
+}
 
 /// Kilonova population generator.
 pub struct KilonovaPopulation {
@@ -352,8 +412,20 @@ impl PopulationGenerator for SupernovaIaPopulation {
 
             let mut params = HashMap::new();
             // Stretch and color (SALT2-like).
-            params.insert("x1".to_string(), sample_gaussian_clamped(0.0, 1.0, -3.0, 3.0, rng));
+            let x1 = sample_gaussian_clamped(0.0, 1.0, -3.0, 3.0, rng);
+            params.insert("x1".to_string(), x1);
             params.insert("c".to_string(), sample_gaussian_clamped(0.0, 0.1, -0.3, 0.3, rng));
+            // Light-curve shape for the stretch, for both ParametricModel shapes an SN Ia is
+            // evaluated with: Bazin (the default for this type) and Villar. Without these keys
+            // every SN Ia got the generic Bazin defaults, or the SN II plateau defaults under
+            // Villar. No t0 is stored, so each model starts at its onset convention.
+            let (trise, tfall, tau_rise, tau_fall, gamma) = salt3_r_shape(x1);
+            params.insert("trise".to_string(), trise);
+            params.insert("tfall".to_string(), tfall);
+            params.insert("tau_rise".to_string(), tau_rise);
+            params.insert("tau_fall".to_string(), tau_fall);
+            params.insert("gamma".to_string(), gamma);
+            params.insert("beta".to_string(), 0.0);
 
             instances.push(TransientInstance {
                 coord: SkyCoord::new(ra, dec),
@@ -492,7 +564,15 @@ impl PopulationGenerator for SupernovaIbcPopulation {
             let (ra, dec) = sample_isotropic_sky(rng);
             let t_exp = sample_explosion_time(self.mjd_min, self.mjd_max, rng);
 
-            let params = HashMap::new();
+            // Villar shape (ParametricModel's default for this type) of one of three
+            // stripped-envelope templates, chosen at random. Without these keys every SN Ibc got
+            // the SN II plateau defaults.
+            let row = &IBC_V19_VILLAR[((sample_uniform(0.0, 1.0, rng) * IBC_V19_VILLAR.len() as f64) as usize)
+                .min(IBC_V19_VILLAR.len() - 1)];
+            let mut params = HashMap::new();
+            for (key, value) in ["beta", "gamma", "t0", "tau_rise", "tau_fall"].iter().zip(row) {
+                params.insert(key.to_string(), *value);
+            }
 
             instances.push(TransientInstance {
                 coord: SkyCoord::new(ra, dec),
@@ -584,6 +664,23 @@ impl PopulationGenerator for SupernovaIIbPopulation {
                 "log10_Ee".to_string(),
                 sample_gaussian_clamped(51.0, 0.2, 50.5, 51.5, rng),
             );
+            // Light-curve timescales for the Bazin shape (ParametricModel's default for this
+            // type). No parametric model reads the physical keys above, so every SN IIb used to
+            // get the SN II plateau defaults (a 5 d rise, a 27 d plateau and a 34 d decline)
+            // instead of the 1-5 day shock-cooling peak this population describes. Take the
+            // Piro (2021) diffusion time of the envelope with fiesta's constants, and the r-band
+            // half-light times that fiesta's ShockCoolingModel gives for it.
+            let t_d = piro2021_diffusion_time_days(
+                10f64.powf(params["log10_Menv"]),
+                10f64.powf(params["log10_Ee"]),
+            );
+            let (t_half_rise, t_half_fade) = piro2021_r_band_half_times(t_d);
+            let (tau_rise, tau_fall) = bazin_taus_from_half_times(t_half_rise, t_half_fade);
+            params.insert("t_diff".to_string(), t_d);
+            params.insert("t_half_rise".to_string(), t_half_rise);
+            params.insert("t_half_fade".to_string(), t_half_fade);
+            params.insert("trise".to_string(), tau_rise);
+            params.insert("tfall".to_string(), tau_fall);
 
             instances.push(TransientInstance {
                 coord: SkyCoord::new(ra, dec),
@@ -1175,11 +1272,12 @@ impl PopulationGenerator for SupernovaIaxPopulation {
             params.insert("t_rise".to_string(), t_rise);
             params.insert("t_fall".to_string(), t_fall);
 
-            // Villar parameter equivalents for parametric fitting fallback
-            params.insert("t_rise".to_string(), t_rise);
-            params.insert("t_fall".to_string(), t_fall);
-            params.insert("beta".to_string(), sample_uniform(0.01, 0.04, rng));
-            params.insert("gamma".to_string(), sample_uniform(10.0, 25.0, rng));
+            // Villar shape (ParametricModel's default for this type). The Villar mapping reads
+            // tau_rise / tau_fall / gamma, so these used to be ignored apart from beta, and with
+            // the default 27 d plateau a beta above 0.037 per day drove the flux through zero.
+            let beta = sample_uniform(0.01, 0.04, rng);
+            let gamma = sample_uniform(10.0, 25.0, rng);
+            insert_villar_from_rise_time(&mut params, t_rise, t_fall, gamma, beta);
 
             instances.push(TransientInstance {
                 coord: SkyCoord::new(ra, dec),
@@ -1263,11 +1361,17 @@ impl PopulationGenerator for CsmInteractionPopulation {
             params.insert("log10_r0".to_string(), sample_gaussian_clamped(1.0, 0.3, 0.5, 1.8, rng));
             params.insert("log10_kappa".to_string(), sample_gaussian_clamped(-0.47, 0.1, -0.8, -0.2, rng));
 
-            // Villar parameter equivalents for parametric fitting fallback
-            params.insert("t_rise".to_string(), sample_uniform(2.0, 8.0, rng));
-            params.insert("t_fall".to_string(), sample_uniform(8.0, 25.0, rng));
-            params.insert("beta".to_string(), sample_uniform(0.01, 0.05, rng));
-            params.insert("gamma".to_string(), sample_uniform(5.0, 20.0, rng));
+            // Villar shape (ParametricModel's default for this type): rise time to peak,
+            // exponential decline time, plateau slope and duration. The Villar mapping reads
+            // tau_rise / tau_fall / gamma, so these used to be ignored apart from beta, and with
+            // the default 27 d plateau a beta above 0.037 per day drove the flux through zero.
+            let t_rise = sample_uniform(2.0, 8.0, rng);
+            let t_fall = sample_uniform(8.0, 25.0, rng);
+            let beta = sample_uniform(0.01, 0.05, rng);
+            let gamma = sample_uniform(5.0, 20.0, rng);
+            params.insert("t_rise".to_string(), t_rise);
+            params.insert("t_fall".to_string(), t_fall);
+            insert_villar_from_rise_time(&mut params, t_rise, t_fall, gamma, beta);
 
             instances.push(TransientInstance {
                 coord: SkyCoord::new(ra, dec),

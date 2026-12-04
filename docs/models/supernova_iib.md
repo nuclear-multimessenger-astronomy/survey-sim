@@ -35,7 +35,7 @@ pop = SupernovaIIbPopulation(
 
 Survey-sim supports two pathways for Type IIb shock-cooling light curves:
 
-1. **Rust Native (High-Throughput)**: Parametric model using `SviModelName::Villar` or fast analytical blackbody shock cooling for multithreaded Rayon execution.
+1. **Rust Native (High-Throughput)**: `ParametricModel()` evaluates a Bazin shape (the default for this type) whose timescales follow the Piro (2021) physics of each instance. The generator computes the envelope diffusion time $t_d$ from `log10_Menv` and `log10_Ee` with the constants of fiesta's `ShockCoolingModel` ($n = 10$, $\delta = 1.1$, $\kappa = 0.2\,\mathrm{cm^2\,g^{-1}}$), sets the r-band half-light times to $0.901\,t_d^{0.923}$ (rise) and $1.008\,t_d^{0.917}$ (fade), which reproduce fiesta's r-band light curves to 4-6% over this prior, and stores them as `t_half_rise`, `t_half_fade` with the Bazin `trise`, `tfall`. The parametric model is achromatic and peaks at `peak_abs_mag`; the fiesta model below gives colors and a physical peak luminosity. Calibration: `scripts/calibrate_parametric_shapes.py`.
 2. **FiestaEM Analytical Model**: `FiestaShockCoolingModel` wraps the JAX-differentiable `fiesta.models.analytical_models.ShockCoolingModel` (Piro 2021 piecewise solution) via `PythonCallbackModel`.
 
 ### Using FiestaShockCoolingModel
