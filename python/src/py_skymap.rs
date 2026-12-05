@@ -5,7 +5,7 @@ use survey_sim::skymap::Skymap;
 /// Python wrapper for a rasterized HEALPix skymap.
 #[pyclass(name = "Skymap")]
 pub struct PySkymap {
-    inner: Skymap,
+    pub(crate) inner: Skymap,
 }
 
 #[pymethods]

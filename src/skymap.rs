@@ -12,6 +12,8 @@ use rand::Rng;
 use rand_distr::{Distribution, Normal};
 use thiserror::Error;
 
+use crate::types::{Cosmology, SkyCoord, TransientInstance};
+
 /// Errors from skymap operations.
 #[derive(Error, Debug)]
 pub enum SkymapError {
@@ -145,6 +147,60 @@ impl Skymap {
     /// Get the pixel index for a given (ra, dec) in degrees.
     pub fn pixel_at(&self, ra_deg: f64, dec_deg: f64) -> usize {
         nested::hash(self.depth, ra_deg.to_radians(), dec_deg.to_radians()) as usize
+    }
+
+    pub fn place_instances(
+        &self,
+        instances: &mut [TransientInstance],
+        cosmology: &Cosmology,
+        rng: &mut (impl Rng + ?Sized),
+    ) {
+        let mut cdf = Vec::with_capacity(self.prob.len());
+        let mut total = 0.0;
+        for p in &self.prob {
+            if p.is_finite() && *p > 0.0 {
+                total += p;
+            }
+            cdf.push(total);
+        }
+        if total <= 0.0 {
+            return;
+        }
+        for inst in instances.iter_mut() {
+            let u = rng.random::<f64>() * total;
+            let ipix = cdf.partition_point(|c| *c <= u).min(cdf.len() - 1);
+            let (lon, lat) =
+                nested::sph_coo(self.depth, ipix as u64, rng.random::<f64>(), rng.random::<f64>());
+            inst.coord = SkyCoord::new(lon.to_degrees(), lat.to_degrees());
+            if let Some(d_l) = self.sample_distance(ipix, rng) {
+                inst.d_l = d_l;
+                inst.z = cosmology.redshift_from_distance(d_l);
+            }
+        }
+    }
+
+    fn sample_distance(&self, ipix: usize, rng: &mut (impl Rng + ?Sized)) -> Option<f64> {
+        let mu = *self.distmu.as_ref()?.get(ipix)?;
+        let sigma = *self.distsigma.as_ref()?.get(ipix)?;
+        if !(mu.is_finite() && sigma.is_finite() && sigma > 0.0) {
+            return None;
+        }
+        const N: usize = 512;
+        let step = (mu.max(0.0) + 6.0 * sigma) / N as f64;
+        let mut cdf = Vec::with_capacity(N);
+        let mut total = 0.0;
+        for k in 0..N {
+            let d = (k as f64 + 0.5) * step;
+            let x = (d - mu) / sigma;
+            total += d * d * (-0.5 * x * x).exp();
+            cdf.push(total);
+        }
+        if !(total > 0.0) {
+            return None;
+        }
+        let u = rng.random::<f64>() * total;
+        let k = cdf.partition_point(|c| *c <= u).min(N - 1);
+        Some((k as f64 + rng.random::<f64>()) * step)
     }
 
     /// Compute the 90% credible area in square degrees.
