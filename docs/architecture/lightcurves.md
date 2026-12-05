@@ -24,12 +24,25 @@ Models receive a `TransientInstance` (redshift, distance, sky position, explosio
 The `ParametricModel` wraps the `lightcurve-fitting` crate's analytic templates:
 
 1. Convert observer-frame MJD to rest-frame days since explosion
-2. Evaluate normalized flux via `eval_model_flux()` (peak ~ 1)
+2. Evaluate flux via `eval_model_flux()`; Bazin and Villar curves are divided by their peak, so `peak_abs_mag` is the actual peak magnitude
 3. Convert to absolute magnitude using `peak_abs_mag`
 4. Apply distance modulus, K-correction, and extinction
 5. Add per-band color offsets
 
 Available templates: **MetzgerKN**, **Bazin**, **Villar**, **TDE**, **Afterglow**.
+
+### Villar parameters
+
+The Villar mapping reads each quantity either as log10 (the superphot+-style keys of `SupernovaIIPopulation`) or linear, in rest-frame days: `log10_A`/`A`, `beta` (plateau slope, fraction of A per day), `log10_gamma`/`gamma` (plateau duration), `t0` (sigmoid midpoint after explosion), `log10_tau_rise`/`tau_rise`, `log10_tau_fall`/`tau_fall`. The log10 key wins when both are given. Without `t0` the sigmoid starts at 1% at explosion. `beta` is capped at `0.9 / gamma`, so the plateau loses at most 90% of its flux and never reaches zero. Quantities given in neither form fall back to an SN II-like plateau, so every population evaluated with Villar stores its own shape:
+
+| Population | Villar shape |
+|---|---|
+| `SupernovaIIPopulation` | superphot+-style priors (log10 keys) |
+| `SupernovaIaPopulation` | SALT3 r-band fits as a function of `x1` (also Bazin `trise`, `tfall`) |
+| `SupernovaIbcPopulation` | fits to the v19 templates of SN 2007Y, SN 2008D, SN 2007gr (one per instance) |
+| `SupernovaIaxPopulation`, `CsmInteractionPopulation` | drawn rise time to peak, decline time, plateau slope and duration; `tau_rise` is solved so the peak falls at `t_rise` |
+
+`scripts/calibrate_parametric_shapes.py` reproduces the template fits.
 
 These models are fully parallel via Rayon (`requires_gil = false`).
 

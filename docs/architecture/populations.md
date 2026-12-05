@@ -70,7 +70,7 @@ pop = FixedBu2026KilonovaPopulation(
 
 ### SupernovaIaPopulation
 
-Type Ia supernovae with SALT2-like stretch and color parameters.
+Type Ia supernovae with SALT2-like stretch and color parameters. The light-curve timescales for Bazin (the default) and Villar follow SALT3 r-band fits at the drawn `x1`.
 
 | Parameter | Distribution | Range |
 |-----------|-------------|-------|
@@ -99,7 +99,7 @@ pop = SupernovaIIPopulation(rate=70000.0, z_max=0.5, peak_abs_mag=-17.0)
 
 ### SupernovaIIbPopulation
 
-Type IIb supernovae with early shock-cooling optical/UV flash from stripped hydrogen envelopes (Piro 2021).
+Type IIb supernovae with early shock-cooling optical/UV flash from stripped hydrogen envelopes (Piro 2021). Under `ParametricModel()` the light curve is a Bazin shape with half-light times derived from each instance's Piro (2021) diffusion time (see the SN IIb model page).
 
 | Parameter | Distribution | Range |
 |-----------|-------------|-------|
@@ -121,8 +121,9 @@ Subluminous Type Iax white dwarf deflagrations with partial burning (Foley et al
 | `m_ni` | Uniform | \([0.005, 0.08]\) \(M_\odot\) |
 | `v_ej` | Uniform | \([2000, 6000]\) km/s |
 | `m_ej` | Uniform | \([0.10, 0.50]\) \(M_\odot\) |
-| `t_rise` | Uniform | \([6, 14]\) days |
-| `t_fall` | Uniform | \([12, 25]\) days |
+| `t_rise` | Uniform | \([6, 14]\) days (explosion to peak) |
+| `t_fall` | Uniform | \([12, 25]\) days (post-peak e-folding) |
+| `beta`, `gamma` | Uniform | \([0.01, 0.04]\) per day, \([10, 25]\) days (Villar plateau) |
 | `peak_abs_mag` | Gaussian | \(\mathcal{N}(-15.0, 1.0)\) mag |
 
 ```python
@@ -142,6 +143,8 @@ Fast circumstellar interaction transients and interacting supernovae (Chevalier 
 | `log10_rho` | Gaussian | \(\mathcal{N}(-13.0, 0.5)\) \(\mathrm{g\,cm}^{-3}\) |
 | `log10_r0` | Gaussian | \(\mathcal{N}(1.0, 0.3)\) AU |
 | `log10_kappa` | Gaussian | \(\mathcal{N}(-0.47, 0.1)\) \(\mathrm{cm}^2\,\mathrm{g}^{-1}\) |
+| `t_rise`, `t_fall` | Uniform | \([2, 8]\), \([8, 25]\) days (explosion to peak; post-peak e-folding) |
+| `beta`, `gamma` | Uniform | \([0.01, 0.05]\) per day, \([5, 20]\) days (Villar plateau) |
 | `peak_abs_mag` | Gaussian | \(\mathcal{N}(-17.5, 0.8)\) mag |
 
 ```python

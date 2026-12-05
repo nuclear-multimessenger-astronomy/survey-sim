@@ -171,6 +171,155 @@ pub fn bazin_peak_flux(params: &[f64], max_phase: f64) -> f64 {
     a * (-dt / tau_fall).exp() / (1.0 + (-dt / tau_rise).exp()) + b
 }
 
+/// Sigmoid value at explosion when a Villar instance gives no explicit `t0` (see `villar_t0_for_onset`).
+pub const VILLAR_ONSET_FRACTION: f64 = 0.01;
+
+/// Largest fraction of the flux the Villar plateau may lose before the exponential tail takes
+/// over (`beta * gamma`). At `beta * gamma >= 1` the plateau term `1 - beta * phase` reaches zero
+/// and the curve goes to zero or negative flux, which is not a light curve.
+pub const VILLAR_MAX_PLATEAU_DROP: f64 = 0.9;
+
+/// Unit-amplitude Villar et al. (2019) light curve exactly as lightcurve-fitting evaluates it
+/// (`villar_flux_eval`): sigmoid rise times a plateau `1 - beta (t - t0)` that hands over to an
+/// exponential decline at `t - t0 = gamma`, joined by a logistic weight of steepness 10 per day.
+/// All arguments are linear, in rest-frame days.
+pub fn villar_unit_flux(beta: f64, gamma: f64, t0: f64, tau_rise: f64, tau_fall: f64, t: f64) -> f64 {
+    let phase = t - t0;
+    let sig_rise = 1.0 / (1.0 + (-phase / tau_rise).exp());
+    let w = 1.0 / (1.0 + (-10.0 * (phase - gamma)).exp());
+    let piece_left = 1.0 - beta * phase;
+    let piece_right = (1.0 - beta * gamma) * ((gamma - phase) / tau_fall).exp();
+    sig_rise * ((1.0 - w) * piece_left + w * piece_right)
+}
+
+/// Caps the plateau slope so the plateau loses at most `VILLAR_MAX_PLATEAU_DROP` of its flux.
+pub fn villar_beta_capped(beta: f64, gamma: f64) -> f64 {
+    if gamma > 0.0 {
+        beta.min(VILLAR_MAX_PLATEAU_DROP / gamma)
+    } else {
+        beta
+    }
+}
+
+/// Sigmoid midpoint t0 (days after explosion) at which the Villar rise sigmoid is `frac`, so the
+/// light curve starts at about `frac` of its peak instead of at half of it (the old `t0 = 0`).
+pub fn villar_t0_for_onset(tau_rise: f64, frac: f64) -> f64 {
+    tau_rise * ((1.0 - frac) / frac).ln()
+}
+
+/// Maximum (t_peak, flux) of a unit-amplitude Villar curve over rest-frame days [0, max_phase].
+/// The curve has no closed-form peak, so it is located on a 256-step grid and refined by golden
+/// section search inside the bracketing grid cells (about 300 evaluations).
+pub fn villar_peak(beta: f64, gamma: f64, t0: f64, tau_rise: f64, tau_fall: f64, max_phase: f64) -> (f64, f64) {
+    const N: usize = 256;
+    let f = |t: f64| villar_unit_flux(beta, gamma, t0, tau_rise, tau_fall, t);
+    let h = max_phase / N as f64;
+    let (mut k_best, mut f_best) = (0usize, f64::NEG_INFINITY);
+    for k in 0..=N {
+        let v = f(k as f64 * h);
+        if v > f_best {
+            k_best = k;
+            f_best = v;
+        }
+    }
+    let (mut a, mut b) = (k_best.saturating_sub(1) as f64 * h, ((k_best + 1).min(N)) as f64 * h);
+    let g = 0.5 * (5f64.sqrt() - 1.0);
+    let (mut c, mut d) = (b - g * (b - a), a + g * (b - a));
+    let (mut fc, mut fd) = (f(c), f(d));
+    for _ in 0..48 {
+        if fc > fd {
+            b = d;
+            d = c;
+            fd = fc;
+            c = b - g * (b - a);
+            fc = f(c);
+        } else {
+            a = c;
+            c = d;
+            fc = fd;
+            d = a + g * (b - a);
+            fd = f(d);
+        }
+    }
+    let t_ref = 0.5 * (a + b);
+    let f_ref = f(t_ref);
+    if f_ref >= f_best {
+        (t_ref, f_ref)
+    } else {
+        (k_best as f64 * h, f_best)
+    }
+}
+
+/// Villar rise e-folding time whose light curve, started at `VILLAR_ONSET_FRACTION`
+/// (`villar_t0_for_onset`), peaks `t_peak` rest-frame days after explosion. Population
+/// generators quote "rise time to peak", which is not the sigmoid's e-folding time: the sigmoid
+/// climbs from 1% to its midpoint over 4.6 tau_rise, so reading a 10-day rise time as tau_rise
+/// would put the peak some 50 days after explosion. The peak time grows monotonically with
+/// tau_rise, so this solves for ln tau_rise by Illinois regula falsi (a dozen peak searches).
+pub fn villar_tau_rise_for_peak_time(t_peak: f64, beta: f64, gamma: f64, tau_fall: f64) -> f64 {
+    // the peak sits at t_peak at the solution, so a window of a few t_peak brackets it
+    let max_phase = 3.0 * t_peak + 10.0;
+    let peak_after = |ln_tr: f64| {
+        let tr = ln_tr.exp();
+        villar_peak(beta, gamma, villar_t0_for_onset(tr, VILLAR_ONSET_FRACTION), tr, tau_fall, max_phase).0 - t_peak
+    };
+    let (mut a, mut b) = ((1e-3f64).ln(), t_peak.max(1e-3).ln());
+    let (mut fa, mut fb) = (peak_after(a), peak_after(b));
+    if fa >= 0.0 {
+        return a.exp();
+    }
+    if fb <= 0.0 {
+        return b.exp();
+    }
+    let mut side = 0;
+    let mut c = b;
+    for _ in 0..100 {
+        c = (a * fb - b * fa) / (fb - fa);
+        let fc = peak_after(c);
+        if fc.abs() < 1e-6 * t_peak || (b - a).abs() < 1e-10 {
+            break;
+        }
+        if fc.signum() == fb.signum() {
+            b = c;
+            fb = fc;
+            if side == -1 {
+                fa *= 0.5;
+            }
+            side = -1;
+        } else {
+            a = c;
+            fa = fc;
+            if side == 1 {
+                fb *= 0.5;
+            }
+            side = 1;
+        }
+    }
+    c.exp()
+}
+
+/// Piro (2021) photon diffusion time (days) through an extended envelope of mass `menv_msun` hit
+/// by a shock of energy `ee_erg`, with the constants of fiesta's `ShockCoolingModel` (n = 10,
+/// delta = 1.1, kappa = 0.2 cm^2/g): t_d = sqrt(3 kappa K M_e / ((n - 1) v_t c)), with
+/// K = (n - 3)(3 - delta) / (4 pi (n - delta)) and
+/// v_t = sqrt((n - 5)(5 - delta) / ((n - 3)(3 - delta)) * 2 E_e / M_e).
+pub fn piro2021_diffusion_time_days(menv_msun: f64, ee_erg: f64) -> f64 {
+    let (n, delta, kappa, c) = (10.0f64, 1.1f64, 0.2f64, 2.998e10f64);
+    let m = menv_msun * 1.989e33;
+    let k = (n - 3.0) * (3.0 - delta) / (4.0 * std::f64::consts::PI * (n - delta));
+    let v_t = ((n - 5.0) * (5.0 - delta) / ((n - 3.0) * (3.0 - delta)) * 2.0 * ee_erg / m).sqrt();
+    (3.0 * kappa * k * m / ((n - 1.0) * v_t * c)).sqrt() / 86400.0
+}
+
+/// Rest-frame r-band half-light times (rise, fade) in days of Piro (2021) shock-cooling emission
+/// with diffusion time `t_d_days`. Power laws fitted to fiesta's analytic `ShockCoolingModel`
+/// (LSST r, blackbody photosphere) over 3,000 draws from `SupernovaIIbPopulation`'s prior
+/// (M_env 0.01-0.3 Msun, R_env 30-500 Rsun, log E_e 51.0 +/- 0.2): the scatter about each fit is
+/// 6% (rise) and 4% (fade), and R_env changes the luminosity but hardly the timescales.
+pub fn piro2021_r_band_half_times(t_d_days: f64) -> (f64, f64) {
+    (0.901 * t_d_days.powf(0.923), 1.008 * t_d_days.powf(0.917))
+}
+
 /// Maps TransientType to the appropriate SviModelName for lightcurve-fitting.
 fn default_model_for_type(
     transient_type: crate::types::TransientType,
@@ -181,7 +330,9 @@ fn default_model_for_type(
         TransientType::SupernovaIa => SviModelName::Bazin,
         TransientType::SupernovaII => SviModelName::Villar,
         TransientType::SupernovaIbc => SviModelName::Villar,
-        TransientType::SupernovaIIb => SviModelName::Villar,
+        // the population models the early shock-cooling peak, a single fast peak (see
+        // SupernovaIIbPopulation), which is a Bazin shape rather than a plateau
+        TransientType::SupernovaIIb => SviModelName::Bazin,
         TransientType::SupernovaIax => SviModelName::Villar,
         TransientType::CsmInteraction => SviModelName::Villar,
         TransientType::ShockedCocoon => SviModelName::Bazin,
@@ -296,6 +447,21 @@ impl LightcurveModel for ParametricModel {
             // A Bazin curve with unit amplitude peaks below 1 (e.g. ~0.5 when tau_fall ~ 2 tau_rise),
             // so normalize by its peak: `peak_abs_mag` is then the actual peak magnitude.
             let peak = bazin_peak_flux(&params, max_phase);
+            if peak.is_finite() && peak > 0.0 {
+                norm_flux.iter_mut().for_each(|f| *f /= peak);
+            }
+        } else if model == SviModelName::Villar {
+            // Same for Villar: its amplitude A is not the peak flux (the sigmoid and the plateau
+            // slope both pull the maximum below A), so normalize by the numerical peak.
+            let (_, peak) = villar_peak(
+                params[1],
+                params[2].exp(),
+                params[3],
+                params[4].exp(),
+                params[5].exp(),
+                max_phase,
+            );
+            let peak = peak * params[0].exp();
             if peak.is_finite() && peak > 0.0 {
                 norm_flux.iter_mut().for_each(|f| *f /= peak);
             }
@@ -472,18 +638,43 @@ fn extract_model_params(instance: &TransientInstance, model: SviModelName) -> Ve
             ]
         }
         SviModelName::Villar => {
-            // Villar params: [log_A, beta, log_gamma, t0, log_tau_rise, log_tau_fall, log_sigma_extra]
-            // All log params are natural log (ln). Population stores log10 values
-            // from superphot+ priors (Kenworthy+ 2024, Table 2); convert to ln here.
+            // lightcurve-fitting's positional order is [ln A, beta, ln gamma, t0, ln tau_rise,
+            // ln tau_fall, ln sigma_extra] (`villar_flux_eval`). Each survey-sim quantity can be
+            // given either as log10 (the superphot+-style keys SupernovaIIPopulation stores) or
+            // linear, in rest-frame days:
+            //   log10_A / A                    amplitude (irrelevant after peak normalization)
+            //   beta                           plateau slope, fraction of A per day (capped at
+            //                                  VILLAR_MAX_PLATEAU_DROP / gamma)
+            //   log10_gamma / gamma            plateau duration
+            //   t0                             sigmoid midpoint, days after explosion (default:
+            //                                  villar_t0_for_onset, the sigmoid at 1% at explosion)
+            //   log10_tau_rise / tau_rise      sigmoid e-folding time
+            //   log10_tau_fall / tau_fall      post-plateau e-folding decline time
+            // The log10 key wins when both are present. The defaults (an SN II-like plateau) apply
+            // only to quantities an instance gives in neither form.
             let ln10 = std::f64::consts::LN_10;
+            let ln_of = |log10_key: &str, lin_key: &str, default_log10: f64| -> f64 {
+                match (instance.model_params.get(log10_key), instance.model_params.get(lin_key)) {
+                    (Some(&v), _) => v * ln10,
+                    (None, Some(&v)) => v.ln(),
+                    (None, None) => default_log10 * ln10,
+                }
+            };
+            let ln_gamma = ln_of("log10_gamma", "gamma", 1.43);
+            let ln_tau_rise = ln_of("log10_tau_rise", "tau_rise", 0.67);
+            let t0 = instance
+                .model_params
+                .get("t0")
+                .copied()
+                .unwrap_or_else(|| villar_t0_for_onset(ln_tau_rise.exp(), VILLAR_ONSET_FRACTION));
             vec![
-                get("log10_A", 0.096) * ln10,           // log₁₀(A) → ln(A)
-                get("beta", 0.008),                       // linear
-                get("log10_gamma", 1.43) * ln10,         // log₁₀(γ) → ln(γ)
-                get("t0", 0.0),                           // days relative to explosion
-                get("log10_tau_rise", 0.67) * ln10,      // log₁₀(τ_rise) → ln(τ_rise)
-                get("log10_tau_fall", 1.53) * ln10,      // log₁₀(τ_fall) → ln(τ_fall)
-                get("log10_sigma_extra", -1.66) * ln10,  // log₁₀(σ_extra) → ln(σ_extra)
+                ln_of("log10_A", "A", 0.096),
+                villar_beta_capped(get("beta", 0.008), ln_gamma.exp()),
+                ln_gamma,
+                t0,
+                ln_tau_rise,
+                ln_of("log10_tau_fall", "tau_fall", 1.53),
+                get("log10_sigma_extra", -1.66) * ln10, // noise term, not used in forward evaluation
             ]
         }
         SviModelName::Tde => {
@@ -548,14 +739,16 @@ mod bazin_tests {
     //! to lightcurve-fitting's `[ln a, b, t0, ln tau_rise, ln tau_fall, sigma]`, which made Bazin
     //! light curves start up to ~40 mag too bright at explosion and fade at ~1.09 mag/day.
     use super::*;
-    use crate::population::generator::{FbotPopulation, ShockedCocoonPopulation, SupernovaIaPopulation};
+    use crate::population::generator::{
+        FbotPopulation, ShockedCocoonPopulation, SupernovaIIbPopulation, SupernovaIaPopulation,
+    };
     use crate::population::PopulationGenerator;
     use crate::types::{SkyCoord, TransientType};
     use rand::SeedableRng;
 
-    const STEP: f64 = 0.01; // rest-frame days
+    pub(super) const STEP: f64 = 0.01; // rest-frame days
 
-    fn instance(z: f64, tt: TransientType, params: &[(&str, f64)]) -> TransientInstance {
+    pub(super) fn instance(z: f64, tt: TransientType, params: &[(&str, f64)]) -> TransientInstance {
         TransientInstance {
             coord: SkyCoord::new(0.0, 0.0),
             z,
@@ -570,7 +763,7 @@ mod bazin_tests {
     }
 
     /// Rest-frame r-band light curve on a fine grid from explosion: (times, mags, expected peak).
-    fn light_curve(model: &ParametricModel, inst: &TransientInstance) -> (Vec<f64>, Vec<f64>, f64) {
+    pub(super) fn light_curve(model: &ParametricModel, inst: &TransientInstance) -> (Vec<f64>, Vec<f64>, f64) {
         let max_phase = model.max_phase_days_for_instance(inst);
         let n = (max_phase / STEP) as usize;
         let rest: Vec<f64> = (0..=n).map(|k| k as f64 * STEP).collect();
@@ -585,7 +778,7 @@ mod bazin_tests {
     }
 
     /// Half-light rise and fade times measured from a magnitude light curve (mag + 0.753 = half flux).
-    fn half_times(t: &[f64], m: &[f64]) -> (f64, usize, f64, f64) {
+    pub(super) fn half_times(t: &[f64], m: &[f64]) -> (f64, usize, f64, f64) {
         let (k_pk, m_pk) = m.iter().enumerate().fold((0, f64::INFINITY), |a, (k, &x)| if x < a.1 { (k, x) } else { a });
         let half = m_pk + 2.5 * 2f64.log10();
         let k_r = (0..k_pk).rev().find(|&k| m[k] > half).unwrap_or(0);
@@ -662,6 +855,8 @@ mod bazin_tests {
              ParametricModel::new()),
             ("SNIa (Bazin)", Box::new(SupernovaIaPopulation::new(1.0, 0.5, -19.3, 60000.0, 60001.0)),
              ParametricModel::new().with_model(SviModelName::Bazin)),
+            ("SNIIb", Box::new(SupernovaIIbPopulation::new(1.0, 0.5, -16.5, 60000.0, 60001.0)),
+             ParametricModel::new()),
         ];
         for (name, pop, model) in pops {
             let mut rng = rand::rngs::SmallRng::seed_from_u64(7);
@@ -675,6 +870,264 @@ mod bazin_tests {
                     assert!((r - tr).abs() < 0.02 * tr + 2.0 * STEP, "{name}: rise {r:.3} vs {tr:.3}");
                     assert!((f - tf).abs() < 0.02 * tf + 2.0 * STEP, "{name}: fade {f:.3} vs {tf:.3}");
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod villar_tests {
+    //! Regression tests for the Villar path. The mapping read only the log10 superphot+-style keys
+    //! that SupernovaIIPopulation stores, so every other population evaluated with Villar fell back
+    //! to the SN II plateau defaults: SN IIb, SN Ibc and SN Ia (under `with_model(Villar)`) stored no
+    //! shape keys at all, and SN Iax and CSM stored linear keys that were ignored apart from `beta`,
+    //! which then drove `1 - beta * gamma` (default gamma 26.9 d) through zero.
+    use super::bazin_tests::{half_times, instance, light_curve, STEP};
+    use super::*;
+    use crate::population::generator::{
+        CsmInteractionPopulation, SupernovaIIPopulation, SupernovaIIbPopulation, SupernovaIaPopulation,
+        SupernovaIaxPopulation, SupernovaIbcPopulation,
+    };
+    use crate::population::PopulationGenerator;
+    use crate::types::TransientType;
+    use rand::SeedableRng;
+
+    /// The parameter vector the Villar mapping produced before this fix.
+    fn old_villar_params(inst: &TransientInstance) -> Vec<f64> {
+        let get = |k: &str, d: f64| inst.model_params.get(k).copied().unwrap_or(d);
+        let ln10 = std::f64::consts::LN_10;
+        vec![
+            get("log10_A", 0.096) * ln10,
+            get("beta", 0.008),
+            get("log10_gamma", 1.43) * ln10,
+            get("t0", 0.0),
+            get("log10_tau_rise", 0.67) * ln10,
+            get("log10_tau_fall", 1.53) * ln10,
+            get("log10_sigma_extra", -1.66) * ln10,
+        ]
+    }
+
+    fn villar_populations() -> Vec<(&'static str, Box<dyn PopulationGenerator>)> {
+        vec![
+            ("SNII", Box::new(SupernovaIIPopulation::new(1.0, 0.5, -17.0, 60000.0, 60001.0))),
+            ("SNIbc", Box::new(SupernovaIbcPopulation::new(1.0, 0.5, -17.5, 60000.0, 60001.0))),
+            ("SNIax", Box::new(SupernovaIaxPopulation::new(1.0, 0.5, -15.0, 60000.0, 60001.0))),
+            ("CSM", Box::new(CsmInteractionPopulation::new(1.0, 0.5, -17.5, 60000.0, 60001.0))),
+            ("SNIa (Villar)", Box::new(SupernovaIaPopulation::new(1.0, 0.5, -19.3, 60000.0, 60001.0))),
+        ]
+    }
+
+    #[test]
+    fn villar_unit_flux_matches_lightcurve_fitting() {
+        let cases = [(0.008, 27.0, 3.0, 4.7, 34.0), (0.03, 12.0, -5.0, 1.2, 15.0), (0.0, 0.6, 20.0, 9.0, 300.0)];
+        for (beta, gamma, t0, tr, tf) in cases {
+            let a = 1.7f64;
+            let p = [a.ln(), beta, f64::ln(gamma), t0, f64::ln(tr), f64::ln(tf), 0.0];
+            let t: Vec<f64> = (0..400).map(|k| -20.0 + 0.5 * k as f64).collect();
+            let want = lightcurve_fitting::eval_model_flux(SviModelName::Villar, &p, &t);
+            for (ti, w) in t.iter().zip(want) {
+                let got = a * villar_unit_flux(beta, gamma, t0, tr, tf, *ti);
+                assert!((got - w).abs() <= 1e-12 * (1.0 + w.abs()), "t={ti}: {got} vs {w}");
+            }
+        }
+    }
+
+    #[test]
+    fn villar_params_read_log10_and_linear_keys() {
+        // linear keys, no t0: onset default, beta capped at 0.9 / gamma
+        let inst = instance(0.1, TransientType::SupernovaIax, &[
+            ("A", 2.0), ("beta", 0.06), ("gamma", 20.0), ("tau_rise", 3.0), ("tau_fall", 15.0),
+        ]);
+        let p = extract_model_params(&inst, SviModelName::Villar);
+        let want = [2f64.ln(), 0.9 / 20.0, 20f64.ln(), villar_t0_for_onset(3.0, VILLAR_ONSET_FRACTION),
+                    3f64.ln(), 15f64.ln()];
+        for (k, (a, b)) in p.iter().zip(want).enumerate() {
+            assert!((a - b).abs() < 1e-12, "slot {k}: {p:?} != {want:?}");
+        }
+        // log10 keys win over linear ones; explicit t0 is honoured
+        let inst = instance(0.1, TransientType::SupernovaII, &[
+            ("log10_gamma", 1.0), ("gamma", 99.0), ("log10_tau_rise", 0.5), ("tau_rise", 99.0), ("t0", -2.0),
+        ]);
+        let p = extract_model_params(&inst, SviModelName::Villar);
+        let ln10 = std::f64::consts::LN_10;
+        assert!((p[2] - ln10).abs() < 1e-12 && (p[4] - 0.5 * ln10).abs() < 1e-12 && p[3] == -2.0, "{p:?}");
+        // nothing given: the SN II defaults (with the onset t0)
+        let p = extract_model_params(&instance(0.1, TransientType::SupernovaII, &[]), SviModelName::Villar);
+        assert!((p[2] - 1.43 * ln10).abs() < 1e-12 && (p[5] - 1.53 * ln10).abs() < 1e-12, "{p:?}");
+    }
+
+    #[test]
+    fn villar_tau_rise_solver_hits_peak_time() {
+        for &(t_peak, beta, gamma, tau_fall) in &[(2.0, 0.05, 5.0, 8.0), (8.0, 0.01, 20.0, 25.0), (14.0, 0.04, 10.0, 12.0),
+                                                  (6.0, 0.0, 0.6, 40.0)] {
+            let beta = villar_beta_capped(beta, gamma);
+            let tr = villar_tau_rise_for_peak_time(t_peak, beta, gamma, tau_fall);
+            let t0 = villar_t0_for_onset(tr, VILLAR_ONSET_FRACTION);
+            let (t_pk, _) = villar_peak(beta, gamma, t0, tr, tau_fall, 200.0);
+            assert!((t_pk - t_peak).abs() < 1e-3 * t_peak, "peak at {t_pk:.4} for {t_peak}");
+        }
+    }
+
+    /// Every population evaluated with Villar uses its own shape, peaks at `peak_abs_mag`, stays
+    /// at positive flux, and starts faint at explosion unless it sets its own `t0`.
+    #[test]
+    fn villar_populations_use_their_own_shape_and_peak_at_peak_abs_mag() {
+        let model = ParametricModel::new().with_model(SviModelName::Villar);
+        let defaults = old_villar_params(&instance(0.1, TransientType::SupernovaII, &[]));
+        for (name, pop) in villar_populations() {
+            let mut rng = rand::rngs::SmallRng::seed_from_u64(11);
+            for inst in pop.generate(100, &mut rng) {
+                let p = extract_model_params(&inst, SviModelName::Villar);
+                let shape_is_default = [2usize, 4, 5].iter().all(|&k| (p[k] - defaults[k]).abs() < 1e-9);
+                assert!(!shape_is_default, "{name}: fell back to the default Villar shape {p:?}");
+                assert!(p[1] * p[2].exp() <= VILLAR_MAX_PLATEAU_DROP + 1e-12, "{name}: plateau crosses zero {p:?}");
+                let (t, m, expected) = light_curve(&model, &inst);
+                let (m_pk, k_pk, _, _) = half_times(&t, &m);
+                assert!((m_pk - expected).abs() < 0.01, "{name}: peak {m_pk:.3} vs {expected:.3}");
+                // (the last grid point can round past max_phase, where evaluate returns the 99 sentinel)
+                assert!(m[1..m.len() - 1].iter().all(|&x| x < 99.0), "{name}: flux reaches zero {p:?}");
+                if !inst.model_params.contains_key("t0") {
+                    assert!(m[0] > m_pk + 4.0, "{name}: only {:.2} mag below peak at explosion", m[0] - m_pk);
+                }
+                if let Some(&t_rise) = inst.model_params.get("t_rise") {
+                    assert!((t[k_pk] - t_rise).abs() < 0.01 * t_rise + 2.0 * STEP,
+                            "{name}: peak {:.2} d after explosion, t_rise {t_rise:.2}", t[k_pk]);
+                }
+            }
+        }
+    }
+
+    /// SN Ia shapes follow SALT3: the r-band peak comes 15-26 rest-frame days after explosion under
+    /// both shapes (21-22 d in the templates; the onset convention brings low-stretch peaks a few
+    /// days earlier), and higher stretch fades more slowly.
+    #[test]
+    fn snia_shapes_follow_salt3_stretch() {
+        let mut rng = rand::rngs::SmallRng::seed_from_u64(3);
+        let insts = SupernovaIaPopulation::new(1.0, 0.1, -19.3, 60000.0, 60001.0).generate(3000, &mut rng);
+        let nearest = |x1: f64| {
+            insts.iter()
+                .min_by(|a, b| (a.model_params["x1"] - x1).abs().total_cmp(&(b.model_params["x1"] - x1).abs()))
+                .unwrap()
+        };
+        for model in [ParametricModel::new(), ParametricModel::new().with_model(SviModelName::Villar)] {
+            let mut fades = vec![];
+            for x1 in [-2.0, 0.0, 2.0] {
+                let (t, m, _) = light_curve(&model, nearest(x1));
+                let (_, k_pk, _, fade) = half_times(&t, &m);
+                assert!((15.0..26.0).contains(&t[k_pk]), "x1={x1}: peak {:.1} d after explosion", t[k_pk]);
+                fades.push(fade);
+            }
+            assert!(fades[0] < fades[1] && fades[1] < fades[2], "fade half-times not increasing with x1: {fades:?}");
+        }
+    }
+
+    /// SN IIb follows Piro (2021) shock cooling: the default model is Bazin and the light curve
+    /// reproduces the half-light times derived from the envelope's diffusion time.
+    #[test]
+    fn snIIb_population_has_shock_cooling_timescales() {
+        assert_eq!(default_model_for_type(TransientType::SupernovaIIb), SviModelName::Bazin);
+        let model = ParametricModel::new();
+        let mut rng = rand::rngs::SmallRng::seed_from_u64(5);
+        for inst in SupernovaIIbPopulation::new(1.0, 0.1, -16.5, 60000.0, 60001.0).generate(100, &mut rng) {
+            let mp = &inst.model_params;
+            let t_d = piro2021_diffusion_time_days(10f64.powf(mp["log10_Menv"]), 10f64.powf(mp["log10_Ee"]));
+            let (hr, hf) = piro2021_r_band_half_times(t_d);
+            assert!((mp["t_half_rise"] - hr).abs() < 1e-12 && (mp["t_half_fade"] - hf).abs() < 1e-12);
+            let (t, m, _) = light_curve(&model, &inst);
+            let (_, k_pk, r, f) = half_times(&t, &m);
+            assert!((r - hr).abs() < 0.02 * hr + 2.0 * STEP && (f - hf).abs() < 0.02 * hf + 2.0 * STEP,
+                    "rise {r:.3}/{hr:.3} fade {f:.3}/{hf:.3}");
+            // a single fast peak, not the old 27-day plateau
+            assert!(t[k_pk] < 15.0 && f < 5.0, "peak {:.1} d after explosion, fade half-time {f:.2} d", t[k_pk]);
+        }
+    }
+
+    /// Cost of the new per-instance work (run with `--ignored --nocapture`): Iax and CSM generators
+    /// solve for tau_rise once per instance, and every Villar evaluation searches for the peak.
+    #[test]
+    #[ignore]
+    fn villar_timing() {
+        let n = 2_000;
+        let t = std::time::Instant::now();
+        let mut acc = 0.0;
+        for k in 0..n {
+            let x = k as f64 / n as f64;
+            acc += villar_tau_rise_for_peak_time(2.0 + 12.0 * x, 0.01 + 0.03 * x, 5.0 + 20.0 * x, 8.0 + 17.0 * x);
+        }
+        let solve = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+        let t = std::time::Instant::now();
+        for k in 0..n {
+            let x = k as f64 / n as f64;
+            acc += villar_peak(0.008, 27.0, 10.0 * x, 4.7, 34.0, 90.0).1;
+        }
+        let peak = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+        println!("tau_rise solve: {solve:.1} us per instance; peak search: {peak:.2} us per evaluation ({acc:.1})");
+    }
+
+    /// Before/after statistics for the PR description (run with `--ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn villar_before_after_summary() {
+        fn stats(v: &mut Vec<f64>) -> String {
+            v.sort_by(|a, b| a.total_cmp(b));
+            let q = |p: f64| v[((v.len() - 1) as f64 * p) as usize];
+            format!("{:6.2} [{:6.2},{:6.2}]", q(0.5), q(0.05), q(0.95))
+        }
+        let model_new = ParametricModel::new().with_model(SviModelName::Villar);
+        let mut pops = villar_populations();
+        pops.insert(2, ("SNIIb", Box::new(SupernovaIIbPopulation::new(1.0, 0.5, -16.5, 60000.0, 60001.0))));
+        pops.push(("SNIa (Bazin)", Box::new(SupernovaIaPopulation::new(1.0, 0.5, -19.3, 60000.0, 60001.0))));
+        println!("class | t_pk | dpk | fade30 (mag/d max over 30 d after peak) | zero-flux | before -> after");
+        for (name, pop) in pops {
+            let mut rng = rand::rngs::SmallRng::seed_from_u64(1);
+            let insts = pop.generate(400, &mut rng);
+            for (label, after) in [("before", false), ("after", true)] {
+                let (mut tpk, mut dpk, mut fade, mut half) = (vec![], vec![], vec![], vec![]);
+                let mut zero = 0;
+                for inst in &insts {
+                    let (t, m, expected) = if name == "SNIa (Bazin)" {
+                        // before: the same instance without the SALT3 shape keys (generic Bazin defaults)
+                        let mut stripped = inst.clone();
+                        if !after {
+                            for k in ["trise", "tfall"] {
+                                stripped.model_params.remove(k);
+                            }
+                        }
+                        light_curve(&ParametricModel::new(), &stripped)
+                    } else if after {
+                        if name == "SNIIb" { light_curve(&ParametricModel::new(), inst) } else { light_curve(&model_new, inst) }
+                    } else {
+                        // old: unnormalized Villar with the old parameter vector, rest-frame r grid
+                        let p = old_villar_params(inst);
+                        let n = (90.0 / STEP) as usize;
+                        let t: Vec<f64> = (0..=n).map(|k| k as f64 * STEP).collect();
+                        let f = lightcurve_fitting::eval_model_flux(SviModelName::Villar, &p, &t);
+                        let m: Vec<f64> = f.iter().map(|&x| if x > 0.0 { inst.peak_abs_mag - 2.5 * x.log10() } else { 99.0 }).collect();
+                        (t, m, inst.peak_abs_mag)
+                    };
+                    let (m_pk, k_pk, _, f) = half_times(&t, &m);
+                    // flux crossing zero: a jump to the 99 sentinel from within 10 mag of peak
+                    // (an exponential tail underflowing far below peak does not count)
+                    if (1..m.len() - 1).any(|k| m[k] >= 99.0 && m[k - 1] < m_pk + 10.0) {
+                        zero += 1;
+                    }
+                    tpk.push(t[k_pk]);
+                    dpk.push(m_pk - expected);
+                    half.push(f);
+                    let k_end = (k_pk + (30.0 / STEP) as usize).min(m.len() - 1);
+                    let step = (1.0 / STEP) as usize;
+                    let mut worst: f64 = 0.0;
+                    for k in k_pk..k_end.saturating_sub(step) {
+                        if m[k + step] < 99.0 {
+                            worst = worst.max(m[k + step] - m[k]);
+                        }
+                    }
+                    fade.push(worst);
+                }
+                let frac_fast = fade.iter().filter(|&&x| x > 0.3).count() as f64 / fade.len() as f64;
+                println!("{name:13} {label:6} t_pk {} | dpk {} | max fade {} | >0.3 mag/d {:4.0}% | zero {:4.1}% | t_half_fade {}",
+                         stats(&mut tpk), stats(&mut dpk), stats(&mut fade), 100.0 * frac_fast,
+                         100.0 * zero as f64 / insts.len() as f64, stats(&mut half));
             }
         }
     }
