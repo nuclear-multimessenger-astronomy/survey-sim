@@ -174,7 +174,7 @@ impl PySurveyStore {
     /// Accepts column arrays: mjd, ra, dec, depth, and a list of band strings.
     /// This is the fastest way to load large pointing databases from Python.
     #[staticmethod]
-    #[pyo3(signature = (mjd, ra, dec, depth, bands, nside=64))]
+    #[pyo3(signature = (mjd, ra, dec, depth, bands, nside=64, fov_radius_deg=None))]
     fn from_arrays(
         mjd: numpy::PyReadonlyArray1<f64>,
         ra: numpy::PyReadonlyArray1<f64>,
@@ -182,6 +182,7 @@ impl PySurveyStore {
         depth: numpy::PyReadonlyArray1<f64>,
         bands: Vec<String>,
         nside: u32,
+        fov_radius_deg: Option<f64>,
     ) -> PyResult<Self> {
         let mjd_arr = mjd.as_array();
         let ra_arr = ra.as_array();
@@ -218,7 +219,10 @@ impl PySurveyStore {
         }
 
         eprintln!("[survey] Loaded {} observations from arrays", obs_vec.len());
-        let store = SurveyStore::new(obs_vec, nside);
+        let mut store = SurveyStore::new(obs_vec, nside);
+        if let Some(radius) = fov_radius_deg {
+            store = store.with_fov_radius(radius);
+        }
         Ok(Self { inner: store })
     }
 
