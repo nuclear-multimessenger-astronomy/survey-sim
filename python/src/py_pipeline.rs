@@ -14,6 +14,7 @@ use survey_sim::types::Cosmology;
 use crate::py_detection::PyDetectionCriteria;
 use crate::py_lightcurve::{PyBlastwaveModel, PyMetzgerKNModel, PyParametricModel, PythonCallbackModel};
 use crate::py_population::*;
+use crate::py_skymap::PySkymap;
 use crate::py_survey::PySurveyStore;
 
 /// Python wrapper for SimulationPipeline.
@@ -32,12 +33,14 @@ pub struct PySimulationPipeline {
     stack_windows_s: Option<Vec<f64>>,
     /// Optional override for max rest-frame days after explosion to query (defaults to model.max_phase_days()).
     time_window_days: Option<f64>,
+    skymap: Option<Py<PySkymap>>,
+    trigger_mjd: Option<f64>,
 }
 
 #[pymethods]
 impl PySimulationPipeline {
     #[new]
-    #[pyo3(signature = (survey, populations, models, detection, n_transients=100000, seed=42, stack_windows_s=None, time_window_days=None))]
+    #[pyo3(signature = (survey, populations, models, detection, n_transients=100000, seed=42, stack_windows_s=None, time_window_days=None, skymap=None, trigger_mjd=None))]
     fn new(
         survey: Py<PySurveyStore>,
         populations: Vec<PyObject>,
@@ -47,6 +50,8 @@ impl PySimulationPipeline {
         seed: u64,
         stack_windows_s: Option<Vec<f64>>,
         time_window_days: Option<f64>,
+        skymap: Option<Py<PySkymap>>,
+        trigger_mjd: Option<f64>,
     ) -> Self {
         Self {
             survey,
@@ -57,6 +62,8 @@ impl PySimulationPipeline {
             seed,
             stack_windows_s,
             time_window_days,
+            skymap,
+            trigger_mjd,
         }
     }
 
@@ -158,6 +165,9 @@ impl PySimulationPipeline {
         // Run simulation manually (simplified version that borrows survey).
         let stack_windows_s = self.stack_windows_s.clone();
         let time_window_days = self.time_window_days;
+        let skymap_ref = self.skymap.as_ref().map(|s| s.borrow(py));
+        let skymap = skymap_ref.as_ref().map(|s| &s.inner);
+        let trigger_mjd = self.trigger_mjd;
         let result = py.allow_threads(|| {
             run_pipeline_borrowed(
                 survey,
@@ -169,6 +179,8 @@ impl PySimulationPipeline {
                 stack_windows_s,
                 time_window_days,
                 include_undetected,
+                skymap,
+                trigger_mjd,
             )
         });
 
@@ -313,13 +325,15 @@ fn run_pipeline_borrowed(
     stack_windows_s: Option<Vec<f64>>,
     time_window_days: Option<f64>,
     include_undetected: bool,
+    skymap: Option<&survey_sim::skymap::Skymap>,
+    trigger_mjd: Option<f64>,
 ) -> PipelineResult {
     use rayon::prelude::*;
     use rand::SeedableRng;
     use std::time::Instant;
 
     let mut rng = rand::rngs::SmallRng::seed_from_u64(seed);
-    let _cosmo = survey_sim::types::Cosmology::default();
+    let cosmo = survey_sim::types::Cosmology::default();
 
     let mut total_simulated = 0usize;
     let mut total_detected = 0usize;
@@ -331,7 +345,13 @@ fn run_pipeline_borrowed(
     let mut all_undetected_sources: Vec<DetectedSourceData> = Vec::new();
 
     for pop in populations {
-        let instances = pop.generate(n_transients, &mut rng);
+        let mut instances = pop.generate(n_transients, &mut rng);
+        if let Some(map) = skymap {
+            map.place_instances(&mut instances, &cosmo, &mut rng);
+        }
+        if let Some(t_exp) = trigger_mjd {
+            instances.iter_mut().for_each(|inst| inst.t_exp = t_exp);
+        }
         let type_name = pop.transient_type().to_string();
 
         let model = match models.get(&type_name) {
