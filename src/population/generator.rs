@@ -1083,10 +1083,28 @@ impl PopulationGenerator for AfterglowPopulation {
             let (ra, dec) = sample_isotropic_sky(rng);
             let t_exp = sample_explosion_time(self.mjd_min, self.mjd_max, rng);
 
+            let e_iso = sample_log_uniform(1e50, 1e54, rng);
+            let theta_obs = sample_gaussian_clamped(0.1, 0.1, 0.0, 1.0, rng);
+            let n_ism = sample_log_uniform(1e-4, 1.0, rng);
+
+            // Derived broken-power-law shape keys for ParametricModel(Afterglow) without altering RNG draws.
+            let theta_c = 0.08_f64;
+            let theta_eff = (theta_c * theta_c + theta_obs * theta_obs).sqrt();
+            let t_b = (0.5
+                * (e_iso / 1e52).powf(1.0 / 3.0)
+                * (n_ism / 0.01).powf(-1.0 / 3.0)
+                * (theta_eff / 0.1).powf(8.0 / 3.0))
+            .clamp(0.05, 30.0);
+            let alpha1 = -0.8 - 1.4 * (theta_obs - theta_c).clamp(0.0, 0.8);
+            let alpha2 = 1.2 + 0.9 * (theta_obs / 0.4).clamp(0.0, 1.0);
+
             let mut params = HashMap::new();
-            params.insert("E_iso".to_string(), sample_log_uniform(1e50, 1e54, rng));
-            params.insert("theta_obs".to_string(), sample_gaussian_clamped(0.1, 0.1, 0.0, 1.0, rng));
-            params.insert("n_ism".to_string(), sample_log_uniform(1e-4, 1.0, rng));
+            params.insert("E_iso".to_string(), e_iso);
+            params.insert("theta_obs".to_string(), theta_obs);
+            params.insert("n_ism".to_string(), n_ism);
+            params.insert("t_b".to_string(), t_b);
+            params.insert("alpha1".to_string(), alpha1);
+            params.insert("alpha2".to_string(), alpha2);
 
             instances.push(TransientInstance {
                 coord: SkyCoord::new(ra, dec),

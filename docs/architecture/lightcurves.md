@@ -24,12 +24,12 @@ Models receive a `TransientInstance` (redshift, distance, sky position, explosio
 The `ParametricModel` wraps the `lightcurve-fitting` crate's analytic templates:
 
 1. Convert observer-frame MJD to rest-frame days since explosion
-2. Evaluate flux via `eval_model_flux()`; Bazin and Villar curves are divided by their peak, so `peak_abs_mag` is the actual peak magnitude
+2. Evaluate flux via `eval_model_flux()`; curves for all analytic shapes (`Bazin`, `Villar`, `Tde`, `Afterglow`, `Arnett`, `Magnetar`, `ShockCooling`) are divided by their numerical/analytic peak and shifted to a 1% explosion onset when `t0` is omitted, so `peak_abs_mag` is the actual peak magnitude
 3. Convert to absolute magnitude using `peak_abs_mag`
 4. Apply distance modulus, K-correction, and extinction
 5. Add per-band color offsets
 
-Available templates: **MetzgerKN**, **Bazin**, **Villar**, **TDE**, **Afterglow**.
+Available templates: **MetzgerKN**, **Bazin**, **Villar**, **TDE**, **Afterglow**, **Arnett**, **Magnetar**, **ShockCooling**.
 
 ### Villar parameters
 

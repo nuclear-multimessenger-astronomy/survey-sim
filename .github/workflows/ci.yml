@@ -30,7 +30,9 @@ jobs:
           sed -i 's|path = "/home/mcoughli/blastwave"|path = "/home/runner/blastwave"|' Cargo.toml
 
       - name: Run cargo test
-        run: cargo test -p survey-sim --lib
+        run: |
+          cargo test -p survey-sim --lib
+          cargo test -p survey-sim --test test_population_regression
 
   python-build:
     name: Python Build
