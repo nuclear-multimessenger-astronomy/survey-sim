@@ -320,6 +320,208 @@ pub fn piro2021_r_band_half_times(t_d_days: f64) -> (f64, f64) {
     (0.901 * t_d_days.powf(0.923), 1.008 * t_d_days.powf(0.917))
 }
 
+/// Parse a case-insensitive parametric template name into [`SviModelName`].
+pub fn parse_svi_model_name(name: &str) -> Option<SviModelName> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "bazin" => Some(SviModelName::Bazin),
+        "villar" => Some(SviModelName::Villar),
+        "tde" => Some(SviModelName::Tde),
+        "arnett" => Some(SviModelName::Arnett),
+        "magnetar" => Some(SviModelName::Magnetar),
+        "shockcooling" | "shock_cooling" | "shock-cooling" => Some(SviModelName::ShockCooling),
+        "afterglow" => Some(SviModelName::Afterglow),
+        "metzgerkn" | "metzger" | "metzger_kn" => Some(SviModelName::MetzgerKN),
+        _ => None,
+    }
+}
+
+/// Fraction of peak flux at explosion when a generic parametric template (`Tde`, `Afterglow`,
+/// `Arnett`, `Magnetar`, `ShockCooling`) gives no explicit `t0`.
+pub const PARAMETRIC_ONSET_FRACTION: f64 = 0.01;
+
+/// Maximum `(t_peak, flux)` of a generic `lightcurve-fitting` parametric model over rest-frame days
+/// `[0, max_phase]`, located on a coarse+early-fine grid and refined by 48 golden-section steps.
+pub fn model_peak_flux(model: SviModelName, params: &[f64], max_phase: f64) -> (f64, f64) {
+    const N: usize = 256;
+    let eval_one = |t: f64| -> f64 {
+        let v = lightcurve_fitting::eval_model_flux(model, params, &[t])[0];
+        if v.is_finite() { v } else { f64::NEG_INFINITY }
+    };
+    let h = max_phase / N as f64;
+    let mut ts: Vec<f64> = (0..=N).map(|k| k as f64 * h).collect();
+    if max_phase > 10.0 {
+        let early_end = 4.0_f64.min(max_phase);
+        let n_early = ((early_end / 0.02).ceil() as usize).max(1);
+        for k in 0..=n_early {
+            ts.push((k as f64 * 0.02).min(early_end));
+        }
+        ts.sort_by(|a, b| a.total_cmp(b));
+        ts.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
+    }
+    let fs = lightcurve_fitting::eval_model_flux(model, params, &ts);
+    let (mut k_best, mut f_best) = (0usize, f64::NEG_INFINITY);
+    for (k, &v) in fs.iter().enumerate() {
+        if v.is_finite() && v > f_best {
+            k_best = k;
+            f_best = v;
+        }
+    }
+    let (mut a, mut b) = (
+        ts[k_best.saturating_sub(1)],
+        ts[(k_best + 1).min(ts.len() - 1)],
+    );
+    let g = 0.5 * (5f64.sqrt() - 1.0);
+    let (mut c, mut d) = (b - g * (b - a), a + g * (b - a));
+    let (mut fc, mut fd) = (eval_one(c), eval_one(d));
+    for _ in 0..48 {
+        if fc > fd {
+            b = d;
+            d = c;
+            fd = fc;
+            c = b - g * (b - a);
+            fc = eval_one(c);
+        } else {
+            a = c;
+            c = d;
+            fc = fd;
+            d = a + g * (b - a);
+            fd = eval_one(d);
+        }
+    }
+    let t_ref = 0.5 * (a + b);
+    let f_ref = eval_one(t_ref);
+    if f_ref >= f_best {
+        (t_ref, f_ref)
+    } else {
+        (ts[k_best], f_best)
+    }
+}
+
+/// Shift `t0` (>= 0) so a translation-invariant `eval_model_flux` shape starts at `frac` of its
+/// peak at `t = 0`, preventing `t = 0` peak blowup when callers omit `t0`.
+fn solve_t0_for_onset(
+    model: SviModelName,
+    params_zero_t0: &[f64],
+    t0_idx: usize,
+    max_phase: f64,
+    frac: f64,
+) -> f64 {
+    let mut p = params_zero_t0.to_vec();
+    p[t0_idx] = 0.0;
+    let eval_phase = |phase: f64| -> f64 {
+        let v = lightcurve_fitting::eval_model_flux(model, &p, &[phase])[0];
+        if v.is_finite() { v } else { 0.0 }
+    };
+
+    // Sample `phase = t - t0` over `[-max_phase, max_phase]` plus a fine `[-12, 4]` d sub-grid
+    // covering sub-day peaks (e.g., narrow `t_b < 0.1 d` afterglows and fast shock cooling).
+    const N: usize = 256;
+    let mut phases: Vec<f64> = (0..=N)
+        .map(|k| -max_phase + (2.0 * max_phase) * k as f64 / N as f64)
+        .collect();
+    let fine_lo = (-12.0_f64).max(-max_phase);
+    let fine_hi = 4.0_f64.min(max_phase);
+    if fine_hi > fine_lo {
+        for k in 0..=128 {
+            phases.push(fine_lo + (fine_hi - fine_lo) * k as f64 / 128.0);
+        }
+    }
+    phases.sort_by(|a, b| a.total_cmp(b));
+    phases.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
+
+    let vals = lightcurve_fitting::eval_model_flux(model, &p, &phases);
+    let (mut k_pk, mut f_pk) = (0usize, f64::NEG_INFINITY);
+    for (k, &v) in vals.iter().enumerate() {
+        if v.is_finite() && v > f_pk {
+            k_pk = k;
+            f_pk = v;
+        }
+    }
+    if !(f_pk.is_finite() && f_pk > 0.0) {
+        return 0.0;
+    }
+
+    // Golden-section peak refinement inside `[phases[k_pk - 1], phases[k_pk + 1]]`.
+    let (mut ga, mut gb) = (
+        phases[k_pk.saturating_sub(1)],
+        phases[(k_pk + 1).min(phases.len() - 1)],
+    );
+    let gr = 0.5 * (5f64.sqrt() - 1.0);
+    let (mut gc, mut gd) = (gb - gr * (gb - ga), ga + gr * (gb - ga));
+    let (mut fc, mut fd) = (eval_phase(gc), eval_phase(gd));
+    for _ in 0..48 {
+        if fc > fd {
+            gb = gd;
+            gd = gc;
+            fd = fc;
+            gc = gb - gr * (gb - ga);
+            fc = eval_phase(gc);
+        } else {
+            ga = gc;
+            gc = gd;
+            fc = fd;
+            gd = ga + gr * (gb - ga);
+            fd = eval_phase(gd);
+        }
+    }
+    let p_ref = 0.5 * (ga + gb);
+    let f_ref = eval_phase(p_ref);
+    let (p_pk, f_pk) = if f_ref >= f_pk {
+        (p_ref, f_ref)
+    } else {
+        (phases[k_pk], f_pk)
+    };
+    let target = frac * f_pk;
+
+    // Already faint enough at `t0 = 0` (`phase = 0`), provided the peak itself is at `phase >= 0`.
+    if p_pk >= 0.0 && eval_phase(0.0) <= target {
+        return 0.0;
+    }
+
+    // Bracket a point `left < p_pk` where `f(left) <= target`, extending down to `-512.0` if needed.
+    let mut right = p_pk;
+    let mut left = p_pk - 1.0;
+    let mut step = 1.0;
+    while eval_phase(left) > target && step < 512.0 {
+        right = left;
+        step *= 2.0;
+        left = p_pk - step;
+    }
+    if eval_phase(left) > target {
+        return 0.0;
+    }
+
+    for _ in 0..56 {
+        let mid = 0.5 * (left + right);
+        if eval_phase(mid) <= target {
+            left = mid;
+        } else {
+            right = mid;
+        }
+    }
+    (-0.5 * (left + right)).max(0.0)
+}
+
+/// Read a strictly positive parameter that may be stored as `log10_<key>`, `log_<key>` (natural log),
+/// or linear `<key>`, falling back to `default_linear.ln()`. `log10_` takes precedence if present.
+fn ln_param_key(
+    params: &HashMap<String, f64>,
+    log10_key: &str,
+    ln_key: &str,
+    lin_key: &str,
+    default_linear: f64,
+) -> f64 {
+    if let Some(&v) = params.get(log10_key) {
+        v * std::f64::consts::LN_10
+    } else if let Some(&v) = params.get(ln_key) {
+        v
+    } else if let Some(&v) = params.get(lin_key) {
+        v.max(1e-30).ln()
+    } else {
+        default_linear.max(1e-30).ln()
+    }
+}
+
 /// Maps TransientType to the appropriate SviModelName for lightcurve-fitting.
 fn default_model_for_type(
     transient_type: crate::types::TransientType,
@@ -462,6 +664,18 @@ impl LightcurveModel for ParametricModel {
                 max_phase,
             );
             let peak = peak * params[0].exp();
+            if peak.is_finite() && peak > 0.0 {
+                norm_flux.iter_mut().for_each(|f| *f /= peak);
+            }
+        } else if matches!(
+            model,
+            SviModelName::Tde
+                | SviModelName::Afterglow
+                | SviModelName::Arnett
+                | SviModelName::Magnetar
+                | SviModelName::ShockCooling
+        ) {
+            let (_, peak) = model_peak_flux(model, &params, max_phase);
             if peak.is_finite() && peak > 0.0 {
                 norm_flux.iter_mut().for_each(|f| *f /= peak);
             }
@@ -678,57 +892,169 @@ fn extract_model_params(instance: &TransientInstance, model: SviModelName) -> Ve
             ]
         }
         SviModelName::Tde => {
-            // TDE params: [log_a, b, t0, log_tau_rise, log_tau_fall, alpha, sigma_extra]
-            // Sigmoid rise × power-law decay: a * sig(phase/tau_rise) * (1+softplus(phase)/tau_fall)^(-alpha) + b
-            // Default log_a=ln(2)≈0.69 so peak flux ≈ 1.0 (sigmoid peaks at 0.5, × exp(ln2) = 1)
-            vec![
-                get("log_a", 0.69),
-                get("b", 0.0),
-                get("t0", 0.0),
-                get("log_tau_rise", 2.9),   // ln(18) ≈ 18 day rise
-                get("log_tau_fall", 4.1),   // ln(60) ≈ 60 day fall
-                get("alpha", 1.67),         // 5/3 power-law (TDE fallback)
-                0.0,                        // sigma_extra (noise, not used in forward eval)
-            ]
+            // lightcurve-fitting TDE params: [ln a, b, t0, ln tau_rise, ln tau_fall, alpha, sigma_extra]
+            let ln_a = ln_param_key(&instance.model_params, "log10_a", "log_a", "A", 2.0);
+            let b = instance
+                .model_params
+                .get("b")
+                .or_else(|| instance.model_params.get("baseline"))
+                .copied()
+                .unwrap_or(0.0);
+            let ln_tau_rise = ln_param_key(
+                &instance.model_params,
+                "log10_tau_rise",
+                "log_tau_rise",
+                "tau_rise",
+                18.0,
+            );
+            let ln_tau_fall = ln_param_key(
+                &instance.model_params,
+                "log10_tau_fall",
+                "log_tau_fall",
+                "tau_fall",
+                60.0,
+            );
+            let alpha = get("alpha", 5.0 / 3.0);
+            let mut p = vec![ln_a, b, 0.0, ln_tau_rise, ln_tau_fall, alpha, 0.0];
+            p[2] = instance.model_params.get("t0").copied().unwrap_or_else(|| {
+                solve_t0_for_onset(SviModelName::Tde, &p, 2, 365.0, PARAMETRIC_ONSET_FRACTION)
+            });
+            p
         }
         SviModelName::Afterglow => {
-            // Afterglow params: [F0, alpha, t0, c]
-            vec![
-                get("F0", 1.0),
-                get("alpha", -1.2),
-                get("t0", 0.0),
-                get("c", 0.0),
-            ]
+            // lightcurve-fitting Afterglow params: [ln a, t0, ln t_b, alpha1, alpha2, sigma_extra]
+            let ln_a = if instance.model_params.contains_key("log10_A")
+                || instance.model_params.contains_key("log_a")
+                || instance.model_params.contains_key("A")
+            {
+                ln_param_key(&instance.model_params, "log10_A", "log_a", "A", 1.0)
+            } else {
+                get("F0", 1.0).max(1e-30).ln()
+            };
+            let ln_t_b = ln_param_key(&instance.model_params, "log10_t_b", "log_t_b", "t_b", 1.0);
+            let (alpha1, alpha2) = if instance.model_params.contains_key("alpha1")
+                || instance.model_params.contains_key("alpha2")
+                || !instance.model_params.contains_key("alpha")
+            {
+                (get("alpha1", -0.8), get("alpha2", 1.6))
+            } else {
+                // Legacy single power-law decay caller supplying only "alpha"
+                let a = get("alpha", -1.2).abs();
+                (a, a)
+            };
+            let mut p = vec![ln_a, 0.0, ln_t_b, alpha1, alpha2, 0.0];
+            p[1] = instance.model_params.get("t0").copied().unwrap_or_else(|| {
+                if alpha1 < 0.0 && alpha2 > 0.0 {
+                    solve_t0_for_onset(
+                        SviModelName::Afterglow,
+                        &p,
+                        1,
+                        100.0,
+                        PARAMETRIC_ONSET_FRACTION,
+                    )
+                } else {
+                    0.0
+                }
+            });
+            p
         }
         SviModelName::Arnett => {
-            // Arnett params: [A, t0, tau_m, tau_ni, c]
-            vec![
-                get("A", 1.0),
-                get("t0", 0.0),
-                get("tau_m", 15.0),
-                get("tau_ni", 8.8),
-                get("c", 0.0),
-            ]
+            // lightcurve-fitting Arnett params: [ln a, t0, ln tau_m, logit_f, sigma_extra]
+            let ln_a = ln_param_key(&instance.model_params, "log10_A", "log_a", "A", 1.0);
+            let ln_tau_m = ln_param_key(
+                &instance.model_params,
+                "log10_tau_m",
+                "log_tau_m",
+                "tau_m",
+                15.0,
+            );
+            let logit_f = if let Some(&v) = instance.model_params.get("logit_f") {
+                v
+            } else if let Some(&v) = instance
+                .model_params
+                .get("f_ni")
+                .or_else(|| instance.model_params.get("f"))
+            {
+                let f = v.clamp(1e-6, 1.0 - 1e-6);
+                (f / (1.0 - f)).ln()
+            } else {
+                1.6
+            };
+            let mut p = vec![ln_a, 0.0, ln_tau_m, logit_f, 0.0];
+            p[1] = instance.model_params.get("t0").copied().unwrap_or_else(|| {
+                solve_t0_for_onset(
+                    SviModelName::Arnett,
+                    &p,
+                    1,
+                    90.0,
+                    PARAMETRIC_ONSET_FRACTION,
+                )
+            });
+            p
         }
         SviModelName::Magnetar => {
-            // Magnetar params: [A, t0, tau_sd, tau_d, sigma, c]
-            vec![
-                get("A", 1.0),
-                get("t0", 0.0),
-                get("tau_sd", 10.0),
-                get("tau_d", 5.0),
-                get("sigma", 3.0),
-                get("c", 0.0),
-            ]
+            // lightcurve-fitting Magnetar params: [ln a, t0, ln tau_sd, ln tau_diff, sigma_extra]
+            let ln_a = ln_param_key(&instance.model_params, "log10_A", "log_a", "A", 1.0);
+            let ln_tau_sd = ln_param_key(
+                &instance.model_params,
+                "log10_tau_sd",
+                "log_tau_sd",
+                "tau_sd",
+                10.0,
+            );
+            let ln_tau_diff = if instance.model_params.contains_key("log10_tau_diff")
+                || instance.model_params.contains_key("log_tau_diff")
+                || instance.model_params.contains_key("tau_diff")
+            {
+                ln_param_key(
+                    &instance.model_params,
+                    "log10_tau_diff",
+                    "log_tau_diff",
+                    "tau_diff",
+                    5.0,
+                )
+            } else {
+                get("tau_d", 5.0).max(1e-30).ln()
+            };
+            let mut p = vec![ln_a, 0.0, ln_tau_sd, ln_tau_diff, 0.0];
+            p[1] = instance.model_params.get("t0").copied().unwrap_or_else(|| {
+                solve_t0_for_onset(
+                    SviModelName::Magnetar,
+                    &p,
+                    1,
+                    60.0,
+                    PARAMETRIC_ONSET_FRACTION,
+                )
+            });
+            p
         }
         SviModelName::ShockCooling => {
-            // ShockCooling params: [A, t0, a, c]
-            vec![
-                get("A", 1.0),
-                get("t0", 0.0),
-                get("a", 0.5),
-                get("c", 0.0),
-            ]
+            // lightcurve-fitting ShockCooling params: [ln a, t0, n, ln tau_tr, sigma_extra]
+            let ln_a = ln_param_key(&instance.model_params, "log10_A", "log_a", "A", 1.0);
+            let n = instance
+                .model_params
+                .get("n")
+                .or_else(|| instance.model_params.get("a"))
+                .copied()
+                .unwrap_or(0.5);
+            let ln_tau_tr = ln_param_key(
+                &instance.model_params,
+                "log10_tau_tr",
+                "log_tau_tr",
+                "tau_tr",
+                5.0,
+            );
+            let mut p = vec![ln_a, 0.0, n, ln_tau_tr, 0.0];
+            p[1] = instance.model_params.get("t0").copied().unwrap_or_else(|| {
+                solve_t0_for_onset(
+                    SviModelName::ShockCooling,
+                    &p,
+                    1,
+                    60.0,
+                    PARAMETRIC_ONSET_FRACTION,
+                )
+            });
+            p
         }
     }
 }
@@ -1130,6 +1456,205 @@ mod villar_tests {
                          100.0 * zero as f64 / insts.len() as f64, stats(&mut half));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod other_parametric_tests {
+    //! Regression tests for Tde, Afterglow, Arnett, Magnetar, and ShockCooling parameter mapping,
+    //! peak normalization, and faint explosion onset.
+    use super::*;
+    use crate::population::generator::{AfterglowPopulation, TdePopulation};
+    use crate::population::PopulationGenerator;
+    use crate::types::{Band, SkyCoord, TransientType};
+    use rand::rngs::SmallRng;
+    use rand::SeedableRng;
+
+    fn eval_rest_r(model: &ParametricModel, inst: &TransientInstance, step: f64) -> (Vec<f64>, Vec<f64>) {
+        let max_phase = model.max_phase_days_for_instance(inst);
+        let n = (max_phase / step).floor() as usize;
+        let t_rest: Vec<f64> = (0..=n).map(|k| k as f64 * step).collect();
+        let mjd: Vec<f64> = t_rest.iter().map(|&t| inst.t_exp + t * (1.0 + inst.z)).collect();
+        let bands = vec![Band::new("r"); mjd.len()];
+        let ev = model.evaluate(inst, &mjd, &bands).unwrap();
+        (t_rest, ev.apparent_mags["r"].clone())
+    }
+
+    fn clean_instance(
+        transient_type: TransientType,
+        peak_abs_mag: f64,
+        params: HashMap<String, f64>,
+    ) -> TransientInstance {
+        TransientInstance {
+            coord: SkyCoord::new(0.0, 0.0),
+            z: 0.0,
+            d_l: 1e-5, // 10 pc -> distance modulus 0
+            t_exp: 60000.0,
+            peak_abs_mag,
+            transient_type,
+            model_params: params,
+            mw_extinction_av: 0.0,
+            host_extinction_av: 0.0,
+        }
+    }
+
+    #[test]
+    fn tde_normalized_and_faint_at_explosion() {
+        let mut rng = SmallRng::seed_from_u64(42);
+        let pop = TdePopulation::new(100.0, 0.5, -19.5, 60000.0, 60001.0);
+        let model = ParametricModel::new();
+        for inst in pop.generate(25, &mut rng) {
+            let mut clean = inst.clone();
+            clean.z = 0.0;
+            clean.d_l = 1e-5;
+            clean.mw_extinction_av = 0.0;
+            clean.host_extinction_av = 0.0;
+            let (t, m) = eval_rest_r(&model, &clean, 0.25);
+            let m_pk = m.iter().copied().fold(f64::INFINITY, f64::min);
+            assert!((m_pk - clean.peak_abs_mag).abs() < 0.01, "TDE peak {m_pk} vs {}", clean.peak_abs_mag);
+            assert!(m[0] - m_pk >= 4.8, "TDE onset delta {} < 4.8 mag (m[0]={}, m_pk={})", m[0] - m_pk, m[0], m_pk);
+            assert!(m.iter().all(|&x| x.is_finite() && x < 90.0), "TDE curve dropped to sentinel or NaN over {:?}", t.last());
+        }
+    }
+
+    #[test]
+    fn afterglow_broken_power_law_and_legacy_decay() {
+        // Rising + broken power law (default alpha1 < 0 < alpha2)
+        let mut p1 = HashMap::new();
+        p1.insert("t_b".into(), 2.0);
+        p1.insert("alpha1".into(), -0.8);
+        p1.insert("alpha2".into(), 1.6);
+        let model = ParametricModel::new().with_model(SviModelName::Afterglow);
+        let inst1 = clean_instance(TransientType::Afterglow, -23.0, p1);
+        let (t1, m1) = eval_rest_r(&model, &inst1, 0.05);
+        let (k1, m_pk1) = m1.iter().enumerate().fold((0, f64::INFINITY), |a, (i, &v)| if v < a.1 { (i, v) } else { a });
+        assert!((m_pk1 - (-23.0)).abs() < 0.01, "Afterglow peak {m_pk1}");
+        assert!(m1[0] - m_pk1 >= 4.8, "Afterglow onset delta {}", m1[0] - m_pk1);
+        assert!(t1[k1] > 1.0 && t1[k1] < 20.0, "Afterglow t_pk={}", t1[k1]);
+        assert!(m1.iter().all(|&x| x.is_finite() && x < 90.0));
+
+        // Longer break time -> later peak
+        let mut p_slow = HashMap::new();
+        p_slow.insert("t_b".into(), 10.0);
+        p_slow.insert("alpha1".into(), -0.8);
+        p_slow.insert("alpha2".into(), 1.6);
+        let inst_slow = clean_instance(TransientType::Afterglow, -23.0, p_slow);
+        let (t_slow, m_slow) = eval_rest_r(&model, &inst_slow, 0.05);
+        let k_slow = m_slow.iter().enumerate().min_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        assert!(t_slow[k_slow] > t1[k1], "Larger t_b should peak later: {} vs {}", t_slow[k_slow], t1[k1]);
+
+        // Legacy monotonic decay caller supplying only "alpha"
+        let mut p_leg = HashMap::new();
+        p_leg.insert("alpha".into(), -1.2);
+        let inst_leg = clean_instance(TransientType::Afterglow, -22.0, p_leg);
+        let (_, m_leg) = eval_rest_r(&model, &inst_leg, 0.1);
+        let m_pk_leg = m_leg.iter().copied().fold(f64::INFINITY, f64::min);
+        assert!((m_pk_leg - (-22.0)).abs() < 0.01);
+        assert!(*m_leg.last().unwrap() > m_leg[0], "Legacy decay must fade");
+        assert!(m_leg.iter().all(|&x| x.is_finite() && x < 90.0));
+
+        // AfterglowPopulation instances must evaluate cleanly without panic
+        let mut rng = SmallRng::seed_from_u64(77);
+        let pop = AfterglowPopulation::new(1.0, 2.0, -23.0, 60000.0, 60001.0);
+        for inst in pop.generate(20, &mut rng) {
+            let mut clean = inst.clone();
+            clean.z = 0.0;
+            clean.d_l = 1e-5;
+            clean.mw_extinction_av = 0.0;
+            clean.host_extinction_av = 0.0;
+            let (_, m) = eval_rest_r(&model, &clean, 0.1);
+            let m_pk = m.iter().copied().fold(f64::INFINITY, f64::min);
+            assert!((m_pk - clean.peak_abs_mag).abs() < 0.02);
+            assert!(m[0] - m_pk >= 4.8);
+            assert!(m.iter().all(|&x| x.is_finite() && x < 90.0));
+        }
+    }
+
+    #[test]
+    fn arnett_magnetar_shockcooling_mappings_and_precedence() {
+        // Arnett: tau_m=15 d should peak in ~15-35 d (not ~27 mag faint), and longer tau_m peaks later
+        let model_ar = ParametricModel::new().with_model(SviModelName::Arnett);
+        let mut p_fast = HashMap::new();
+        p_fast.insert("tau_m".into(), 6.0);
+        p_fast.insert("f_ni".into(), 0.8);
+        let mut p_slow = HashMap::new();
+        p_slow.insert("log10_tau_m".into(), 22.0_f64.log10());
+        p_slow.insert("tau_m".into(), 2.0); // log10_ wins over linear
+        let (tf, mf) = eval_rest_r(&model_ar, &clean_instance(TransientType::SupernovaIa, -19.0, p_fast), 0.1);
+        let (ts, ms) = eval_rest_r(&model_ar, &clean_instance(TransientType::SupernovaIa, -19.0, p_slow), 0.1);
+        let (kf, m_pkf) = mf.iter().enumerate().min_by(|a, b| a.1.total_cmp(b.1)).unwrap();
+        let (ks, m_pks) = ms.iter().enumerate().min_by(|a, b| a.1.total_cmp(b.1)).unwrap();
+        assert!((m_pkf - (-19.0)).abs() < 0.01 && (m_pks - (-19.0)).abs() < 0.01);
+        assert!(mf[0] - m_pkf >= 4.8 && ms[0] - m_pks >= 4.8);
+        assert!(ts[ks] > tf[kf] + 5.0, "Arnett log10_tau_m precedence failed: {} vs {}", ts[ks], tf[kf]);
+        assert!(mf.iter().all(|&x| x.is_finite() && x < 90.0));
+        assert!(ms.iter().all(|&x| x.is_finite() && x < 90.0));
+
+        // Magnetar: tau_diff ordering & tau_d fallback
+        let model_mg = ParametricModel::new().with_model(SviModelName::Magnetar);
+        let mut pm1 = HashMap::new();
+        pm1.insert("tau_sd".into(), 6.0);
+        pm1.insert("tau_d".into(), 3.0);
+        let mut pm2 = HashMap::new();
+        pm2.insert("tau_sd".into(), 20.0);
+        pm2.insert("tau_diff".into(), 12.0);
+        let (tm1, mm1) = eval_rest_r(&model_mg, &clean_instance(TransientType::Custom, -20.0, pm1), 0.1);
+        let (tm2, mm2) = eval_rest_r(&model_mg, &clean_instance(TransientType::Custom, -20.0, pm2), 0.1);
+        let (km1, pk1) = mm1.iter().enumerate().min_by(|a, b| a.1.total_cmp(b.1)).unwrap();
+        let (km2, pk2) = mm2.iter().enumerate().min_by(|a, b| a.1.total_cmp(b.1)).unwrap();
+        assert!((pk1 - (-20.0)).abs() < 0.01 && (pk2 - (-20.0)).abs() < 0.01);
+        assert!(mm1[0] - pk1 >= 4.8 && mm2[0] - pk2 >= 4.8);
+        assert!(tm2[km2] > tm1[km1] + 2.0, "Magnetar peak should shift later: {} vs {}", tm2[km2], tm1[km1]);
+        assert!(mm1.iter().all(|&x| x.is_finite() && x < 90.0));
+        assert!(mm2.iter().all(|&x| x.is_finite() && x < 90.0));
+
+        // ShockCooling: tau_tr read cleanly (not from "c"), peak normalized, faint onset
+        let model_sc = ParametricModel::new().with_model(SviModelName::ShockCooling);
+        let mut ps1 = HashMap::new();
+        ps1.insert("n".into(), 0.5);
+        ps1.insert("tau_tr".into(), 2.0);
+        let mut ps2 = HashMap::new();
+        ps2.insert("n".into(), 0.5);
+        ps2.insert("tau_tr".into(), 10.0);
+        let (ts1, ms1) = eval_rest_r(&model_sc, &clean_instance(TransientType::SupernovaIIb, -17.0, ps1), 0.05);
+        let (_ts2, ms2) = eval_rest_r(&model_sc, &clean_instance(TransientType::SupernovaIIb, -17.0, ps2), 0.05);
+        let pk_sc1 = ms1.iter().copied().fold(f64::INFINITY, f64::min);
+        let pk_sc2 = ms2.iter().copied().fold(f64::INFINITY, f64::min);
+        assert!((pk_sc1 - (-17.0)).abs() < 0.01 && (pk_sc2 - (-17.0)).abs() < 0.01);
+        assert!(ms1[0] - pk_sc1 >= 4.8 && ms2[0] - pk_sc2 >= 4.8);
+        // Larger tau_tr -> brighter later tail
+        let idx_10d = ts1.iter().position(|&t| (t - 10.0).abs() < 1e-6).unwrap();
+        assert!(ms2[idx_10d] < ms1[idx_10d] - 1.0, "Larger tau_tr should stay brighter at 10 d: {} vs {}", ms2[idx_10d], ms1[idx_10d]);
+        assert!(ms1[..=200].iter().all(|&x| x.is_finite() && x < 90.0));
+        assert!(ms1.iter().all(|&x| x.is_finite()));
+        assert!(!(1..ms1.len()).any(|k| ms1[k] >= 99.0 && ms1[k - 1] < pk_sc1 + 10.0));
+        assert!(ms2.iter().all(|&x| x.is_finite() && x < 90.0));
+    }
+
+    #[test]
+    fn parse_svi_model_name_covers_all_templates_and_narrow_afterglow_peak() {
+        assert_eq!(parse_svi_model_name("Bazin"), Some(SviModelName::Bazin));
+        assert_eq!(parse_svi_model_name("villar"), Some(SviModelName::Villar));
+        assert_eq!(parse_svi_model_name("TDE"), Some(SviModelName::Tde));
+        assert_eq!(parse_svi_model_name("arnett"), Some(SviModelName::Arnett));
+        assert_eq!(parse_svi_model_name("magnetar"), Some(SviModelName::Magnetar));
+        assert_eq!(parse_svi_model_name("ShockCooling"), Some(SviModelName::ShockCooling));
+        assert_eq!(parse_svi_model_name("shock_cooling"), Some(SviModelName::ShockCooling));
+        assert_eq!(parse_svi_model_name("afterglow"), Some(SviModelName::Afterglow));
+        assert_eq!(parse_svi_model_name("MetzgerKN"), Some(SviModelName::MetzgerKN));
+        assert_eq!(parse_svi_model_name("unknown_model"), None);
+
+        // Very narrow t_b = 0.02 d afterglow inside 100 d window must still peak-normalize cleanly
+        let model = ParametricModel::new().with_model(SviModelName::Afterglow);
+        let mut p_narrow = HashMap::new();
+        p_narrow.insert("t_b".into(), 0.02);
+        p_narrow.insert("alpha1".into(), -0.8);
+        p_narrow.insert("alpha2".into(), 1.8);
+        let inst = clean_instance(TransientType::Afterglow, -23.0, p_narrow);
+        let (_, m) = eval_rest_r(&model, &inst, 0.005);
+        let m_pk = m.iter().copied().fold(f64::INFINITY, f64::min);
+        assert!((m_pk - (-23.0)).abs() < 0.01, "Narrow afterglow peak {m_pk} vs -23.0");
+        assert!(m[0] - m_pk >= 4.8, "Narrow afterglow onset delta {} < 4.8", m[0] - m_pk);
     }
 }
 

@@ -19,7 +19,7 @@ use survey_sim::population::grb::{
     GrbCatalog, GrbPopulation, OffAxisGrbPopulation, OnAxisGrbPopulation,
 };
 use survey_sim::population::PopulationGenerator;
-use survey_sim::types::{Band, Cosmology, TransientInstance};
+use survey_sim::types::{Band, Cosmology, SkyCoord, TransientInstance, TransientType};
 
 const BANDS: &[&str] = &["g", "r", "i", "z"];
 
@@ -542,11 +542,10 @@ fn regression_tde_gaussian_and_luminosity_function() {
             name: "TDE(Gaussian)",
             model_override: None,
             step_rest_days: 0.5,
-            // TDE sets t0=0, so sigmoid=0.5 at explosion; peak occurs between 0 and ~60 d.
-            t_pk_bounds: (0.0, 80.0),
-            t_half_fade_bounds: (5.0, 200.0),
-            min_onset_delta_mag: None,
-            exact_peak_normalized: false,
+            t_pk_bounds: (10.0, 290.0),
+            t_half_fade_bounds: (5.0, 355.0),
+            min_onset_delta_mag: Some(4.8),
+            exact_peak_normalized: true,
             min_distinct_shapes: 20,
         },
         35,
@@ -561,10 +560,10 @@ fn regression_tde_gaussian_and_luminosity_function() {
             name: "TDE(Yao23LF)",
             model_override: None,
             step_rest_days: 0.5,
-            t_pk_bounds: (0.0, 80.0),
-            t_half_fade_bounds: (5.0, 200.0),
-            min_onset_delta_mag: None,
-            exact_peak_normalized: false,
+            t_pk_bounds: (10.0, 290.0),
+            t_half_fade_bounds: (5.0, 355.0),
+            min_onset_delta_mag: Some(4.8),
+            exact_peak_normalized: true,
             min_distinct_shapes: 15,
         },
         25,
@@ -699,16 +698,29 @@ fn regression_kilonova_metzger_ensemble_and_fixed() {
 
 #[test]
 fn regression_afterglow_and_blastwave_self_contained() {
-    // 1. Verify AfterglowPopulation generates diverse, valid parameter draws.
+    // 1. Verify AfterglowPopulation through ParametricModel(Afterglow) across bands and z.
     let ag_pop = AfterglowPopulation::new(1.0, 2.0, -23.0, 60000.0, 60100.0);
-    let mut rng = SmallRng::seed_from_u64(301);
-    let ag_insts = ag_pop.generate(50, &mut rng);
-    assert_eq!(ag_insts.len(), 50);
+    let ag_insts = run_parametric_class_regression(
+        &ag_pop,
+        &ClassSpec {
+            name: "Afterglow(Parametric)",
+            model_override: Some(SviModelName::Afterglow),
+            step_rest_days: 0.1,
+            t_pk_bounds: (1.0, 45.0),
+            t_half_fade_bounds: (0.3, 50.0),
+            min_onset_delta_mag: Some(4.8),
+            exact_peak_normalized: true,
+            min_distinct_shapes: 20,
+        },
+        40,
+        301,
+    );
     let e_isos: HashSet<i64> = ag_insts
         .iter()
         .map(|i| (i.model_params["E_iso"].log10() * 100.0).round() as i64)
         .collect();
     assert!(e_isos.len() >= 20, "AfterglowPopulation E_iso values should be diverse");
+    let mut rng = SmallRng::seed_from_u64(302);
 
     // 2. Self-contained BlastwaveModel regression with inline GrbCatalog (no external HDF5/grid).
     let csv_data = "\
@@ -809,4 +821,129 @@ z,d_L,Eiso,Gamma_0,thv,logn0,logepse,logepsB,logthc,p,av,p_rvs,logepse_rvs,logep
         )
         .expect("blastwave sentinel");
     assert_eq!(sent_eval.apparent_mags["r"], vec![99.0, 99.0]);
+}
+
+#[derive(Clone, Copy)]
+enum SyntheticParametricKind {
+    Arnett,
+    Magnetar,
+    ShockCooling,
+}
+
+struct SyntheticParametricPopulation {
+    kind: SyntheticParametricKind,
+    transient_type: TransientType,
+    peak_abs_mag: f64,
+}
+
+impl PopulationGenerator for SyntheticParametricPopulation {
+    fn generate(&self, n: usize, rng: &mut dyn rand::RngCore) -> Vec<TransientInstance> {
+        use rand::Rng;
+        let cosmo = Cosmology::default();
+        (0..n)
+            .map(|_| {
+                let z = rng.random_range(0.02..0.45);
+                let mut params = HashMap::new();
+                match self.kind {
+                    SyntheticParametricKind::Arnett => {
+                        params.insert("tau_m".into(), rng.random_range(6.0..28.0));
+                        params.insert("f_ni".into(), rng.random_range(0.55..0.95));
+                    }
+                    SyntheticParametricKind::Magnetar => {
+                        params.insert("tau_sd".into(), rng.random_range(3.0..25.0));
+                        params.insert("tau_diff".into(), rng.random_range(3.0..15.0));
+                    }
+                    SyntheticParametricKind::ShockCooling => {
+                        params.insert("n".into(), rng.random_range(0.3..0.8));
+                        params.insert("tau_tr".into(), rng.random_range(2.0..12.0));
+                    }
+                }
+                TransientInstance {
+                    coord: SkyCoord::new(rng.random_range(0.0..360.0), rng.random_range(-70.0..70.0)),
+                    z,
+                    d_l: cosmo.luminosity_distance(z),
+                    t_exp: 60000.0 + rng.random_range(0.0..50.0),
+                    peak_abs_mag: self.peak_abs_mag + rng.random_range(-0.6..0.6),
+                    transient_type: self.transient_type,
+                    model_params: params,
+                    mw_extinction_av: rng.random_range(0.0..0.15),
+                    host_extinction_av: rng.random_range(0.0..0.25),
+                }
+            })
+            .collect()
+    }
+
+    fn volumetric_rate(&self) -> f64 {
+        100.0
+    }
+
+    fn transient_type(&self) -> TransientType {
+        self.transient_type
+    }
+}
+
+#[test]
+fn regression_arnett_magnetar_shockcooling_parametric() {
+    let arnett_pop = SyntheticParametricPopulation {
+        kind: SyntheticParametricKind::Arnett,
+        transient_type: TransientType::SupernovaIa,
+        peak_abs_mag: -19.0,
+    };
+    run_parametric_class_regression(
+        &arnett_pop,
+        &ClassSpec {
+            name: "Arnett(Parametric)",
+            model_override: Some(SviModelName::Arnett),
+            step_rest_days: 0.1,
+            t_pk_bounds: (8.0, 50.0),
+            t_half_fade_bounds: (10.0, 88.0),
+            min_onset_delta_mag: Some(4.8),
+            exact_peak_normalized: true,
+            min_distinct_shapes: 20,
+        },
+        30,
+        401,
+    );
+
+    let magnetar_pop = SyntheticParametricPopulation {
+        kind: SyntheticParametricKind::Magnetar,
+        transient_type: TransientType::Custom,
+        peak_abs_mag: -20.5,
+    };
+    run_parametric_class_regression(
+        &magnetar_pop,
+        &ClassSpec {
+            name: "Magnetar(Parametric)",
+            model_override: Some(SviModelName::Magnetar),
+            step_rest_days: 0.1,
+            t_pk_bounds: (2.0, 30.0),
+            t_half_fade_bounds: (2.0, 55.0),
+            min_onset_delta_mag: Some(4.8),
+            exact_peak_normalized: true,
+            min_distinct_shapes: 20,
+        },
+        30,
+        402,
+    );
+
+    let sc_pop = SyntheticParametricPopulation {
+        kind: SyntheticParametricKind::ShockCooling,
+        transient_type: TransientType::SupernovaIIb,
+        peak_abs_mag: -17.0,
+    };
+    run_parametric_class_regression(
+        &sc_pop,
+        &ClassSpec {
+            name: "ShockCooling(Parametric)",
+            model_override: Some(SviModelName::ShockCooling),
+            step_rest_days: 0.05,
+            t_pk_bounds: (0.4, 6.0),
+            t_half_fade_bounds: (0.4, 15.0),
+            min_onset_delta_mag: Some(4.8),
+            exact_peak_normalized: true,
+            min_distinct_shapes: 20,
+        },
+        30,
+        403,
+    );
 }

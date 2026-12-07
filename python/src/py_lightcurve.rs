@@ -5,7 +5,7 @@ use pyo3::prelude::*;
 use survey_sim::lightcurve::blastwave_model::BlastwaveModel;
 use survey_sim::lightcurve::python_model::python_result_to_evaluation;
 use survey_sim::lightcurve::{LightcurveEvaluation, LightcurveModel, LightcurveError};
-use survey_sim::lightcurve::parametric::ParametricModel;
+use survey_sim::lightcurve::parametric::{parse_svi_model_name, ParametricModel};
 use survey_sim::types::{Band, TransientInstance};
 
 /// Python wrapper for ParametricModel (MetzgerKN, etc.).
@@ -45,7 +45,7 @@ impl PyMetzgerKNModel {
 #[pyclass]
 #[pyo3(name = "ParametricModel")]
 pub struct PyParametricModel {
-    pub(crate) model_name: Option<String>,
+    pub(crate) model_override: Option<lightcurve_fitting::SviModelName>,
     pub(crate) max_phase_days: Option<f64>,
 }
 
@@ -53,27 +53,26 @@ pub struct PyParametricModel {
 impl PyParametricModel {
     #[new]
     #[pyo3(signature = (model_name=None, max_phase_days=None))]
-    fn new(model_name: Option<String>, max_phase_days: Option<f64>) -> Self {
-        Self {
-            model_name,
+    fn new(model_name: Option<String>, max_phase_days: Option<f64>) -> PyResult<Self> {
+        let model_override = match model_name {
+            Some(ref name) => Some(parse_svi_model_name(name).ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err(format!(
+                    "Unknown ParametricModel template '{name}'. Expected one of: \
+                     bazin, villar, tde, arnett, magnetar, shockcooling, afterglow, metzgerkn"
+                ))
+            })?),
+            None => None,
+        };
+        Ok(Self {
+            model_override,
             max_phase_days,
-        }
+        })
     }
 }
 
 impl PyParametricModel {
     pub fn to_model(&self) -> ParametricModel {
-        let mut model = if let Some(ref name) = self.model_name {
-            use lightcurve_fitting::SviModelName;
-            let svi = match name.to_lowercase().as_str() {
-                "tde" => SviModelName::Tde,
-                "bazin" => SviModelName::Bazin,
-                "villar" => SviModelName::Villar,
-                "arnett" => SviModelName::Arnett,
-                "afterglow" => SviModelName::Afterglow,
-                "metzgerkn" | "metzger" => SviModelName::MetzgerKN,
-                _ => SviModelName::Bazin,
-            };
+        let mut model = if let Some(svi) = self.model_override {
             ParametricModel::new().with_model(svi)
         } else {
             ParametricModel::new()
