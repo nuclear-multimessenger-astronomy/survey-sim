@@ -94,7 +94,13 @@ def _ensure_observing_scenario(run):
     return str(p)
 
 
-def load_ztf_survey(start="201803", end="202603", nside=64, program_ids=None):
+def load_ztf_survey(
+    start="201803",
+    end="202603",
+    nside=64,
+    program_ids=None,
+    impute_unalerted_quadrants=True,
+):
     """Load ZTF boom-pipeline survey, auto-downloading from HF if needed.
 
     Parameters
@@ -108,16 +114,31 @@ def load_ztf_survey(start="201803", end="202603", nside=64, program_ids=None):
     program_ids : list[int] or None
         Optional ZTF ``programid`` filter (e.g. ``[1, 2]`` for public + partnership
         or ``[1]`` for public MSIP archive). Defaults to ``None`` (all programs).
+    impute_unalerted_quadrants : bool
+        Impute median exposure `diffmaglim` on active unalerted quadrants using
+        nearby hardware liveness (default: ``True``).
 
     Returns
     -------
     SurveyStore
     """
     paths = _ensure_ztf_boom(start=start, end=end)
-    return SurveyStore.from_ztf_boom(paths, nside=nside, program_ids=program_ids)
+    return SurveyStore.from_ztf_boom(
+        paths,
+        nside=nside,
+        program_ids=program_ids,
+        impute_unalerted_quadrants=impute_unalerted_quadrants,
+    )
 
 
-def load_ztf_survey_local(data_dir, start="201803", end="202103", nside=64, program_ids=None):
+def load_ztf_survey_local(
+    data_dir,
+    start="201803",
+    end="202103",
+    nside=64,
+    program_ids=None,
+    impute_unalerted_quadrants=True,
+):
     """Load ZTF boom-pipeline survey from a local directory of HDF5 files.
 
     Parameters
@@ -132,6 +153,9 @@ def load_ztf_survey_local(data_dir, start="201803", end="202103", nside=64, prog
         HEALPix NSIDE for spatial indexing.
     program_ids : list[int] or None
         Optional ZTF ``programid`` filter (e.g. ``[1, 2]`` or ``[1]``).
+    impute_unalerted_quadrants : bool
+        Impute median exposure `diffmaglim` on active unalerted quadrants using
+        nearby hardware liveness (default: ``True``).
     """
     from pathlib import Path
     data_dir = Path(data_dir)
@@ -140,7 +164,12 @@ def load_ztf_survey_local(data_dir, start="201803", end="202103", nside=64, prog
              if start <= f.stem.split("_")[1] <= end]
     if not paths:
         raise FileNotFoundError(f"No ZTF HDF5 files in {data_dir} for range {start}-{end}")
-    return SurveyStore.from_ztf_boom(paths, nside=nside, program_ids=program_ids)
+    return SurveyStore.from_ztf_boom(
+        paths,
+        nside=nside,
+        program_ids=program_ids,
+        impute_unalerted_quadrants=impute_unalerted_quadrants,
+    )
 
 
 def load_gw_events(run="O5a"):

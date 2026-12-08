@@ -107,3 +107,45 @@ def test_from_ztf_boom_program_ids_and_quadrant_depth_at(tmp_path):
     # Central inter-CCD chip gap at (0.2, 0.0) -> rejected with 0.0 depth!
     assert s_p12.query(0.2, 0.0, 59999.0, 60002.0) == []
     assert s_p12.depth_at(0, 0.2, 0.0) == 0.0
+
+
+def test_from_ztf_boom_hardware_liveness_imputation(tmp_path):
+    dtype = np.dtype([
+        ("obsjd", "<f8"),
+        ("field", "<i2"),
+        ("rcid", "i1"),
+        ("ra", "<f8"),
+        ("dec", "<f8"),
+        ("nalertpackets", "<i2"),
+        ("programid", "i1"),
+        ("expid", "<i4"),
+        ("fid", "i1"),
+        ("scimaglim", "<f4"),
+        ("diffmaglim", "<f4"),
+        ("sciinpseeing", "<f4"),
+        ("difffwhm", "<f4"),
+        ("exptime", "<i2"),
+    ])
+    rows_list = []
+    # 120 epochs spaced 0.2 d apart (24 days): >=15 exposures per 3-day side window
+    for epoch in range(120):
+        jd = 2460000.5 + epoch * 0.2
+        rows_list.append((jd, 9999, 0, 0.2, 0.0, 5, 1, 100 + epoch, 2, 21.0, 20.5, 2.0, 2.1, 30))
+        if epoch % 2 == 0:
+            rows_list.append((jd, 9999, 1, 0.2, 0.0, 5, 1, 100 + epoch, 2, 21.0, 20.4, 2.0, 2.1, 30))
+        if epoch < 40 or epoch > 80:
+            rows_list.append((jd, 9999, 2, 0.2, 0.0, 5, 1, 100 + epoch, 2, 21.0, 20.3, 2.0, 2.1, 30))
+    rows = np.array(rows_list, dtype=dtype)
+    h5_file = tmp_path / "ztf_202304.h5"
+    with h5py.File(h5_file, "w") as f:
+        f.create_dataset("observations", data=rows)
+
+    s_imp = SurveyStore.from_ztf_boom([str(h5_file)], program_ids=[1], impute_unalerted_quadrants=True)
+    # Epoch 1 (odd): rcid=1 (at 2.36, -2.44) is unalerted in this exposure but live -> imputed
+    assert s_imp.depth_at(1, 2.36, -2.44) > 20.0
+    # Epoch 60 (mid-outage): rcid=2 (at 2.36, -3.50: SE CCD SW quadrant) is offline -> masked 0.0
+    assert s_imp.depth_at(60, 2.36, -3.50) == 0.0
+    assert s_imp.depth_at(0, 2.36, -3.50) > 20.0
+    # Explicit impute_unalerted_quadrants=False keeps odd-epoch rcid=1 at 0.0
+    s_raw = SurveyStore.from_ztf_boom([str(h5_file)], program_ids=[1], impute_unalerted_quadrants=False)
+    assert s_raw.depth_at(1, 2.36, -2.44) == 0.0

@@ -49,12 +49,13 @@ fn test_yaml_roundtrip() {
 #[test]
 fn test_extinction_from_instrument() {
     let rubin = InstrumentConfig::rubin();
-    assert!((rubin.extinction_ratio("u") - 1.56).abs() < 1e-10);
-    assert!((rubin.extinction_ratio("g") - 1.31).abs() < 1e-10);
-    assert!((rubin.extinction_ratio("r") - 1.0).abs() < 1e-10);
-    assert!((rubin.extinction_ratio("y") - 0.47).abs() < 1e-10);
-    // Fallback for band not in config
-    assert!((rubin.extinction_ratio("J") - 0.29).abs() < 1e-10);
+    assert!((rubin.extinction_ratio("u") - 1.546).abs() < 1e-10);
+    assert!((rubin.extinction_ratio("g") - 1.205).abs() < 1e-10);
+    assert!((rubin.extinction_ratio("r") - 0.833).abs() < 1e-10);
+    assert!((rubin.extinction_ratio("y") - 0.388).abs() < 1e-10);
+    // Fallback for band not in config (SF11 Table 6, R_V=3.1)
+    assert!((rubin.extinction_ratio("J") - 0.259).abs() < 1e-10);
+    assert!((rubin.extinction_ratio("V") - 1.000).abs() < 1e-10);
 }
 
 #[test]
@@ -66,11 +67,15 @@ fn test_extinction_with_instrument() {
 
     // With instrument
     let a_u = extinction_in_band_with_instrument(a_v, "u", Some(&rubin));
-    assert!((a_u - 1.56).abs() < 1e-10);
+    assert!((a_u - 1.546).abs() < 1e-10);
 
-    // Without instrument (None) — same fallback
+    // Without instrument (None) — same SF11 fallback
     let a_u_none = extinction_in_band_with_instrument(a_v, "u", None);
-    assert!((a_u_none - 1.56).abs() < 1e-10);
+    assert!((a_u_none - 1.546).abs() < 1e-10);
+
+    // Sloan r vs Johnson V distinction
+    assert!((extinction_in_band_with_instrument(1.0, "r", None) - 0.833).abs() < 1e-10);
+    assert!((extinction_in_band_with_instrument(1.0, "V", None) - 1.000).abs() < 1e-10);
 }
 
 #[test]

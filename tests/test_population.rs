@@ -48,4 +48,7 @@ fn test_redshift_distribution_skewed_high() {
 fn test_volumetric_rate() {
     let pop = KilonovaPopulation::new(1000.0, 0.3, -16.0, 60000.0, 63652.0);
     assert!((pop.volumetric_rate() - 1000.0).abs() < 1e-10);
+    // Fiducial default host_av is 0.0 unless explicitly opted in
+    let instances = pop.generate(50, &mut rand::rngs::SmallRng::seed_from_u64(42));
+    assert!(instances.iter().all(|i| i.host_extinction_av == 0.0));
 }

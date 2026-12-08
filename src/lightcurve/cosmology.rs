@@ -223,7 +223,8 @@ pub fn k_correction_bolometric(z: f64) -> f64 {
 }
 
 /// Milky Way extinction in a specific band given A_V.
-/// Uses Cardelli et al. (1989) R_V=3.1 ratios for common bands.
+/// Uses Schlafly & Finkbeiner (2011, ApJ 737, 103, Table 6, R_V = 3.1) ratios normalized
+/// to Landolt V (A_V / E(B-V)_SFD = 2.742) for common Sloan/LSST/ZTF and Johnson/Bessell bands.
 /// If an `InstrumentConfig` is provided, its extinction coefficients take precedence.
 pub fn extinction_in_band(a_v: f64, band: &str) -> f64 {
     extinction_in_band_with_instrument(a_v, band, None)
@@ -242,16 +243,22 @@ pub fn extinction_in_band_with_instrument(
         // UV (Cardelli+1989 R_V=3.1 extrapolation)
         "FUV" => 8.4,
         "NUV" => 8.0,
-        // Optical/NIR
-        "u" | "U" | "lsstu" | "sdssu" => 1.56,
-        "g" | "B" | "bessellb" | "ztfg" | "lsstg" | "sdssg" => 1.31,
-        "r" | "V" | "bessellv" | "ztfr" | "lsstr" | "sdssr" => 1.0,
-        "i" | "R" | "bessellr" | "ztfi" | "lssti" | "sdssi" => 0.75,
-        "z" | "lsstz" | "sdssz" => 0.55,
-        "y" | "Y" | "lssty" => 0.47,
-        "J" | "2massj" => 0.29,
-        "H" | "2massh" => 0.18,
-        "K" | "Ks" | "2massks" => 0.11,
+        // Optical/NIR: Schlafly & Finkbeiner (2011) Table 6 (R_V = 3.1), A_b / A_V
+        // with A_V / E(B-V)_SFD = 2.742
+        "u" | "lsstu" | "sdssu" => 1.546,
+        "U" => 1.581,
+        "g" | "ztfg" | "lsstg" | "sdssg" => 1.205,
+        "B" | "bessellb" => 1.322,
+        "r" | "ztfr" | "lsstr" | "sdssr" => 0.833,
+        "V" | "bessellv" => 1.000,
+        "i" | "ztfi" | "lssti" | "sdssi" => 0.619,
+        "R" | "bessellr" => 0.791,
+        "I" | "besselli" => 0.549,
+        "z" | "lsstz" | "sdssz" => 0.461,
+        "y" | "Y" | "lssty" => 0.388,
+        "J" | "2massj" => 0.259,
+        "H" | "2massh" => 0.164,
+        "K" | "Ks" | "2massks" => 0.110,
         _ => band_effective_wavelength_angstrom(band)
             .map(|lam| ccm89_a_over_av(lam, 3.1))
             .unwrap_or(1.0),

@@ -119,24 +119,29 @@ impl InstrumentConfig {
     }
 
     /// Get the extinction coefficient (A_band / A_V) for a band.
-    /// Falls back to hardcoded Cardelli values if not in the config.
+    /// Falls back to Schlafly & Finkbeiner (2011) Table 6 R_V=3.1 values if not in the config.
     pub fn extinction_ratio(&self, band: &str) -> f64 {
         if let Some(&ratio) = self.extinction_coefficients.get(band) {
             return ratio;
         }
-        // Fallback to standard Cardelli values.
+        // Fallback to Schlafly & Finkbeiner (2011) Table 6 (A_V / E(B-V)_SFD = 2.742).
         match band {
             "FUV" => 8.4,
             "NUV" => 8.0,
-            "u" | "U" => 1.56,
-            "g" | "B" | "bessellb" => 1.31,
-            "r" | "V" | "bessellv" => 1.0,
-            "i" | "R" | "bessellr" => 0.75,
-            "z" => 0.55,
-            "y" | "Y" => 0.47,
-            "J" => 0.29,
-            "H" => 0.18,
-            "K" | "Ks" => 0.11,
+            "u" | "lsstu" | "sdssu" => 1.546,
+            "U" => 1.581,
+            "g" | "ztfg" | "lsstg" | "sdssg" => 1.205,
+            "B" | "bessellb" => 1.322,
+            "r" | "ztfr" | "lsstr" | "sdssr" => 0.833,
+            "V" | "bessellv" => 1.000,
+            "i" | "ztfi" | "lssti" | "sdssi" => 0.619,
+            "R" | "bessellr" => 0.791,
+            "I" | "besselli" => 0.549,
+            "z" | "lsstz" | "sdssz" => 0.461,
+            "y" | "Y" | "lssty" => 0.388,
+            "J" | "2massj" => 0.259,
+            "H" | "2massh" => 0.164,
+            "K" | "Ks" | "2massks" => 0.110,
             _ => 1.0,
         }
     }
@@ -235,12 +240,12 @@ impl InstrumentConfig {
                 min_moon_sep_deg: 30.0,
             },
             extinction_coefficients: HashMap::from([
-                ("u".to_string(), 1.56),
-                ("g".to_string(), 1.31),
-                ("r".to_string(), 1.00),
-                ("i".to_string(), 0.75),
-                ("z".to_string(), 0.55),
-                ("y".to_string(), 0.47),
+                ("u".to_string(), 1.546),
+                ("g".to_string(), 1.205),
+                ("r".to_string(), 0.833),
+                ("i".to_string(), 0.619),
+                ("z".to_string(), 0.461),
+                ("y".to_string(), 0.388),
             ]),
         }
     }
@@ -307,9 +312,9 @@ impl InstrumentConfig {
                 min_moon_sep_deg: 15.0,
             },
             extinction_coefficients: HashMap::from([
-                ("g".to_string(), 1.31),
-                ("r".to_string(), 1.00),
-                ("i".to_string(), 0.75),
+                ("g".to_string(), 1.205),
+                ("r".to_string(), 0.833),
+                ("i".to_string(), 0.619),
             ]),
         }
     }
@@ -649,15 +654,15 @@ mod tests {
     #[test]
     fn test_extinction_ratio_from_config() {
         let rubin = InstrumentConfig::rubin();
-        assert!((rubin.extinction_ratio("u") - 1.56).abs() < 1e-10);
-        assert!((rubin.extinction_ratio("r") - 1.0).abs() < 1e-10);
+        assert!((rubin.extinction_ratio("u") - 1.546).abs() < 1e-10);
+        assert!((rubin.extinction_ratio("r") - 0.833).abs() < 1e-10);
     }
 
     #[test]
     fn test_extinction_ratio_fallback() {
         let rubin = InstrumentConfig::rubin();
-        // J is not in rubin's extinction_coefficients, should fall back to Cardelli
-        assert!((rubin.extinction_ratio("J") - 0.29).abs() < 1e-10);
+        // J is not in rubin's extinction_coefficients, should fall back to SF11 R_V=3.1
+        assert!((rubin.extinction_ratio("J") - 0.259).abs() < 1e-10);
     }
 
     #[test]

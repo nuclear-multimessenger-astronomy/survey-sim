@@ -96,9 +96,9 @@ impl KilonovaPopulation {
             mjd_min,
             mjd_max,
             cosmology: Cosmology::default(),
-            host_av_mean: 0.05,
-            host_av_std: 0.15,
-            host_av_max: 1.5,
+            host_av_mean: 0.0,
+            host_av_std: 0.0,
+            host_av_max: 0.0,
         }
     }
 
@@ -197,9 +197,9 @@ impl FixedMetzgerKilonovaPopulation {
             rate, z_max, mjd_min, mjd_max,
             cosmology: Cosmology::default(),
             mej, vej, kappa,
-            host_av_mean: 0.05,
-            host_av_std: 0.15,
-            host_av_max: 1.5,
+            host_av_mean: 0.0,
+            host_av_std: 0.0,
+            host_av_max: 0.0,
         }
     }
 
@@ -289,9 +289,9 @@ impl Bu2026KilonovaPopulation {
             mjd_min,
             mjd_max,
             cosmology: Cosmology::default(),
-            host_av_mean: 0.05,
-            host_av_std: 0.15,
-            host_av_max: 1.5,
+            host_av_mean: 0.0,
+            host_av_std: 0.0,
+            host_av_max: 0.0,
         }
     }
 
@@ -408,9 +408,9 @@ impl FixedBu2026KilonovaPopulation {
             log10_mej_wind, v_ej_wind, ye_wind,
             inclination_em,
             vary_inclination: false,
-            host_av_mean: 0.05,
-            host_av_std: 0.15,
-            host_av_max: 1.5,
+            host_av_mean: 0.0,
+            host_av_std: 0.0,
+            host_av_max: 0.0,
         }
     }
 
