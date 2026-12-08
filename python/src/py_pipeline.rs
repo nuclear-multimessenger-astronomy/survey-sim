@@ -103,6 +103,8 @@ impl PySimulationPipeline {
                 rust_populations.push(Box::new(snia.to_generator(mjd_min, mjd_max)));
             } else if let Ok(snii) = pop_obj.extract::<PyRef<PySupernovaIIPopulation>>(py) {
                 rust_populations.push(Box::new(snii.to_generator(mjd_min, mjd_max)));
+            } else if let Ok(snibc) = pop_obj.extract::<PyRef<PySupernovaIbcPopulation>>(py) {
+                rust_populations.push(Box::new(snibc.to_generator(mjd_min, mjd_max)));
             } else if let Ok(sniib) = pop_obj.extract::<PyRef<PySupernovaIIbPopulation>>(py) {
                 rust_populations.push(Box::new(sniib.to_generator(mjd_min, mjd_max)));
             } else if let Ok(sniax) = pop_obj.extract::<PyRef<PySupernovaIaxPopulation>>(py) {
@@ -115,6 +117,8 @@ impl PySimulationPipeline {
                 rust_populations.push(Box::new(tde.to_generator(mjd_min, mjd_max)));
             } else if let Ok(fbot) = pop_obj.extract::<PyRef<PyFbotPopulation>>(py) {
                 rust_populations.push(Box::new(fbot.to_generator(mjd_min, mjd_max)));
+            } else if let Ok(ag) = pop_obj.extract::<PyRef<PyAfterglowPopulation>>(py) {
+                rust_populations.push(Box::new(ag.to_generator(mjd_min, mjd_max)));
             } else if let Ok(grb) = pop_obj.extract::<PyRef<PyGrbPopulation>>(py) {
                 rust_populations.push(Box::new(grb.to_generator(mjd_min, mjd_max)?));
             } else if let Ok(grb_on) = pop_obj.extract::<PyRef<PyOnAxisGrbPopulation>>(py) {
@@ -229,92 +233,6 @@ impl PySimulationPipeline {
 }
 
 /// Run the pipeline with a borrowed SurveyStore (avoids ownership issues).
-/// Build realistic photometry from a lightcurve evaluation and survey observations.
-///
-/// For each observation where the transient is brighter than the 5-sigma depth,
-/// compute a magnitude error from the SNR and add Gaussian noise.
-/// Build detection photometry and non-detection upper limits from a lightcurve evaluation.
-fn build_photometry_from_eval(
-    eval: &survey_sim::lightcurve::LightcurveEvaluation,
-    obs: Vec<&survey_sim::survey::SurveyObservation>,
-    inst: &survey_sim::types::TransientInstance,
-    criteria: &DetectionCriteria,
-    save_sub_threshold: bool,
-) -> (Vec<(f64, f64, f64, String)>, Vec<(f64, f64, String)>) {
-    let mut photometry = Vec::new();
-    let mut non_detections = Vec::new();
-    use rand::{Rng, SeedableRng};
-    let mut rng = rand::rngs::SmallRng::seed_from_u64(
-        (inst.t_exp * 1000.0) as u64 ^ (inst.z * 1e6) as u64
-    );
-
-    let snr_thresh = if criteria.snr_threshold_secondary > 0.0 {
-        criteria.snr_threshold.min(criteria.snr_threshold_secondary)
-    } else {
-        criteria.snr_threshold
-    };
-
-    for (obs_idx, observation) in obs.iter().enumerate() {
-        let band_name = observation.band.0.as_str();
-        let depth = observation.five_sigma_depth;
-
-        // Pre-explosion observations are always non-detections
-        if observation.mjd < inst.t_exp {
-            non_detections.push((observation.mjd, depth, band_name.to_string()));
-            continue;
-        }
-
-        // Get model apparent magnitude for this observation (indexed by global obs_idx,
-        // matching evaluate_detection and LightcurveEvaluation).
-        let model_mag = match eval.apparent_mags.get(band_name) {
-            Some(mags) if obs_idx < mags.len() => mags[obs_idx],
-            _ => {
-                // No mag available for this band — record as non-detection
-                non_detections.push((observation.mjd, depth, band_name.to_string()));
-                continue;
-            }
-        };
-
-        if !model_mag.is_finite() || model_mag > 90.0 {
-            // No valid model prediction — record as non-detection
-            non_detections.push((observation.mjd, depth, band_name.to_string()));
-            continue;
-        }
-
-        let snr = survey_sim::detection::snr_from_depth(model_mag, depth);
-        let mag_err = survey_sim::detection::mag_error_from_snr(snr);
-
-        if snr >= snr_thresh {
-            // Detection: add noise and record
-            let u1: f64 = rng.random::<f64>().max(1e-10);
-            let u2: f64 = rng.random::<f64>();
-            let gauss: f64 = (-2.0f64 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
-            let observed_mag = model_mag + mag_err * gauss;
-            photometry.push((observation.mjd, observed_mag, mag_err, band_name.to_string()));
-        } else {
-            // Non-detection: record the depth as upper limit
-            non_detections.push((observation.mjd, depth, band_name.to_string()));
-            
-            // If flagged (undetected sources), ALSO save the sub-threshold photometry
-            if save_sub_threshold {
-                // Discard observation if outside a reasonable range, otherwise we get some huge or miniscule values for undetected sources.
-                let upper_limit = 30.0;
-                let lower_limit = 0.0;
-                let u1: f64 = rng.random::<f64>().max(1e-10);
-                let u2: f64 = rng.random::<f64>();
-                let gauss: f64 = (-2.0f64 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
-                let observed_mag = model_mag + mag_err * gauss;
-                if observed_mag < lower_limit || observed_mag > upper_limit {
-                    continue;
-                }
-                photometry.push((observation.mjd, observed_mag, mag_err, band_name.to_string()));
-            }
-        }
-    }
-
-    (photometry, non_detections)
-}
-
 fn run_pipeline_borrowed(
     survey: &survey_sim::survey::SurveyStore,
     populations: &[Box<dyn survey_sim::population::PopulationGenerator>],
@@ -335,6 +253,15 @@ fn run_pipeline_borrowed(
     let mut rng = rand::rngs::SmallRng::seed_from_u64(seed);
     let cosmo = survey_sim::types::Cosmology::default();
 
+    let mut effective_criteria = criteria.clone();
+    if let Some(ref ws) = stack_windows_s {
+        if effective_criteria.stack_windows_s.is_empty() {
+            effective_criteria.stack_windows_s = ws.clone();
+        }
+    }
+    let mut post_stack_criteria = effective_criteria.clone();
+    post_stack_criteria.stack_windows_s.clear();
+
     let mut total_simulated = 0usize;
     let mut total_detected = 0usize;
     let mut total_undetected = 0usize;
@@ -344,7 +271,7 @@ fn run_pipeline_borrowed(
     let mut all_detected_sources: Vec<DetectedSourceData> = Vec::new();
     let mut all_undetected_sources: Vec<DetectedSourceData> = Vec::new();
 
-    for pop in populations {
+    for (pop_idx, pop) in populations.iter().enumerate() {
         let mut instances = pop.generate(n_transients, &mut rng);
         if let Some(map) = skymap {
             map.place_instances(&mut instances, &cosmo, &mut rng);
@@ -386,13 +313,20 @@ fn run_pipeline_borrowed(
             t_phase1.elapsed().as_secs_f64(), matched.len(), instances.len());
         let t_phase2 = Instant::now();
 
-        // Pre-filter matched transients with detectability gate unless saving undetected photometry
+        // Pre-filter matched transients with model-aware zero-false-negative detectability gate
+        // unless saving undetected photometry.
         let surviving_matched: Vec<&(usize, Vec<usize>)> = if !include_undetected {
             matched
                 .iter()
                 .filter(|(idx, obs_indices)| {
                     let inst = &instances[*idx];
-                    survey_sim::detection::is_potentially_detectable(inst, obs_indices, survey, criteria)
+                    survey_sim::detection::is_potentially_detectable_with_model(
+                        inst,
+                        obs_indices,
+                        survey,
+                        &effective_criteria,
+                        Some(model.as_ref()),
+                    )
                 })
                 .collect()
         } else {
@@ -456,10 +390,7 @@ fn run_pipeline_borrowed(
         eprintln!("[pipeline] Phase 2 lightcurve eval: {:.1}s, {} evaluations",
             t_phase2.elapsed().as_secs_f64(), evaluations.len());
 
-        // Phase 2.5: Flux-averaging stacking (if configured).
-        // Converts mags to flux, averages within time bins per band,
-        // converts back to mag, and boosts depth by 2.5*log10(sqrt(N)).
-        // Multiple windows produce independent measurements that are combined.
+        // Phase 2.5: Flux-averaging stacking (if configured via pipeline stack_windows_s).
         let stacked: Option<Vec<(usize, Vec<survey_sim::survey::SurveyObservation>, survey_sim::lightcurve::LightcurveEvaluation)>>;
 
         if let Some(ref windows) = stack_windows_s {
@@ -469,10 +400,13 @@ fn run_pipeline_borrowed(
             stacked = Some(evaluations
                 .par_iter()
                 .map(|(idx, obs_indices, eval)| {
+                    let inst = &instances[*idx];
                     let raw_obs: Vec<&survey_sim::survey::SurveyObservation> =
                         obs_indices.iter().map(|&oi| survey.get(oi)).collect();
+                    let raw_depths: Vec<f64> =
+                        obs_indices.iter().map(|&oi| survey.depth_at(oi, &inst.coord)).collect();
                     let (combined_obs, combined_eval) =
-                        stack_multi_window(eval, &raw_obs, &windows_days);
+                        stack_multi_window(eval, &raw_obs, &raw_depths, &windows_days);
                     (*idx, combined_obs, combined_eval)
                 })
                 .collect());
@@ -486,94 +420,91 @@ fn run_pipeline_borrowed(
 
         let t_phase3 = Instant::now();
 
-        // Phase 3: Detection (parallel).
-        let gal_lat_cut = criteria.min_galactic_lat;
-        let spec_k = criteria.spectroscopic_completeness_k;
-        let spec_m0 = criteria.spectroscopic_completeness_m0;
-
-        let detection_results: Vec<(usize, survey_sim::detection::DetectionResult)> =
-            if let Some(ref stacked_data) = stacked {
-                // Use stacked observations and evaluations.
-                stacked_data
-                    .par_iter()
-                    .map(|(idx, stacked_obs, stacked_eval)| {
-                        let obs_refs: Vec<&survey_sim::survey::SurveyObservation> =
-                            stacked_obs.iter().collect();
-                        let mut result = survey_sim::detection::evaluate_detection_with_t0(
+        // Phase 3: Detection + seeded sky-flux photometry (parallel).
+        let detection_results: Vec<(
+            usize,
+            survey_sim::detection::DetectionResult,
+            Vec<survey_sim::detection::PhotometryMeasurement>,
+            Vec<(f64, f64, String)>,
+        )> = if let Some(ref stacked_data) = stacked {
+            stacked_data
+                .par_iter()
+                .map(|(idx, stacked_obs, stacked_eval)| {
+                    let inst = &instances[*idx];
+                    let obs_refs: Vec<&survey_sim::survey::SurveyObservation> =
+                        stacked_obs.iter().collect();
+                    let sample_seed =
+                        survey_sim::detection::instance_noise_seed(seed, pop_idx, *idx);
+                    let (mut result, phot, non_det) =
+                        survey_sim::detection::evaluate_detection_seeded_with_photometry(
                             stacked_eval,
                             &obs_refs,
-                            criteria,
-                            Some(instances[*idx].t_exp),
+                            None,
+                            &post_stack_criteria,
+                            Some(inst.t_exp),
+                            Some(sample_seed),
+                            include_undetected,
                         );
-                        if gal_lat_cut > 0.0 && result.detected {
-                            let b = instances[*idx].coord.galactic_lat().abs();
-                            if b < gal_lat_cut {
-                                result.detected = false;
-                            }
-                        }
-                        if spec_k > 0.0 && result.detected {
-                            if let Some(peak) = result.peak_mag {
-                                let p = 1.0 / (1.0 + (spec_k * (peak - spec_m0)).exp());
-                                let hash = ((*idx as f64 + 0.5) * std::f64::consts::FRAC_1_PI * 7.31).fract();
-                                if hash > p {
-                                    result.detected = false;
-                                }
-                            }
-                        }
-                        (*idx, result)
-                    })
-                    .collect()
-            } else {
-                // No stacking: use raw observations from survey.
-                evaluations
-                    .par_iter()
-                    .map(|(idx, obs_indices, eval)| {
-                        let obs_refs: Vec<&survey_sim::survey::SurveyObservation> =
-                            obs_indices.iter().map(|&oi| survey.get(oi)).collect();
-                        let mut result = survey_sim::detection::evaluate_detection_with_t0(
+                    survey_sim::detection::apply_post_detection_cuts(
+                        &mut result,
+                        &inst.coord,
+                        &effective_criteria,
+                        sample_seed,
+                    );
+                    (*idx, result, phot, non_det)
+                })
+                .collect()
+        } else {
+            evaluations
+                .par_iter()
+                .map(|(idx, obs_indices, eval)| {
+                    let inst = &instances[*idx];
+                    let obs_refs: Vec<&survey_sim::survey::SurveyObservation> =
+                        obs_indices.iter().map(|&oi| survey.get(oi)).collect();
+                    let depths: Vec<f64> = obs_indices
+                        .iter()
+                        .map(|&oi| survey.depth_at(oi, &inst.coord))
+                        .collect();
+                    let sample_seed =
+                        survey_sim::detection::instance_noise_seed(seed, pop_idx, *idx);
+                    let (mut result, phot, non_det) =
+                        survey_sim::detection::evaluate_detection_seeded_with_photometry(
                             eval,
                             &obs_refs,
-                            criteria,
-                            Some(instances[*idx].t_exp),
+                            Some(&depths),
+                            &effective_criteria,
+                            Some(inst.t_exp),
+                            Some(sample_seed),
+                            include_undetected,
                         );
-                        if gal_lat_cut > 0.0 && result.detected {
-                            let b = instances[*idx].coord.galactic_lat().abs();
-                            if b < gal_lat_cut {
-                                result.detected = false;
-                            }
-                        }
-                        if spec_k > 0.0 && result.detected {
-                            if let Some(peak) = result.peak_mag {
-                                let p = 1.0 / (1.0 + (spec_k * (peak - spec_m0)).exp());
-                                let hash = ((*idx as f64 + 0.5) * std::f64::consts::FRAC_1_PI * 7.31).fract();
-                                if hash > p {
-                                    result.detected = false;
-                                }
-                            }
-                        }
-                        (*idx, result)
-                    })
-                    .collect()
-            };
+                    survey_sim::detection::apply_post_detection_cuts(
+                        &mut result,
+                        &inst.coord,
+                        &effective_criteria,
+                        sample_seed,
+                    );
+                    (*idx, result, phot, non_det)
+                })
+                .collect()
+        };
 
         eprintln!("[pipeline] Phase 3 detection: {:.1}s", t_phase3.elapsed().as_secs_f64());
 
-        let n_detected = detection_results.iter().filter(|(_, d)| d.detected).count();
+        let n_detected = detection_results.iter().filter(|(_, d, _, _)| d.detected).count();
         let overall_eff = n_detected as f64 / n_transients.max(1) as f64;
 
         let actual_z_max = instances.iter().map(|i| i.z).fold(0.0f64, f64::max);
+        let pop_z_max = pop.z_max().max(actual_z_max);
 
-        // Build a 1-D z efficiency grid, recording every generated instance
-        // (matched-and-detected, matched-and-not-detected, unmatched-as-not-detected,
-        // and instances that failed lightcurve eval as not-detected).
+        // Build a 1-D z efficiency grid for diagnostics and catalog/skymap fallback.
         const N_Z_BINS: usize = 20;
-        let z_axis_max = (actual_z_max * 1.1).max(1e-6);
+        let z_axis_max = (pop_z_max * 1.05).max(1e-6);
         let mut grid = EfficiencyGrid::new(vec![GridAxis::uniform(
             "z", 0.0, z_axis_max, N_Z_BINS,
         )]);
         let det_map: HashMap<usize, bool> = detection_results
             .iter()
-            .map(|(idx, d)| (*idx, d.detected))
+            .map(|(idx, d, _, _)| (*idx, d.detected))
             .collect();
         for (i, inst) in instances.iter().enumerate() {
             let mut vals = HashMap::new();
@@ -582,21 +513,32 @@ fn run_pipeline_borrowed(
             grid.record(&vals, detected);
         }
 
-        // Convert efficiency × volumetric_rate × omega → detections/yr.
-        // Population is sampled isotropically over the full sky, so eff(z) already
-        // folds in the survey footprint fraction — use 4π here (mirrors
-        // src/pipeline/mod.rs:281).
-        let eff_vs_z = grid.marginalize_over("z").unwrap_or_default();
-        let cosmo = Cosmology::default();
         let survey_omega_sr = estimate_survey_omega(survey.n_pixels(), survey.nside());
         let omega_full_sky = 4.0 * std::f64::consts::PI;
-        let detections_per_year =
-            compute_rate(&eff_vs_z, pop.volumetric_rate(), omega_full_sky, &cosmo);
-        let detections_total = detections_per_year * survey.duration_years;
-        // Effective volume-time (Gpc^3 yr) at unit volumetric rate. Used for
-        // Poisson upper limits via R_upper = N_upper(CL) / effective_vt.
-        let effective_vt_gpc3_yr =
-            compute_rate(&eff_vs_z, 1.0, omega_full_sky, &cosmo) * survey.duration_years;
+
+        // Exact unbinned Horvitz-Thompson Monte Carlo <VT> estimator
+        // (Horvitz & Thompson 1952; Tiwari 2018) for isotropic comoving draws,
+        // falling back to the binned EfficiencyGrid integral for skymap or catalog draws.
+        let effective_vt_gpc3_yr = if skymap.is_none()
+            && n_transients > 0
+            && pop.unbinned_vt_weight(0.0, &cosmo).is_some()
+        {
+            let sum_v_weights: f64 = detection_results
+                .iter()
+                .filter(|(_, d, _, _)| d.detected)
+                .filter_map(|(idx, _, _, _)| pop.unbinned_vt_weight(instances[*idx].z, &cosmo))
+                .sum();
+            survey.duration_years * sum_v_weights / n_transients as f64
+        } else {
+            let eff_vs_z = grid.marginalize_over("z").unwrap_or_default();
+            compute_rate(&eff_vs_z, 1.0, omega_full_sky, &cosmo) * survey.duration_years
+        };
+        let detections_total = pop.volumetric_rate() * effective_vt_gpc3_yr;
+        let detections_per_year = if survey.duration_years > 0.0 {
+            detections_total / survey.duration_years
+        } else {
+            0.0
+        };
 
         rate_summaries.push(survey_sim::efficiency::rates::RateSummary {
             transient_type: type_name.clone(),
@@ -605,93 +547,51 @@ fn run_pipeline_borrowed(
             detections_total,
             overall_efficiency: overall_eff,
             survey_omega_sr,
-            z_max: actual_z_max,
+            z_max: pop_z_max,
             recovery: None,
         });
         per_type_extras.push((n_transients, n_detected, effective_vt_gpc3_yr));
 
-        // Phase 4: Build photometry for detected sources and, optionally,
-        // matched-but-not-detected transients for debugging and follow-up analysis.
-        let detected_idx: Vec<usize> = detection_results
-            .iter()
-            .filter(|(_, d)| d.detected)
-            .map(|(idx, _)| *idx)
-            .collect();
-        let undetected_idx: Vec<usize> = if include_undetected {
-            detection_results
-                .iter()
-                .filter(|(_, d)| !d.detected)
-                .map(|(idx, _)| *idx)
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        // Build lookup from instance index to evaluation data.
-        let eval_map: HashMap<usize, &(usize, Vec<usize>, survey_sim::lightcurve::LightcurveEvaluation)> =
-            evaluations.iter().map(|e| (e.0, e)).collect();
-        // Also check stacked data if available.
-        let stacked_map: Option<HashMap<usize, &(usize, Vec<survey_sim::survey::SurveyObservation>, survey_sim::lightcurve::LightcurveEvaluation)>> =
-            stacked.as_ref().map(|s| s.iter().map(|e| (e.0, e)).collect());
-
-        for &idx in &detected_idx {
+        // Phase 4: Collect consistent photometry directly from Phase 3 sky-noise realization.
+        for (idx, result, phot, non_detections) in detection_results {
             let inst = &instances[idx];
-
-            let (photometry, non_detections) = if let Some(ref sm) = stacked_map {
-                if let Some(&&ref entry) = sm.get(&idx) {
-                    let (_, ref obs_vec, ref eval) = entry;
-                    build_photometry_from_eval(eval, obs_vec.iter().collect(), inst, criteria, false)
-                } else {
-                    continue;
+            if result.detected {
+                let photometry: Vec<(f64, f64, f64, f64, String)> = phot
+                    .into_iter()
+                    .filter(|p| p.is_detected)
+                    .map(|p| (p.mjd, p.observed_mag, p.mag_err, p.model_mag, p.band))
+                    .collect();
+                if !photometry.is_empty() {
+                    all_detected_sources.push(DetectedSourceData {
+                        true_params: inst.model_params.clone(),
+                        z: inst.z,
+                        ra: inst.coord.ra,
+                        dec: inst.coord.dec,
+                        mw_extinction_av: inst.mw_extinction_av,
+                        host_extinction_av: inst.host_extinction_av,
+                        peak_abs_mag: inst.peak_abs_mag,
+                        t_exp: inst.t_exp,
+                        transient_type: type_name.clone(),
+                        photometry,
+                        non_detections,
+                    });
                 }
-            } else if let Some(&&ref entry) = eval_map.get(&idx) {
-                let (_, ref obs_indices, ref eval) = entry;
-                let obs_refs: Vec<&survey_sim::survey::SurveyObservation> =
-                    obs_indices.iter().map(|&oi| survey.get(oi)).collect();
-                build_photometry_from_eval(eval, obs_refs, inst, criteria, false)
-            } else {
-                continue;
-            };
-
-            if !photometry.is_empty() {
-                all_detected_sources.push(DetectedSourceData {
-                    true_params: inst.model_params.clone(),
-                    z: inst.z,
-                    peak_abs_mag: inst.peak_abs_mag,
-                    t_exp: inst.t_exp,
-                    transient_type: type_name.to_string(),
-                    photometry,
-                    non_detections,
-                });
-            }
-        }
-
-        if include_undetected {
-            for &idx in &undetected_idx {
-                let inst = &instances[idx];
-                let (photometry, non_detections) = if let Some(ref sm) = stacked_map {
-                    if let Some(&&ref entry) = sm.get(&idx) {
-                        let (_, ref obs_vec, ref eval) = entry;
-                        build_photometry_from_eval(eval, obs_vec.iter().collect(), inst, criteria, true)
-                    } else {
-                        continue;
-                    }
-                } else if let Some(&&ref entry) = eval_map.get(&idx) {
-                    let (_, ref obs_indices, ref eval) = entry;
-                    let obs_refs: Vec<&survey_sim::survey::SurveyObservation> =
-                        obs_indices.iter().map(|&oi| survey.get(oi)).collect();
-                    build_photometry_from_eval(eval, obs_refs, inst, criteria, true)
-                } else {
-                    continue;
-                };
-
+            } else if include_undetected {
+                let photometry: Vec<(f64, f64, f64, f64, String)> = phot
+                    .into_iter()
+                    .map(|p| (p.mjd, p.observed_mag, p.mag_err, p.model_mag, p.band))
+                    .collect();
                 if !photometry.is_empty() || !non_detections.is_empty() {
                     all_undetected_sources.push(DetectedSourceData {
                         true_params: inst.model_params.clone(),
                         z: inst.z,
+                        ra: inst.coord.ra,
+                        dec: inst.coord.dec,
+                        mw_extinction_av: inst.mw_extinction_av,
+                        host_extinction_av: inst.host_extinction_av,
                         peak_abs_mag: inst.peak_abs_mag,
                         t_exp: inst.t_exp,
-                        transient_type: type_name.to_string(),
+                        transient_type: type_name.clone(),
                         photometry,
                         non_detections,
                     });
@@ -724,6 +624,7 @@ fn run_pipeline_borrowed(
 fn stack_multi_window(
     eval: &survey_sim::lightcurve::LightcurveEvaluation,
     raw_obs: &[&survey_sim::survey::SurveyObservation],
+    raw_depths: &[f64],
     windows_days: &[f64],
 ) -> (Vec<survey_sim::survey::SurveyObservation>, survey_sim::lightcurve::LightcurveEvaluation) {
     use survey_sim::survey::SurveyObservation;
@@ -731,13 +632,19 @@ fn stack_multi_window(
 
     if windows_days.is_empty() {
         return (
-            raw_obs.iter().map(|o| (*o).clone()).collect(),
+            raw_obs.iter().enumerate().map(|(i, o)| {
+                let mut c = (*o).clone();
+                if let Some(&d) = raw_depths.get(i) {
+                    c.five_sigma_depth = d;
+                }
+                c
+            }).collect(),
             eval.clone(),
         );
     }
 
     if windows_days.len() == 1 {
-        return stack_flux_average(eval, raw_obs, windows_days[0]);
+        return stack_flux_average(eval, raw_obs, raw_depths, windows_days[0]);
     }
 
     // Stack at each window independently, then combine all results.
@@ -746,7 +653,7 @@ fn stack_multi_window(
     let mut all_times: Vec<f64> = Vec::new();
 
     for &window in windows_days {
-        let (stacked_obs, stacked_eval) = stack_flux_average(eval, raw_obs, window);
+        let (stacked_obs, stacked_eval) = stack_flux_average(eval, raw_obs, raw_depths, window);
 
         let offset = all_obs.len();
 
@@ -801,6 +708,7 @@ fn stack_multi_window(
 fn stack_flux_average(
     eval: &survey_sim::lightcurve::LightcurveEvaluation,
     raw_obs: &[&survey_sim::survey::SurveyObservation],
+    raw_depths: &[f64],
     window_days: f64,
 ) -> (Vec<survey_sim::survey::SurveyObservation>, survey_sim::lightcurve::LightcurveEvaluation) {
     use survey_sim::survey::SurveyObservation;
@@ -811,15 +719,24 @@ fn stack_flux_average(
     if n < 2 {
         // Nothing to stack.
         return (
-            raw_obs.iter().map(|o| (*o).clone()).collect(),
+            raw_obs.iter().enumerate().map(|(i, o)| {
+                let mut c = (*o).clone();
+                if let Some(&d) = raw_depths.get(i) {
+                    c.five_sigma_depth = d;
+                }
+                c
+            }).collect(),
             eval.clone(),
         );
     }
 
-    // Group observation indices by band.
+    // Group observation indices by band, skipping exposures with missing/invalid depth.
     let mut band_groups: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, obs) in raw_obs.iter().enumerate() {
-        band_groups.entry(obs.band.0.clone()).or_default().push(i);
+        let d = raw_depths.get(i).copied().unwrap_or(obs.five_sigma_depth);
+        if d.is_finite() && d > 0.0 {
+            band_groups.entry(obs.band.0.clone()).or_default().push(i);
+        }
     }
 
     let mut stacked_obs: Vec<SurveyObservation> = Vec::new();
@@ -877,7 +794,8 @@ fn stack_flux_average(
                     }
                 }
                 mjd_sum += raw_obs[idx].mjd;
-                depths.push(raw_obs[idx].five_sigma_depth);
+                let d = raw_depths.get(idx).copied().unwrap_or(raw_obs[idx].five_sigma_depth);
+                depths.push(d);
             }
 
             let mean_mjd = mjd_sum / n_bin as f64;
@@ -987,14 +905,22 @@ struct DetectedSourceData {
     true_params: HashMap<String, f64>,
     /// True redshift.
     z: f64,
+    /// True sky right ascension (deg).
+    ra: f64,
+    /// True sky declination (deg).
+    dec: f64,
+    /// Milky Way V-band extinction A_V (mag).
+    mw_extinction_av: f64,
+    /// Host-galaxy rest-frame V-band extinction A_V (mag).
+    host_extinction_av: f64,
     /// True peak absolute magnitude.
     peak_abs_mag: f64,
     /// True explosion MJD.
     t_exp: f64,
     /// Transient type name.
     transient_type: String,
-    /// Observed photometry: (mjd, apparent_mag, mag_err, band_name).
-    photometry: Vec<(f64, f64, f64, String)>,
+    /// Observed photometry: (mjd, observed_mag, mag_err, model_mag, band_name).
+    photometry: Vec<(f64, f64, f64, f64, String)>,
     /// Non-detections (upper limits): (mjd, depth_mag, band_name).
     non_detections: Vec<(f64, f64, String)>,
 }
@@ -1023,6 +949,18 @@ impl PyDetectedSource {
     fn z(&self) -> f64 { self.data.z }
 
     #[getter]
+    fn ra(&self) -> f64 { self.data.ra }
+
+    #[getter]
+    fn dec(&self) -> f64 { self.data.dec }
+
+    #[getter]
+    fn mw_extinction_av(&self) -> f64 { self.data.mw_extinction_av }
+
+    #[getter]
+    fn host_extinction_av(&self) -> f64 { self.data.host_extinction_av }
+
+    #[getter]
     fn peak_abs_mag(&self) -> f64 { self.data.peak_abs_mag }
 
     #[getter]
@@ -1035,12 +973,18 @@ impl PyDetectedSource {
     #[getter]
     fn n_obs(&self) -> usize { self.data.photometry.len() }
 
+    /// Noiseless post-extinction model apparent magnitudes aligned with `photometry()`.
+    #[getter]
+    fn model_mags(&self) -> Vec<f64> {
+        self.data.photometry.iter().map(|p| p.3).collect()
+    }
+
     /// Photometry as (times, mags, mag_errs, bands) tuple of lists.
     fn photometry<'py>(&self, py: Python<'py>) -> PyResult<PyObject> {
         let times: Vec<f64> = self.data.photometry.iter().map(|p| p.0).collect();
         let mags: Vec<f64> = self.data.photometry.iter().map(|p| p.1).collect();
         let errs: Vec<f64> = self.data.photometry.iter().map(|p| p.2).collect();
-        let bands: Vec<&str> = self.data.photometry.iter().map(|p| p.3.as_str()).collect();
+        let bands: Vec<&str> = self.data.photometry.iter().map(|p| p.4.as_str()).collect();
         Ok((times, mags, errs, bands).into_pyobject(py)?.into())
     }
 
@@ -1061,7 +1005,7 @@ impl PyDetectedSource {
             "DetectedSource(type={}, z={:.3}, n_obs={}, bands={})",
             self.data.transient_type, self.data.z, self.data.photometry.len(),
             {
-                let mut bs: Vec<&str> = self.data.photometry.iter().map(|p| p.3.as_str()).collect();
+                let mut bs: Vec<&str> = self.data.photometry.iter().map(|p| p.4.as_str()).collect();
                 bs.sort();
                 bs.dedup();
                 bs.join(",")
@@ -1097,32 +1041,15 @@ impl PySimulationResult {
 
     /// Get a detected source by index.
     fn get_source(&self, index: usize) -> PyResult<PyDetectedSource> {
-        self.detected_sources.get(index)
-            .map(|s| PyDetectedSource { data: DetectedSourceData {
-                true_params: s.data.true_params.clone(),
-                z: s.data.z,
-                peak_abs_mag: s.data.peak_abs_mag,
-                t_exp: s.data.t_exp,
-                transient_type: s.data.transient_type.clone(),
-                photometry: s.data.photometry.clone(),
-                non_detections: s.data.non_detections.clone(),
-            }})
+        self.detected_sources
+            .get(index)
+            .cloned()
             .ok_or_else(|| pyo3::exceptions::PyIndexError::new_err("source index out of range"))
     }
 
     /// Get all detected sources as a list.
     fn sources(&self) -> Vec<PyDetectedSource> {
-        self.detected_sources.iter().map(|s| PyDetectedSource {
-            data: DetectedSourceData {
-                true_params: s.data.true_params.clone(),
-                z: s.data.z,
-                peak_abs_mag: s.data.peak_abs_mag,
-                t_exp: s.data.t_exp,
-                transient_type: s.data.transient_type.clone(),
-                photometry: s.data.photometry.clone(),
-                non_detections: s.data.non_detections.clone(),
-            }
-        }).collect()
+        self.detected_sources.clone()
     }
 
     fn __repr__(&self) -> String {

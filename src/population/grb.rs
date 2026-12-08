@@ -188,6 +188,14 @@ impl PopulationGenerator for GrbPopulation {
     fn transient_type(&self) -> TransientType {
         TransientType::Afterglow
     }
+
+    fn z_max(&self) -> f64 {
+        self.z_max
+    }
+
+    fn unbinned_vt_weight(&self, _z: f64, _cosmo: &Cosmology) -> Option<f64> {
+        None
+    }
 }
 
 /// On-axis GRB afterglow population (Freeburn et al. catalog).
@@ -323,6 +331,14 @@ impl PopulationGenerator for OnAxisGrbPopulation {
     fn transient_type(&self) -> TransientType {
         TransientType::Afterglow
     }
+
+    fn z_max(&self) -> f64 {
+        self.z_max
+    }
+
+    fn unbinned_vt_weight(&self, _z: f64, _cosmo: &Cosmology) -> Option<f64> {
+        None
+    }
 }
 
 /// Off-axis GRB afterglow population: volumetric redshift + isotropic viewing angle.
@@ -430,6 +446,10 @@ impl PopulationGenerator for OffAxisGrbPopulation {
 
     fn transient_type(&self) -> TransientType {
         TransientType::Afterglow
+    }
+
+    fn z_max(&self) -> f64 {
+        self.z_max
     }
 }
 

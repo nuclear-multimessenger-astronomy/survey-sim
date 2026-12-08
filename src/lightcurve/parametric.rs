@@ -896,6 +896,25 @@ impl LightcurveModel for ParametricModel {
     fn max_phase_days_for_type(&self, transient_type: TransientType) -> f64 {
         self.resolved_max_phase_for_type(transient_type)
     }
+
+    fn peak_abs_mag_bound(&self, instance: &TransientInstance) -> f64 {
+        let model = self
+            .model_override
+            .unwrap_or_else(|| default_model_for_type(instance.transient_type));
+        let k_corr = k_correction_bolometric(instance.z.max(0.0));
+        if model == SviModelName::MetzgerKN {
+            // MetzgerKN computes physical blackbody luminosity independent of instance.peak_abs_mag;
+            // apply Rayleigh-Jeans (-7.5 log10(1 + z)) ceiling for hot early blue kilonova emission.
+            -19.0 - 7.5 * (1.0 + instance.z.max(0.0)).log10()
+        } else {
+            let min_color = self
+                .color_offsets
+                .values()
+                .copied()
+                .fold(0.0_f64, f64::min);
+            instance.peak_abs_mag + k_corr + min_color - 0.35
+        }
+    }
 }
 
 impl ParametricModel {

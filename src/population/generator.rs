@@ -164,6 +164,10 @@ impl PopulationGenerator for KilonovaPopulation {
     fn transient_type(&self) -> TransientType {
         TransientType::Kilonova
     }
+
+    fn z_max(&self) -> f64 {
+        self.z_max
+    }
 }
 
 /// Metzger 1-zone kilonova population with fixed physical parameters.
@@ -253,6 +257,10 @@ impl PopulationGenerator for FixedMetzgerKilonovaPopulation {
 
     fn transient_type(&self) -> TransientType {
         TransientType::Kilonova
+    }
+
+    fn z_max(&self) -> f64 {
+        self.z_max
     }
 }
 
@@ -353,6 +361,10 @@ impl PopulationGenerator for Bu2026KilonovaPopulation {
 
     fn transient_type(&self) -> TransientType {
         TransientType::Kilonova
+    }
+
+    fn z_max(&self) -> f64 {
+        self.z_max
     }
 }
 
@@ -470,6 +482,10 @@ impl PopulationGenerator for FixedBu2026KilonovaPopulation {
     fn transient_type(&self) -> TransientType {
         TransientType::Kilonova
     }
+
+    fn z_max(&self) -> f64 {
+        self.z_max
+    }
 }
 
 /// Type Ia Supernova population generator.
@@ -550,6 +566,10 @@ impl PopulationGenerator for SupernovaIaPopulation {
     fn transient_type(&self) -> TransientType {
         TransientType::SupernovaIa
     }
+
+    fn z_max(&self) -> f64 {
+        self.z_max
+    }
 }
 
 /// Type II Supernova population generator.
@@ -629,6 +649,10 @@ impl PopulationGenerator for SupernovaIIPopulation {
     fn transient_type(&self) -> TransientType {
         TransientType::SupernovaII
     }
+
+    fn z_max(&self) -> f64 {
+        self.z_max
+    }
 }
 
 /// Type Ibc Supernova population generator.
@@ -701,6 +725,10 @@ impl PopulationGenerator for SupernovaIbcPopulation {
 
     fn transient_type(&self) -> TransientType {
         TransientType::SupernovaIbc
+    }
+
+    fn z_max(&self) -> f64 {
+        self.z_max
     }
 }
 
@@ -824,6 +852,10 @@ impl PopulationGenerator for SupernovaIIbPopulation {
 
     fn transient_type(&self) -> TransientType {
         TransientType::SupernovaIIb
+    }
+
+    fn z_max(&self) -> f64 {
+        self.z_max
     }
 }
 
@@ -1084,6 +1116,35 @@ impl PopulationGenerator for TdePopulation {
     fn transient_type(&self) -> TransientType {
         TransientType::Tde
     }
+
+    fn z_max(&self) -> f64 {
+        self.z_max
+    }
+
+    fn unbinned_vt_weight(&self, z: f64, cosmo: &Cosmology) -> Option<f64> {
+        if !self.use_rate_evolution {
+            return Some(cosmo.comoving_volume(self.z_max) / (1.0 + z.max(0.0)));
+        }
+        // When use_rate_evolution is active, redshifts are already drawn from
+        // p(z) proportional to dV/dz * F(z) * N_BH(z) * O(z) / (1 + z), so each
+        // detected event has constant weight equal to the integrated evolved volume.
+        let n_steps = 500usize;
+        let dz = self.z_max / n_steps as f64;
+        let mut integral = 0.0;
+        for k in 0..=n_steps {
+            let zk = k as f64 * dz;
+            let w_trap = if k == 0 || k == n_steps { 0.5 } else { 1.0 };
+            let evol = crate::efficiency::tde::galaxy_effects(
+                zk,
+                self.evolution_e_factor,
+                self.evolution_density_alpha,
+            ) * self.bhmf_model.evolution(zk)
+                * crate::efficiency::tde::dust_obscuration(zk)
+                / (1.0 + zk);
+            integral += w_trap * self.cosmology.dv_dz(zk) * evol;
+        }
+        Some(4.0 * std::f64::consts::PI * integral * dz)
+    }
 }
 
 /// Fast Blue Optical Transient (FBOT) population generator.
@@ -1170,6 +1231,10 @@ impl PopulationGenerator for FbotPopulation {
     fn transient_type(&self) -> TransientType {
         TransientType::Fbot
     }
+
+    fn z_max(&self) -> f64 {
+        self.z_max
+    }
 }
 
 /// GRB Afterglow population generator.
@@ -1255,6 +1320,10 @@ impl PopulationGenerator for AfterglowPopulation {
 
     fn transient_type(&self) -> TransientType {
         TransientType::Afterglow
+    }
+
+    fn z_max(&self) -> f64 {
+        self.z_max
     }
 }
 
@@ -1353,6 +1422,10 @@ impl PopulationGenerator for ShockedCocoonPopulation {
     fn transient_type(&self) -> TransientType {
         TransientType::ShockedCocoon
     }
+
+    fn z_max(&self) -> f64 {
+        self.z_max
+    }
 }
 
 /// Subluminous Type Iax supernovae (e.g. SN 2002cx, SN 2008ha).
@@ -1447,6 +1520,10 @@ impl PopulationGenerator for SupernovaIaxPopulation {
     fn transient_type(&self) -> TransientType {
         TransientType::SupernovaIax
     }
+
+    fn z_max(&self) -> f64 {
+        self.z_max
+    }
 }
 
 /// Supernovae interacting with dense circumstellar media (CSM).
@@ -1540,5 +1617,9 @@ impl PopulationGenerator for CsmInteractionPopulation {
 
     fn transient_type(&self) -> TransientType {
         TransientType::CsmInteraction
+    }
+
+    fn z_max(&self) -> f64 {
+        self.z_max
     }
 }
