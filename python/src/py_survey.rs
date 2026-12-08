@@ -77,14 +77,16 @@ impl PySurveyStore {
 
     /// Load ZTF observations from boom-pipeline monthly HDF5 files.
     #[staticmethod]
-    #[pyo3(signature = (h5_paths, nside=64, program_ids=None))]
+    #[pyo3(signature = (h5_paths, nside=64, program_ids=None, impute_unalerted_quadrants=true))]
     fn from_ztf_boom(
         h5_paths: Vec<String>,
         nside: u32,
         program_ids: Option<Vec<i8>>,
+        impute_unalerted_quadrants: bool,
     ) -> PyResult<Self> {
         let path_refs: Vec<&str> = h5_paths.iter().map(|s| s.as_str()).collect();
-        let mut loader = ZtfBoomLoader::new(&path_refs);
+        let mut loader = ZtfBoomLoader::new(&path_refs)
+            .with_impute_unalerted_quadrants(impute_unalerted_quadrants);
         if let Some(pids) = program_ids {
             loader = loader.with_program_ids(pids);
         }

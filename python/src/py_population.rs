@@ -20,7 +20,7 @@ pub struct PyKilonovaPopulation {
 #[pymethods]
 impl PyKilonovaPopulation {
     #[new]
-    #[pyo3(signature = (rate=1000.0, z_max=0.3, peak_abs_mag=-16.0, host_av_mean=0.05, host_av_std=0.15, host_av_max=1.5))]
+    #[pyo3(signature = (rate=1000.0, z_max=0.3, peak_abs_mag=-16.0, host_av_mean=0.0, host_av_std=0.0, host_av_max=0.0))]
     fn new(
         rate: f64,
         z_max: f64,
@@ -64,7 +64,7 @@ pub struct PyFixedMetzgerKilonovaPopulation {
 #[pymethods]
 impl PyFixedMetzgerKilonovaPopulation {
     #[new]
-    #[pyo3(signature = (mej, vej, kappa, rate=1000.0, z_max=0.3, host_av_mean=0.05, host_av_std=0.15, host_av_max=1.5))]
+    #[pyo3(signature = (mej, vej, kappa, rate=1000.0, z_max=0.3, host_av_mean=0.0, host_av_std=0.0, host_av_max=0.0))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         mej: f64,
@@ -113,7 +113,7 @@ pub struct PyBu2026KilonovaPopulation {
 #[pymethods]
 impl PyBu2026KilonovaPopulation {
     #[new]
-    #[pyo3(signature = (rate=1000.0, z_max=0.3, host_av_mean=0.05, host_av_std=0.15, host_av_max=1.5))]
+    #[pyo3(signature = (rate=1000.0, z_max=0.3, host_av_mean=0.0, host_av_std=0.0, host_av_max=0.0))]
     fn new(
         rate: f64,
         z_max: f64,
@@ -166,7 +166,7 @@ impl PyFixedBu2026KilonovaPopulation {
         inclination_em=0.0,
         rate=1000.0, z_max=0.3,
         vary_inclination=false,
-        host_av_mean=0.05, host_av_std=0.15, host_av_max=1.5,
+        host_av_mean=0.0, host_av_std=0.0, host_av_max=0.0,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(

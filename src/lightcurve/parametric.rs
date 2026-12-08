@@ -1080,7 +1080,8 @@ fn metzger_kn_mags_multishell(
             0.5 - u_rp.atan() / std::f64::consts::PI
         }
         .max(1e-30);
-        let edot_rp = 2.0e18 * eth * time_term.powf(1.3);
+        // Korobkin et al. (2012) / Metzger (2017, Eq. 14) r-process heating normalization: 4.0e18 erg/s/g.
+        let edot_rp = 4.0e18 * eth * time_term.powf(1.3);
         let exp_neutron = (-t_sec / 900.0).exp();
 
         let mut l_dm_msun = 0.0_f64;
@@ -2090,6 +2091,26 @@ mod other_parametric_tests {
         assert!(
             (dm - expected_dm).abs() < 1e-6,
             "MetzgerKN (1+z) bandwidth factor mismatch: got {dm:.6}, expected {expected_dm:.6}"
+        );
+
+        // With physical Korobkin+2012 normalization (4e18 erg/s/g), AT2017gfo-like
+        // ejecta (mej=0.04, vej=0.20, kappa=1.0) at 40 Mpc peaks near apparent g/r ~ 17.0-17.8 mag (M ~ -15.5..-16.2).
+        let mut kn_gfo = clean_instance(TransientType::Kilonova, -16.0, {
+            let mut m = HashMap::new();
+            m.insert("mej".into(), 0.04);
+            m.insert("vej".into(), 0.20);
+            m.insert("kappa".into(), 1.0);
+            m
+        });
+        kn_gfo.d_l = 40.0;
+        kn_gfo.z = 0.009;
+        let ev_gfo = kn_model
+            .evaluate(&kn_gfo, &[kn_gfo.t_exp + 1.0], &[Band::new("r")])
+            .unwrap();
+        let abs_r = ev_gfo.apparent_mags["r"][0] - 5.0 * (40.0_f64 * 1e5).log10();
+        assert!(
+            abs_r < -15.3 && abs_r > -16.8,
+            "AT2017gfo-scale MetzgerKN r-band abs mag at 1 d out of physical range: {abs_r:.2}"
         );
     }
 }

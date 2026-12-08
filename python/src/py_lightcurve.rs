@@ -7,7 +7,7 @@ use survey_sim::lightcurve::cosmology::{extinction_in_band, host_extinction_in_b
 use survey_sim::lightcurve::python_model::python_result_to_evaluation;
 use survey_sim::lightcurve::{LightcurveEvaluation, LightcurveModel, LightcurveError};
 use survey_sim::lightcurve::parametric::{parse_svi_model_name, ParametricModel};
-use survey_sim::types::{Band, TransientInstance};
+use survey_sim::types::{Band, SkyCoord, TransientInstance, TransientType};
 
 /// Python wrapper for ParametricModel (MetzgerKN, etc.).
 #[pyclass]
@@ -26,6 +26,43 @@ impl PyMetzgerKNModel {
             peak_abs_mag,
             max_phase_days,
         }
+    }
+
+    /// Evaluate dust-free absolute AB magnitudes at 10 pc (z = 0) using survey_sim's
+    /// internal 300-shell Metzger model (`evaluate_metzger`).
+    #[pyo3(signature = (mej, vej, kappa, times_days, bands=None))]
+    fn evaluate_abs_mags(
+        &self,
+        mej: f64,
+        vej: f64,
+        kappa: f64,
+        times_days: Vec<f64>,
+        bands: Option<Vec<String>>,
+    ) -> PyResult<HashMap<String, Vec<f64>>> {
+        let mut params = HashMap::new();
+        params.insert("mej".to_string(), mej);
+        params.insert("vej".to_string(), vej);
+        params.insert("kappa".to_string(), kappa);
+        let inst = TransientInstance {
+            coord: SkyCoord::new(0.0, 0.0),
+            z: 0.0,
+            d_l: 1.0e-5, // 10 pc in Mpc -> apparent AB mag equals absolute AB mag
+            t_exp: 0.0,
+            peak_abs_mag: self.peak_abs_mag,
+            transient_type: TransientType::Kilonova,
+            model_params: params,
+            mw_extinction_av: 0.0,
+            host_extinction_av: 0.0,
+        };
+        let band_names = bands.unwrap_or_else(|| {
+            vec!["g".to_string(), "r".to_string(), "i".to_string()]
+        });
+        let band_objs: Vec<Band> = band_names.iter().map(|b| Band::new(b)).collect();
+        let eval = self
+            .to_model()
+            .evaluate(&inst, &times_days, &band_objs)
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
+        Ok(eval.apparent_mags)
     }
 }
 

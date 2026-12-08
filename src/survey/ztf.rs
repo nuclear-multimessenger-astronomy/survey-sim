@@ -314,7 +314,7 @@ impl SurveyLoader for ZtfHdf5Loader {
 // ZTF Boom HDF5 loader (monthly per-CCD files from ztf_boom pipeline)
 // ---------------------------------------------------------------------------
 
-const BOOM_CACHE_MAGIC: &[u8; 8] = b"ZTFB0002";
+const BOOM_CACHE_MAGIC: &[u8; 8] = b"ZTFB0003";
 
 fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
@@ -350,6 +350,7 @@ pub(crate) struct ZtfBoomObs {
 pub struct ZtfBoomLoader {
     h5_paths: Vec<String>,
     program_ids: Option<Vec<i8>>,
+    impute_unalerted_quadrants: bool,
 }
 
 impl ZtfBoomLoader {
@@ -357,6 +358,7 @@ impl ZtfBoomLoader {
         Self {
             h5_paths: paths.iter().map(|s| s.to_string()).collect(),
             program_ids: None,
+            impute_unalerted_quadrants: true,
         }
     }
 
@@ -367,6 +369,14 @@ impl ZtfBoomLoader {
         program_ids.sort_unstable();
         program_ids.dedup();
         self.program_ids = Some(program_ids);
+        self
+    }
+
+    /// Control whether unalerted quadrants in alert-derived boom HDF5 exposures are
+    /// imputed with the exposure median `diffmaglim` when active hardware liveness
+    /// is verified in nearby exposures (default `true`).
+    pub fn with_impute_unalerted_quadrants(mut self, impute: bool) -> Self {
+        self.impute_unalerted_quadrants = impute;
         self
     }
 
@@ -395,6 +405,7 @@ impl ZtfBoomLoader {
             }
         }
 
+        hash = fnv1a_update(hash, &[self.impute_unalerted_quadrants as u8]);
         hash = fnv1a_update(hash, &(self.h5_paths.len() as u64).to_le_bytes());
         for p_str in &self.h5_paths {
             let p = Path::new(p_str);
@@ -413,7 +424,7 @@ impl ZtfBoomLoader {
             }
         }
 
-        let key = format!("boom_cache_v2_n{}_{:016x}.bin", self.h5_paths.len(), hash);
+        let key = format!("boom_cache_v3_n{}_{:016x}.bin", self.h5_paths.len(), hash);
         Some(parent.join(key).to_string_lossy().to_string())
     }
 
@@ -518,9 +529,89 @@ impl ZtfBoomLoader {
         Ok((obs, quadrants))
     }
 
+    /// Impute `diffmaglim` for zero-alert quadrants using a two-sided +/-3 d hardware liveness
+    /// window so unalerted active quadrants are not masked out while dead/offline CCDs stay 0.0.
+    pub(crate) fn impute_live_boom_quadrants(
+        observations: &[SurveyObservation],
+        quadrants: &mut [[f32; 64]],
+    ) {
+        const HALF_WINDOW_DAYS: f64 = 3.0;
+        const MIN_SIDE_OBS: usize = 10;
+
+        let n = observations.len();
+        if n == 0 {
+            return;
+        }
+
+        let orig_active: Vec<u64> = quadrants
+            .iter()
+            .map(|q| {
+                let mut mask = 0_u64;
+                for (idx, &d) in q.iter().enumerate() {
+                    if d > 0.0 {
+                        mask |= 1_u64 << idx;
+                    }
+                }
+                mask
+            })
+            .collect();
+
+        #[inline]
+        fn adjust_counts(counts: &mut [usize; 64], mut mask: u64, delta: isize) {
+            while mask != 0 {
+                let q = mask.trailing_zeros() as usize;
+                counts[q] = (counts[q] as isize + delta) as usize;
+                mask &= mask - 1;
+            }
+        }
+
+        let mut left_counts = [0_usize; 64];
+        let mut right_counts = [0_usize; 64];
+        let mut left_lo = 0_usize;
+        let mut right_hi = 0_usize;
+
+        for i in 0..n {
+            let t = observations[i].mjd;
+            while left_lo < i && observations[left_lo].mjd < t - HALF_WINDOW_DAYS {
+                adjust_counts(&mut left_counts, orig_active[left_lo], -1);
+                left_lo += 1;
+            }
+            while right_hi < n
+                && (right_hi <= i || observations[right_hi].mjd <= t + HALF_WINDOW_DAYS)
+            {
+                adjust_counts(&mut right_counts, orig_active[right_hi], 1);
+                right_hi += 1;
+            }
+            adjust_counts(&mut right_counts, orig_active[i], -1);
+
+            let left_n = i - left_lo;
+            let right_n = right_hi.saturating_sub(i + 1);
+            let has_left = left_n >= MIN_SIDE_OBS;
+            let has_right = right_n >= MIN_SIDE_OBS;
+
+            if has_left || has_right {
+                let fill_depth = observations[i].five_sigma_depth as f32;
+                if fill_depth.is_finite() && fill_depth > 0.0 {
+                    for q in 0..64 {
+                        if quadrants[i][q] <= 0.0 {
+                            let l_ok = !has_left || left_counts[q] > 0;
+                            let r_ok = !has_right || right_counts[q] > 0;
+                            if l_ok && r_ok {
+                                quadrants[i][q] = fill_depth;
+                            }
+                        }
+                    }
+                }
+            }
+
+            adjust_counts(&mut left_counts, orig_active[i], 1);
+        }
+    }
+
     pub(crate) fn aggregate(
         rows: Vec<ZtfBoomObs>,
         program_ids: Option<&[i8]>,
+        impute_unalerted_quadrants: bool,
     ) -> (Vec<SurveyObservation>, Vec<[f32; 64]>) {
         // Group deterministically in chronological (obsjd_sec, field, fid) order.
         let mut groups: BTreeMap<(i64, i16, i8), Vec<ZtfBoomObs>> = BTreeMap::new();
@@ -597,6 +688,10 @@ impl ZtfBoomLoader {
             quadrants.push(q_depths);
         }
 
+        if impute_unalerted_quadrants {
+            Self::impute_live_boom_quadrants(&observations, &mut quadrants);
+        }
+
         (observations, quadrants)
     }
 
@@ -629,8 +724,11 @@ impl ZtfBoomLoader {
             }
         }
 
-        let (observations, quadrants) =
-            Self::aggregate(all_rows, self.program_ids.as_deref());
+        let (observations, quadrants) = Self::aggregate(
+            all_rows,
+            self.program_ids.as_deref(),
+            self.impute_unalerted_quadrants,
+        );
         log::info!(
             "Aggregated to {} unique exposures from {} boom HDF5 file(s)",
             observations.len(),
@@ -729,8 +827,8 @@ mod tests {
         let mut rows_order_2 = rows_order_1.clone();
         rows_order_2.reverse();
 
-        let (obs1, q1) = ZtfBoomLoader::aggregate(rows_order_1, Some(&[1, 2]));
-        let (obs2, q2) = ZtfBoomLoader::aggregate(rows_order_2, Some(&[1, 2]));
+        let (obs1, q1) = ZtfBoomLoader::aggregate(rows_order_1, Some(&[1, 2]), false);
+        let (obs2, q2) = ZtfBoomLoader::aggregate(rows_order_2, Some(&[1, 2]), false);
 
         assert_eq!(obs1.len(), 2, "programid=3 exposure must be filtered out");
         assert_eq!(obs2.len(), 2);
@@ -813,5 +911,30 @@ mod tests {
         assert_eq!(loaded_q[0][0], 0.0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_boom_liveness_imputation_masks_outage_and_fills_live_quadrants() {
+        let mut rows = Vec::new();
+        for epoch in 0..120 {
+            let jd = 2_460_000.5 + (epoch as f64) * 0.2;
+            // Quadrant 0 and 1 are alive throughout; quadrant 2 has an outage across epochs 40..80 (days 8..16).
+            rows.push(mk_boom_row(jd, 255, 0, 75.0, -24.25, 1, 2, 20.5));
+            if epoch % 2 == 0 {
+                rows.push(mk_boom_row(jd, 255, 1, 75.0, -24.25, 1, 2, 20.5));
+            }
+            if epoch < 40 || epoch > 80 {
+                rows.push(mk_boom_row(jd, 255, 2, 75.0, -24.25, 1, 2, 20.5));
+            }
+        }
+        let (_obs, q_imp) = ZtfBoomLoader::aggregate(rows, Some(&[1]), true);
+        // Odd index in middle of healthy stretch (epoch 15 -> idx 15) should impute q=1
+        assert!((q_imp[15][1] - 20.5).abs() < 1e-5, "Live unalerted q=1 must be imputed");
+        // Edge odd index (idx 1) uses forward side window (>= 10 obs) and also imputes q=1
+        assert!((q_imp[1][1] - 20.5).abs() < 1e-5, "Right-side window must impute q=1 at idx 1");
+        // Mid-outage (epoch 60 -> idx 60) must keep dead q=2 masked at 0.0
+        assert_eq!(q_imp[60][2], 0.0, "Offline CCD q=2 during outage must stay masked");
+        // Dead never-observed quadrant q=5 must always stay 0.0
+        assert_eq!(q_imp[60][5], 0.0);
     }
 }

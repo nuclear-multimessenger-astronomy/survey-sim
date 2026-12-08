@@ -113,3 +113,13 @@ def test_csm_cosmic_sfr_rate_evolution_scales_unbinned_vt():
     # At z <= 0.4, volume-weighted mean Madau & Dickinson (2014) SFR factor (1 + z)^2.7 / ... is ~1.95x > 1.
     ratio = vt_ev / vt_fl
     assert 1.75 < ratio < 2.15, f"expected evolved CSM <VT> ratio ~1.95x flat <VT>, got {ratio:.3f}"
+
+
+def test_metzger_evaluate_abs_mags_physical_scale():
+    kn = MetzgerKNModel()
+    mags = kn.evaluate_abs_mags(0.04, 0.20, 1.0, [0.5, 1.0, 2.0])
+    assert set(mags.keys()) == {"g", "r", "i"}
+    for band in ("g", "r", "i"):
+        assert len(mags[band]) == 3
+        peak = min(mags[band])
+        assert -17.0 < peak < -15.0, f"Unphysical abs mag peak in {band}: {peak:.2f}"

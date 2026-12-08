@@ -299,3 +299,43 @@ def test_sky_dependent_mw_and_rest_frame_host_extinction_on_python_callbacks():
 
     assert res_ngp.n_detected > 0
     assert res_gc.n_detected == 0, f"Galactic Center dust failed to extinguish 18 mag sources: {res_gc.n_detected}"
+
+
+def test_kilonova_populations_default_zero_host_dust():
+    from survey_sim import (
+        Bu2026KilonovaPopulation,
+        FixedBu2026KilonovaPopulation,
+        FixedMetzgerKilonovaPopulation,
+    )
+
+    class _ZeroCheckModel:
+        max_phase_days = 10.0
+        apply_host_extinction = True
+
+        def predict(self, params):
+            t = list(params["_obs_times_mjd"])
+            return t, {"g": [16.0] * len(t)}
+
+    mjds = np.linspace(60000.0, 60010.0, 10, dtype=np.float64)
+    survey = SurveyStore.from_arrays(
+        mjds,
+        np.full_like(mjds, 192.86),
+        np.full_like(mjds, 27.13),
+        np.full_like(mjds, 22.0),
+        ["g"] * len(mjds),
+        fov_radius_deg=180.0,
+    )
+    det = DetectionCriteria(min_detections=1, min_bands=1, min_per_band=1, snr_threshold=5.0)
+    pops = [
+        KilonovaPopulation(rate=1000.0, z_max=0.05),
+        FixedMetzgerKilonovaPopulation(0.04, 0.2, 1.0, rate=1000.0, z_max=0.05),
+        Bu2026KilonovaPopulation(rate=1000.0, z_max=0.05),
+        FixedBu2026KilonovaPopulation(-2.0, 0.2, 0.25, -1.5, 0.1, 0.3, rate=1000.0, z_max=0.05),
+    ]
+    for pop in pops:
+        res = SimulationPipeline(
+            survey, [pop], {"Kilonova": _ZeroCheckModel()}, det, n_transients=200, seed=7
+        ).run()
+        srcs = res.sources()
+        assert len(srcs) > 0
+        assert all(src.host_extinction_av == 0.0 for src in srcs)
