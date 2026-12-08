@@ -950,7 +950,7 @@ impl ParametricModel {
 
         let d_l_cm = instance.d_l * MPC_CM;
 
-        let mag_map = lightcurve_fitting::metzger_kn_mags(params, rest_times, &band_freqs, d_l_cm);
+        let mag_map = metzger_kn_mags_multishell(params, rest_times, &band_freqs, d_l_cm);
         let k_corr = k_correction_bolometric(instance.z);
 
         // Apply cosmological bandwidth compression (1 + z) and extinction to raw AB mags
@@ -983,6 +983,201 @@ impl ParametricModel {
             times_mjd: times_mjd.to_vec(),
         })
     }
+}
+
+/// Evaluate the velocity-stratified 300-shell Metzger (2017, Living Rev. Relativ. 20, 3) /
+/// NMMA `eff_metzger_lc` kilonova model with `E_th(0) = 0`, receding `tau = 1` photosphere,
+/// and hemispherical Lambertian blackbody flux `F_nu = pi * B_nu(T_eff) * (R_ph / d_L)^2`.
+fn metzger_kn_mags_multishell(
+    params: &[f64],
+    obs_times: &[f64],
+    band_frequencies_hz: &[(&str, f64)],
+    d_l_cm: f64,
+) -> HashMap<String, Vec<f64>> {
+    const MSUN_CGS: f64 = 1.98847e33;
+    const SECS_PER_DAY: f64 = 86400.0;
+    const H_PLANCK: f64 = 6.62607015e-27;
+    const K_BOLTZMANN: f64 = 1.380649e-16;
+    const SIGMA_SB: f64 = 5.670374419e-5;
+    const BETA_VEL: f64 = 3.0;
+    const T_MIN_DAY: f64 = 0.005;
+    const N_GRID: usize = 200;
+    const N_SHELLS: usize = 300;
+
+    let m_tot_msun = 10f64.powf(params[0]).clamp(1e-7, 10.0);
+    let v0 = (10f64.powf(params[1]) * C_CMS).clamp(1e-4 * C_CMS, 0.99 * C_CMS);
+    let kappa_r = 10f64.powf(params[2]).max(1e-4);
+    let t0 = params[3];
+
+    let phases: Vec<f64> = obs_times.iter().map(|&t| t - t0).collect();
+    let phase_max = phases.iter().copied().fold(T_MIN_DAY, f64::max);
+
+    let faint = 99.0;
+    if phase_max <= T_MIN_DAY || d_l_cm <= 0.0 || !d_l_cm.is_finite() {
+        let mut out = HashMap::new();
+        for &(name, _) in band_frequencies_hz {
+            out.insert(name.to_string(), vec![faint; obs_times.len()]);
+        }
+        return out;
+    }
+
+    let log_t_min = T_MIN_DAY.ln();
+    let log_t_max = (phase_max * 1.05).max(T_MIN_DAY * 2.0).ln();
+    let grid_t_day: Vec<f64> = (0..N_GRID)
+        .map(|i| (log_t_min + (log_t_max - log_t_min) * i as f64 / (N_GRID - 1) as f64).exp())
+        .collect();
+
+    let m_min_msun = (1e-8_f64).min(m_tot_msun * 1e-4);
+    let log_m_min = m_min_msun.ln();
+    let log_m_max = m_tot_msun.ln();
+    let m_edges: Vec<f64> = (0..N_SHELLS)
+        .map(|j| (log_m_min + (log_m_max - log_m_min) * j as f64 / (N_SHELLS - 1) as f64).exp())
+        .collect();
+
+    let n_active = N_SHELLS - 1;
+    let mut m_sh = Vec::with_capacity(n_active);
+    let mut dm_msun = Vec::with_capacity(n_active);
+    let mut vm = Vec::with_capacity(n_active);
+    let mut xn0 = Vec::with_capacity(n_active);
+    let mut xr = Vec::with_capacity(n_active);
+
+    for j in 0..n_active {
+        let mj = m_edges[j];
+        m_sh.push(mj);
+        dm_msun.push(m_edges[j + 1] - mj);
+        vm.push((v0 * (mj / m_tot_msun).powf(-1.0 / BETA_VEL)).min(C_CMS));
+        let xnj = 0.8 * std::f64::consts::FRAC_2_PI * (1e-8 / mj).atan();
+        xn0.push(xnj);
+        xr.push(1.0 - xnj);
+    }
+
+    let mut ene = vec![0.0_f64; n_active];
+    let mut tau_shells = vec![0.0_f64; n_active];
+    let mut grid_temp = Vec::with_capacity(N_GRID);
+    let mut grid_r = Vec::with_capacity(N_GRID);
+
+    for i in 0..N_GRID {
+        let t_day = grid_t_day[i];
+        let t_sec = t_day * SECS_PER_DAY;
+        let dt_sec = if i == 0 {
+            t_sec
+        } else {
+            (grid_t_day[i] - grid_t_day[i - 1]) * SECS_PER_DAY
+        };
+
+        let eth_factor = 0.34 * t_day.powf(0.74);
+        let eth_log = if eth_factor > 1e-10 {
+            eth_factor.ln_1p() / eth_factor
+        } else {
+            1.0
+        };
+        let eth = 0.36 * ((-0.56 * t_day).exp() + eth_log);
+
+        let u_rp = (t_sec - 1.3) / 0.11;
+        let time_term = if u_rp > 0.0 {
+            (1.0 / u_rp).atan() / std::f64::consts::PI
+        } else {
+            0.5 - u_rp.atan() / std::f64::consts::PI
+        }
+        .max(1e-30);
+        let edot_rp = 2.0e18 * eth * time_term.powf(1.3);
+        let exp_neutron = (-t_sec / 900.0).exp();
+
+        let mut l_dm_msun = 0.0_f64;
+        for j in 0..n_active {
+            let xn_t = xn0[j] * exp_neutron;
+            let edot = 3.2e14 * xn_t + edot_rp;
+            let kappa_j = 0.4 * (xn0[j] - xn_t) + kappa_r * xr[j];
+
+            let mj_g = m_sh[j] * MSUN_CGS;
+            let vj = vm[j];
+            let tdiff = 0.08 * 3.0 * kappa_j * mj_g / (vj * C_CMS * t_sec * BETA_VEL);
+            let tesc = (tdiff + t_sec * vj / C_CMS).max(1e-12);
+
+            let loss_rate = 1.0 / t_sec + 1.0 / tesc;
+            let ene_new = ((ene[j] + dt_sec * edot) / (1.0 + dt_sec * loss_rate)).max(0.0);
+            ene[j] = ene_new;
+            l_dm_msun += (ene_new / tesc) * dm_msun[j];
+
+            let r_j = vj * t_sec;
+            tau_shells[j] = mj_g * kappa_j / (4.0 * std::f64::consts::PI * r_j * r_j);
+        }
+
+        let l_bol = (l_dm_msun * MSUN_CGS).max(0.0);
+        let v_ph = if tau_shells[0] >= 1.0 {
+            vm[0]
+        } else if tau_shells[n_active - 1] <= 1.0 {
+            v0
+        } else {
+            let mut v_cross = v0;
+            for j in 0..(n_active - 1) {
+                let tau_lo = tau_shells[j];
+                let tau_hi = tau_shells[j + 1];
+                if tau_lo <= 1.0 && tau_hi >= 1.0 {
+                    let denom = tau_hi.ln() - tau_lo.ln();
+                    let w = if denom.abs() > 1e-12 {
+                        (-tau_lo.ln() / denom).clamp(0.0, 1.0)
+                    } else {
+                        0.5
+                    };
+                    v_cross = (vm[j].ln() + w * (vm[j + 1].ln() - vm[j].ln())).exp();
+                    break;
+                }
+            }
+            v_cross
+        };
+        let r_ph = v_ph * t_sec;
+        let t_eff = if l_bol > 0.0 && r_ph > 0.0 {
+            let t = (l_bol / (4.0 * std::f64::consts::PI * r_ph * r_ph * SIGMA_SB)).powf(0.25);
+            if t.is_finite() { t } else { 0.0 }
+        } else {
+            0.0
+        };
+        grid_temp.push(t_eff);
+        grid_r.push(r_ph);
+    }
+
+    let dist_sq = d_l_cm * d_l_cm;
+    let mut result = HashMap::new();
+    for &(band_name, nu) in band_frequencies_hz {
+        let mags: Vec<f64> = phases
+            .iter()
+            .map(|&phase| {
+                if phase <= 0.0 {
+                    return faint;
+                }
+                let (temp, r_photo) = if phase <= grid_t_day[0] {
+                    (grid_temp[0], grid_r[0] * (phase / grid_t_day[0]))
+                } else if phase >= grid_t_day[N_GRID - 1] {
+                    (grid_temp[N_GRID - 1], grid_r[N_GRID - 1])
+                } else {
+                    let idx = grid_t_day
+                        .partition_point(|&gt| gt < phase)
+                        .min(N_GRID - 1)
+                        .max(1);
+                    let frac =
+                        (phase - grid_t_day[idx - 1]) / (grid_t_day[idx] - grid_t_day[idx - 1]);
+                    (
+                        grid_temp[idx - 1] + frac * (grid_temp[idx] - grid_temp[idx - 1]),
+                        grid_r[idx - 1] + frac * (grid_r[idx] - grid_r[idx - 1]),
+                    )
+                };
+                if temp <= 0.0 || r_photo <= 0.0 {
+                    return faint;
+                }
+                let x = (H_PLANCK * nu / (K_BOLTZMANN * temp)).min(700.0);
+                let bb_factor =
+                    2.0 * std::f64::consts::PI * H_PLANCK * nu * nu * nu / (C_CMS * C_CMS);
+                let f_nu = bb_factor / x.exp_m1() * (r_photo * r_photo / dist_sq);
+                if f_nu <= 0.0 || !f_nu.is_finite() {
+                    return faint;
+                }
+                -2.5 * f_nu.log10() - 48.6
+            })
+            .collect();
+        result.insert(band_name.to_string(), mags);
+    }
+    result
 }
 
 /// Extract model parameters from the TransientInstance for the given model.

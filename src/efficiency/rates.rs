@@ -289,44 +289,58 @@ impl std::fmt::Display for RateSummary {
     }
 }
 
-/// Compute expected detection rate by integrating efficiency over redshift.
+/// Cosmic star-formation rate density evolution `R(z) / R(0)` normalized to unity at `z = 0`
+/// (Madau & Dickinson 2014, ARA&A 52, 415, Eq. 15; Hopkins & Beacom 2006, ApJ 651, 142):
 ///
-/// rate/yr = R_vol × Ω × ∫ eff(z) × dV/dz / (1+z) dz
+/// `ψ(z) / ψ(0) = (1 + z)^2.7 * [1 + (1 / 2.9)^5.6] / [1 + ((1 + z) / 2.9)^5.6]`
+pub fn madau_dickinson_sfr_evolution(z: f64) -> f64 {
+    let z1 = 1.0 + z.max(0.0);
+    let norm0 = 1.0 + (1.0_f64 / 2.9).powf(5.6);
+    z1.powf(2.7) * norm0 / (1.0 + (z1 / 2.9).powf(5.6))
+}
+
+/// Compute expected detection rate by integrating efficiency and comoving rate evolution `R(z)/R(0)` over redshift.
 ///
-/// The 1/(1+z) factor converts the comoving (source-frame) volumetric rate
-/// to the observer frame, accounting for cosmological time dilation.
-///
-/// `efficiency_vs_z` is a list of (z, efficiency) pairs from the efficiency grid.
-/// `survey_omega_sr` is the survey solid angle in steradians.
-/// `volumetric_rate` is in Gpc^-3 yr^-1 (comoving, source-frame).
-pub fn compute_rate(
+/// `rate/yr = R_vol(0) × Ω × ∫ eff(z) × [R(z)/R(0)] × dV/dz / (1+z) dz`
+pub fn compute_rate_with_evolution<F>(
     efficiency_vs_z: &[(f64, f64)],
     volumetric_rate: f64,
     survey_omega_sr: f64,
     cosmo: &Cosmology,
-) -> f64 {
+    rate_evolution: F,
+) -> f64
+where
+    F: Fn(f64) -> f64,
+{
     if efficiency_vs_z.len() < 2 {
         return 0.0;
     }
 
-    // Trapezoidal integration of eff(z) * dV/dz / (1+z) over z.
     let mut integral = 0.0;
     for i in 0..efficiency_vs_z.len() - 1 {
         let (z0, eff0) = efficiency_vs_z[i];
         let (z1, eff1) = efficiency_vs_z[i + 1];
         let dz = z1 - z0;
 
-        let dvdz0 = cosmo.dv_dz(z0); // Gpc^3/sr
+        let dvdz0 = cosmo.dv_dz(z0);
         let dvdz1 = cosmo.dv_dz(z1);
 
-        // Include 1/(1+z) for observer-frame time dilation.
-        let f0 = eff0 * dvdz0 / (1.0 + z0);
-        let f1 = eff1 * dvdz1 / (1.0 + z1);
+        let f0 = eff0 * rate_evolution(z0) * dvdz0 / (1.0 + z0);
+        let f1 = eff1 * rate_evolution(z1) * dvdz1 / (1.0 + z1);
         integral += 0.5 * (f0 + f1) * dz;
     }
 
-    // integral is in Gpc^3/sr, multiply by Omega to get volume.
     volumetric_rate * integral * survey_omega_sr
+}
+
+/// Compute expected detection rate by integrating efficiency over redshift (constant comoving rate `R(z) = R(0)`).
+pub fn compute_rate(
+    efficiency_vs_z: &[(f64, f64)],
+    volumetric_rate: f64,
+    survey_omega_sr: f64,
+    cosmo: &Cosmology,
+) -> f64 {
+    compute_rate_with_evolution(efficiency_vs_z, volumetric_rate, survey_omega_sr, cosmo, |_| 1.0)
 }
 
 /// Estimate the survey solid angle from the number of unique HEALPix pixels

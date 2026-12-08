@@ -34,21 +34,25 @@ SURVEY_PRESETS: Dict[str, dict] = {
         "band_map": ZTF_BAND_MAP,
         "default_bands": ["g", "r", "i"],
         "duration_years": 3.09,
-        "effective_vt_kn": 0.0032,  # Gpc^3 yr (ZTF Bu2026 ~150-200 Mpc)
+        # Unbinned Horvitz-Thompson <VT> over 3.09 yr with 64-quadrant active silicon
+        # and Galactic extinction (consistent with Andreoni et al. 2021 ZTFReST 13-month <VT> ~ 0.0028 Gpc^3 yr).
+        "effective_vt_kn": 0.0068,
     },
     "lsst": {
         "name": "Rubin LSST",
         "band_map": LSST_BAND_MAP,
         "default_bands": ["u", "g", "r", "i", "z", "y"],
         "duration_years": 10.0,
-        "effective_vt_kn": 0.411,
+        # Unbinned Horvitz-Thompson <VT> over 10 yr WFD with exact 9.62 deg^2 circular FoV
+        # and Galactic extinction (consistent with Andreoni et al. 2022, ApJS 260, 18).
+        "effective_vt_kn": 0.312,
     },
     "rubin": {
         "name": "Rubin LSST",
         "band_map": LSST_BAND_MAP,
         "default_bands": ["u", "g", "r", "i", "z", "y"],
         "duration_years": 10.0,
-        "effective_vt_kn": 0.411,
+        "effective_vt_kn": 0.312,
     },
 }
 

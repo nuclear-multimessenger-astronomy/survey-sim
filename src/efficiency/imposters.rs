@@ -28,7 +28,9 @@
 use std::fmt;
 use serde::{Deserialize, Serialize};
 
-use crate::efficiency::rates::{compute_rate, RateSummary};
+use crate::efficiency::rates::{
+    compute_rate, compute_rate_with_evolution, madau_dickinson_sfr_evolution, RateSummary,
+};
 use crate::pipeline::SimulationResult;
 use crate::types::Cosmology;
 
@@ -70,7 +72,41 @@ impl ImposterPopulation {
         survey_omega_sr: f64,
         cosmo: &Cosmology,
     ) -> Self {
-        let rate_per_unit = compute_rate(efficiency_vs_z, 1.0, survey_omega_sr, cosmo);
+        Self::from_efficiency_with_evolution(
+            name,
+            volumetric_rate,
+            rate_uncertainty_frac,
+            efficiency_vs_z,
+            survey_duration_years,
+            survey_omega_sr,
+            cosmo,
+            None,
+        )
+    }
+
+    /// Create an imposter population from a local volumetric rate `R(0)`, an efficiency vs
+    /// redshift curve, and an optional cosmic rate evolution multiplier `R(z) / R(0)`
+    /// (e.g. `madau_dickinson_sfr_evolution` for core-collapse / massive-star imposters).
+    pub fn from_efficiency_with_evolution(
+        name: &str,
+        volumetric_rate: f64,
+        rate_uncertainty_frac: f64,
+        efficiency_vs_z: &[(f64, f64)],
+        survey_duration_years: f64,
+        survey_omega_sr: f64,
+        cosmo: &Cosmology,
+        rate_evolution: Option<fn(f64) -> f64>,
+    ) -> Self {
+        let rate_per_unit = match rate_evolution {
+            Some(evol) => compute_rate_with_evolution(
+                efficiency_vs_z,
+                1.0,
+                survey_omega_sr,
+                cosmo,
+                evol,
+            ),
+            None => compute_rate(efficiency_vs_z, 1.0, survey_omega_sr, cosmo),
+        };
         let effective_vt = rate_per_unit * survey_duration_years;
         let expected_detections = volumetric_rate * effective_vt;
 
@@ -105,23 +141,25 @@ impl ImposterPopulation {
         survey_omega_sr: f64,
         cosmo: &Cosmology,
     ) -> Self {
-        // Approximate efficiency curve: high detection locally, declining by z~0.08.
+        // Two-component Piro+2021 shock-cooling + Arnett 56Ni secondary rise suppresses
+        // multi-week events when post-cooling epochs are sampled, leaving ~5% passing strict fast-fade cuts.
         let eff_vs_z: Vec<(f64, f64)> = (0..=10)
             .map(|i| {
                 let z = i as f64 * 0.01;
                 let eff = (1.0 - z / 0.08).clamp(0.0, 1.0).powi(2);
-                (z, eff * 0.08) // ~8% pass strict fast-fade kilonova cuts
+                (z, eff * 0.05)
             })
             .collect();
 
-        Self::from_efficiency(
+        Self::from_efficiency_with_evolution(
             "Type IIb SN (Shock Cooling)",
-            1200.0, // Gpc^-3 yr^-1
+            1200.0, // Gpc^-3 yr^-1 at z=0
             0.25,   // 25% rate uncertainty
             &eff_vs_z,
             survey_duration_years,
             survey_omega_sr,
             cosmo,
+            Some(madau_dickinson_sfr_evolution),
         )
     }
 
@@ -142,14 +180,15 @@ impl ImposterPopulation {
             })
             .collect();
 
-        Self::from_efficiency(
+        Self::from_efficiency_with_evolution(
             "Fast Blue Optical Transient (FBOT)",
-            500.0, // Gpc^-3 yr^-1
+            500.0, // Gpc^-3 yr^-1 at z=0
             0.30,  // 30% rate uncertainty
             &eff_vs_z,
             survey_duration_years,
             survey_omega_sr,
             cosmo,
+            Some(madau_dickinson_sfr_evolution),
         )
     }
 
@@ -170,14 +209,15 @@ impl ImposterPopulation {
             })
             .collect();
 
-        Self::from_efficiency(
+        Self::from_efficiency_with_evolution(
             "Relativistic Shocked Cocoon",
-            30.0, // Gpc^-3 yr^-1
+            30.0, // Gpc^-3 yr^-1 at z=0
             0.35, // 35% rate uncertainty
             &eff_vs_z,
             survey_duration_years,
             survey_omega_sr,
             cosmo,
+            Some(madau_dickinson_sfr_evolution),
         )
     }
 
@@ -226,14 +266,15 @@ impl ImposterPopulation {
             })
             .collect();
 
-        Self::from_efficiency(
+        Self::from_efficiency_with_evolution(
             "CSM Interaction Transient",
-            250.0, // Gpc^-3 yr^-1
+            250.0, // Gpc^-3 yr^-1 at z=0
             0.30,  // 30% rate uncertainty
             &eff_vs_z,
             survey_duration_years,
             survey_omega_sr,
             cosmo,
+            Some(madau_dickinson_sfr_evolution),
         )
     }
 
@@ -256,14 +297,15 @@ impl ImposterPopulation {
             })
             .collect();
 
-        Self::from_efficiency(
+        Self::from_efficiency_with_evolution(
             "Orphan GRB Afterglow",
-            100.0, // Gpc^-3 yr^-1
+            100.0, // Gpc^-3 yr^-1 at z=0
             0.40,  // 40% rate uncertainty
             &eff_vs_z,
             survey_duration_years,
             survey_omega_sr,
             cosmo,
+            Some(madau_dickinson_sfr_evolution),
         )
     }
 
