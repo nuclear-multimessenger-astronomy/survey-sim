@@ -27,8 +27,8 @@ def _truncate_payload(obj: Any, time_decimals: int = 3, mag_decimals: int = 3, p
     elif isinstance(obj, dict):
         truncated_dict = {}
         for k, v in obj.items():
-            ## skip rate_summaries
-            if k == "rate_summaries":
+            ## skip rate_summaries and efficiency_grids
+            if k in ("rate_summaries", "efficiency_grids"):
                 truncated_dict[k] = v
                 continue
             # Apply decimal places to time-related floats or lists
@@ -228,6 +228,13 @@ def _serialize_simulation_result(result):
     if hasattr(result, "imposter_analysis") and result.imposter_analysis is not None:
         payload["imposter_analysis"] = _serialize_imposter_analysis(result.imposter_analysis)
 
+    eff_grids = getattr(result, "efficiency_grids", None)
+    if eff_grids:
+        payload["efficiency_grids"] = {
+            str(label): [[_serialize_float(float(z)), _serialize_float(float(eff))] for z, eff in grid]
+            for label, grid in eff_grids.items()
+        }
+
     # Keep undetected outputs optional in JSON: only include when populated.
     if n_undetected > 0 or undetected_sources:
         payload["n_undetected"] = n_undetected
@@ -277,6 +284,10 @@ def _deserialize_simulation_result(data):
     detected_sources = [_MockDetectedSource(_deserialize_dict_floats(s)) for s in data.get("detected_sources", [])]
     undetected_sources = [_MockDetectedSource(_deserialize_dict_floats(s)) for s in data.get("undetected_sources", [])]
     n_undetected = data.get("n_undetected", len(undetected_sources))
+    efficiency_grids = {
+        str(label): [(_deserialize_float(pair[0]), _deserialize_float(pair[1])) for pair in grid]
+        for label, grid in data.get("efficiency_grids", {}).items()
+    }
     res = _MockSimulationResult(
         data["n_simulated"],
         data["n_detected"],
@@ -284,6 +295,7 @@ def _deserialize_simulation_result(data):
         detected_sources,
         n_undetected,
         undetected_sources,
+        efficiency_grids=efficiency_grids,
     )
     if "imposter_analysis" in data:
         res.imposter_analysis = _deserialize_imposter_analysis(data["imposter_analysis"])
@@ -612,13 +624,14 @@ class _MockDetectedSource:
 
 
 class _MockSimulationResult:
-    def __init__(self, n_sim, n_det, rate_summaries, detected_sources, n_undetected=0, undetected_sources=None):
+    def __init__(self, n_sim, n_det, rate_summaries, detected_sources, n_undetected=0, undetected_sources=None, efficiency_grids=None):
         self.n_simulated = n_sim
         self.n_detected = n_det
         self.n_undetected = n_undetected
         self.rate_summaries = rate_summaries
         self.detected_sources = detected_sources
         self.undetected_sources = undetected_sources if undetected_sources is not None else []
+        self.efficiency_grids = efficiency_grids if efficiency_grids is not None else {}
     def get_source(self, idx):
         if 0 <= idx < len(self.detected_sources): return self.detected_sources[idx]
         raise IndexError(f"index {idx}")

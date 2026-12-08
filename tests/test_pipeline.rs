@@ -84,3 +84,99 @@ fn test_pipeline_smoke() {
     // With z_max=0.1 and depth=24, we expect a reasonable detection rate.
     assert!(result.n_detected > 0, "Expected at least some detections");
 }
+
+struct CatalogEvolvedTestPop {
+    evol_factor: f64,
+    inner: KilonovaPopulation,
+}
+
+impl survey_sim::population::PopulationGenerator for CatalogEvolvedTestPop {
+    fn generate(
+        &self,
+        n: usize,
+        rng: &mut dyn rand::RngCore,
+    ) -> Vec<survey_sim::types::TransientInstance> {
+        self.inner.generate(n, rng)
+    }
+
+    fn volumetric_rate(&self) -> f64 {
+        self.inner.volumetric_rate()
+    }
+
+    fn transient_type(&self) -> survey_sim::types::TransientType {
+        self.inner.transient_type()
+    }
+
+    fn z_max(&self) -> f64 {
+        self.inner.z_max()
+    }
+
+    fn rate_evolution(&self, _z: f64) -> f64 {
+        self.evol_factor
+    }
+
+    fn unbinned_vt_weight(&self, _z: f64, _cosmo: &survey_sim::types::Cosmology) -> Option<f64> {
+        None
+    }
+}
+
+#[test]
+fn test_labeled_catalog_fallback_preserves_rate_evolution_and_padding() {
+    // Exercises the binned `compute_rate_with_evolution` fallback (`unbinned_vt_weight == None`)
+    // when wrapped in `add_labeled_population` and combined with `pre_survey_padding_days`.
+    let mut obs = Vec::new();
+    for day in 0..=10 {
+        obs.push(SurveyObservation {
+            obs_id: day as u64,
+            coord: SkyCoord::new(180.0, 0.0),
+            mjd: 60000.0 + day as f64,
+            band: Band::new("r"),
+            five_sigma_depth: 26.0,
+            seeing_fwhm: 1.0,
+            exposure_time: 30.0,
+            airmass: 1.1,
+            sky_brightness: 21.0,
+            night: day,
+        });
+    }
+    let criteria = DetectionCriteria {
+        min_detections: 2,
+        min_bands: 1,
+        min_per_band: 1,
+        max_timespan_days: 30.0,
+        snr_threshold: 5.0,
+        noiseless: true,
+        ..Default::default()
+    };
+
+    let run_case = |evol_factor: f64, pad_days: f64| -> survey_sim::efficiency::rates::RateSummary {
+        let store = SurveyStore::new(obs.clone(), 4).with_fov_radius(180.0);
+        let mut pipe = SimulationPipeline::new(store, criteria.clone(), 400, 99)
+            .with_pre_survey_padding_days(pad_days);
+        let pop = CatalogEvolvedTestPop {
+            evol_factor,
+            inner: KilonovaPopulation::new(100.0, 0.05, -18.0, 60000.0, 60010.0),
+        };
+        pipe.add_labeled_population("CatKN", Box::new(pop));
+        pipe.add_model(
+            "CatKN",
+            Box::new(ParametricModel::new().with_model(lightcurve_fitting::SviModelName::MetzgerKN)),
+        );
+        let res = pipe.run();
+        assert!(res.efficiency_grids.contains_key("CatKN"));
+        res.rate_summaries[0].clone()
+    };
+
+    let rs_flat = run_case(1.0, 0.0);
+    let rs_evol = run_case(3.0, 0.0);
+    assert!(rs_flat.detections_total > 0.0);
+    // Identical seed + instances -> 3x rate_evolution scales binned <VT> and detections by exact 3.0x
+    assert!((rs_evol.detections_total / rs_flat.detections_total - 3.0).abs() < 1e-10);
+    assert!((rs_evol.detections_per_year / rs_flat.detections_per_year - 3.0).abs() < 1e-10);
+    let rec = rs_evol.recovery.expect("expected rate recovery");
+    assert!((rec.recovered_rate - 100.0).abs() < 1e-9);
+
+    // Non-zero pre-survey padding increases injection_duration_years from 10d to 15d
+    let rs_padded = run_case(3.0, 5.0);
+    assert!(rs_padded.detections_total > rs_evol.detections_total);
+}

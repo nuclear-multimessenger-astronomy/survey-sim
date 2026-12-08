@@ -114,13 +114,17 @@ fn tile_localization(center: &SkyCoord, n_pointings: usize, fov_deg2: f64) -> Ve
     let mut pointings = Vec::with_capacity(n_side * n_side);
     let offset_start = -(n_side as f64 - 1.0) / 2.0;
 
+    // Inscribed square inside a circular FoV of area A = pi * r^2 has side sqrt(2) * r = sqrt(2/pi) * sqrt(A) ≈ 0.798 * fov_side;
+    // using 0.75 * fov_side guarantees gap-free 2D tiling with no 4-corner blind hole at `center` when `n_side` is even.
+    let pitch = fov_side * 0.75;
+
     for i in 0..n_side {
         for j in 0..n_side {
             if pointings.len() >= n_pointings {
                 break;
             }
-            let dra = (offset_start + i as f64) * fov_side * 0.9 / cos_dec;
-            let ddec = (offset_start + j as f64) * fov_side * 0.9;
+            let dra = (offset_start + i as f64) * pitch / cos_dec;
+            let ddec = (offset_start + j as f64) * pitch;
             let ra = (center.ra + dra).rem_euclid(360.0);
             let dec = (center.dec + ddec).clamp(-90.0, 90.0);
             pointings.push(SkyCoord::new(ra, dec));
@@ -528,6 +532,23 @@ mod tests {
         let center = SkyCoord::new(100.0, 20.0);
         let tiles = tile_localization(&center, 9, 9.6);
         assert!(tiles.len() >= 9);
+    }
+
+    #[test]
+    fn test_tile_localization_no_central_blind_hole_on_even_grid() {
+        // When n_pointings = 2..4 (n_side = 2), the trigger center sits equidistant from 4 tiles;
+        // verify at least one tile covers `center` within circular equivalent radius sqrt(A / pi).
+        for &fov_deg2 in &[9.6_f64, 204.0_f64] {
+            let r_fov = (fov_deg2 / std::f64::consts::PI).sqrt();
+            let center = SkyCoord::new(192.85, 27.13);
+            for n_pt in 2..=4 {
+                let tiles = tile_localization(&center, n_pt, fov_deg2);
+                assert!(
+                    tiles.iter().any(|p| center.separation(p) <= r_fov),
+                    "Even-grid ToO tiling (fov={fov_deg2}, n={n_pt}) left a central blind hole > {r_fov:.3} deg"
+                );
+            }
+        }
     }
 
     #[test]

@@ -8,6 +8,7 @@ use std::collections::HashMap;
 ///
 /// Each bin stores (n_detected, n_total) for computing detection efficiency.
 /// Axes can include: redshift, sky pixel, intrinsic parameters, time-of-year, etc.
+#[derive(Clone, Debug)]
 pub struct EfficiencyGrid {
     /// Axis definitions: name -> bin edges.
     pub axes: Vec<GridAxis>,

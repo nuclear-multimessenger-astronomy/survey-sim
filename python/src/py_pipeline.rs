@@ -35,12 +35,17 @@ pub struct PySimulationPipeline {
     time_window_days: Option<f64>,
     skymap: Option<Py<PySkymap>>,
     trigger_mjd: Option<f64>,
+    /// Optional unique labels parallel to `populations` (e.g. `["BNS", "NSBH"]`).
+    population_labels: Option<Vec<String>>,
+    /// Optional pre-survey explosion-time padding in days (`t_exp` drawn from `[mjd_min - pad, mjd_max]`).
+    pre_survey_padding_days: f64,
 }
 
 #[pymethods]
 impl PySimulationPipeline {
     #[new]
-    #[pyo3(signature = (survey, populations, models, detection, n_transients=100000, seed=42, stack_windows_s=None, time_window_days=None, skymap=None, trigger_mjd=None))]
+    #[pyo3(signature = (survey, populations, models, detection, n_transients=100000, seed=42, stack_windows_s=None, time_window_days=None, skymap=None, trigger_mjd=None, population_labels=None, pre_survey_padding_days=0.0))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         survey: Py<PySurveyStore>,
         populations: Vec<PyObject>,
@@ -52,6 +57,8 @@ impl PySimulationPipeline {
         time_window_days: Option<f64>,
         skymap: Option<Py<PySkymap>>,
         trigger_mjd: Option<f64>,
+        population_labels: Option<Vec<String>>,
+        pre_survey_padding_days: f64,
     ) -> Self {
         Self {
             survey,
@@ -64,6 +71,8 @@ impl PySimulationPipeline {
             time_window_days,
             skymap,
             trigger_mjd,
+            population_labels,
+            pre_survey_padding_days: pre_survey_padding_days.max(0.0),
         }
     }
 
@@ -83,52 +92,85 @@ impl PySimulationPipeline {
 
         // Build pipeline (we need the survey's inner data).
         // This requires the survey to be borrowed for the duration of the run.
-        let mjd_min = survey_ref.inner.mjd_min;
+        if let Some(ref labels) = self.population_labels {
+            if labels.len() != self.populations.len() {
+                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                    "population_labels length ({}) must match populations length ({})",
+                    labels.len(),
+                    self.populations.len()
+                )));
+            }
+        }
+
+        let pad_days = self.pre_survey_padding_days.max(0.0);
+        let mjd_min = survey_ref.inner.mjd_min - pad_days;
         let mjd_max = survey_ref.inner.mjd_max;
 
-        // Build populations.
+        // Build populations (accepting either population objects directly or `(label, pop)` 2-tuples).
         let mut rust_populations: Vec<Box<dyn survey_sim::population::PopulationGenerator>> =
             Vec::new();
 
-        for pop_obj in &self.populations {
-            if let Ok(kn) = pop_obj.extract::<PyRef<PyKilonovaPopulation>>(py) {
-                rust_populations.push(Box::new(kn.to_generator(mjd_min, mjd_max)));
-            } else if let Ok(fm) = pop_obj.extract::<PyRef<PyFixedMetzgerKilonovaPopulation>>(py) {
-                rust_populations.push(Box::new(fm.to_generator(mjd_min, mjd_max)));
-            } else if let Ok(bu) = pop_obj.extract::<PyRef<PyBu2026KilonovaPopulation>>(py) {
-                rust_populations.push(Box::new(bu.to_generator(mjd_min, mjd_max)));
-            } else if let Ok(fbu) = pop_obj.extract::<PyRef<PyFixedBu2026KilonovaPopulation>>(py) {
-                rust_populations.push(Box::new(fbu.to_generator(mjd_min, mjd_max)));
-            } else if let Ok(snia) = pop_obj.extract::<PyRef<PySupernovaIaPopulation>>(py) {
-                rust_populations.push(Box::new(snia.to_generator(mjd_min, mjd_max)));
-            } else if let Ok(snii) = pop_obj.extract::<PyRef<PySupernovaIIPopulation>>(py) {
-                rust_populations.push(Box::new(snii.to_generator(mjd_min, mjd_max)));
-            } else if let Ok(snibc) = pop_obj.extract::<PyRef<PySupernovaIbcPopulation>>(py) {
-                rust_populations.push(Box::new(snibc.to_generator(mjd_min, mjd_max)));
-            } else if let Ok(sniib) = pop_obj.extract::<PyRef<PySupernovaIIbPopulation>>(py) {
-                rust_populations.push(Box::new(sniib.to_generator(mjd_min, mjd_max)));
-            } else if let Ok(sniax) = pop_obj.extract::<PyRef<PySupernovaIaxPopulation>>(py) {
-                rust_populations.push(Box::new(sniax.to_generator(mjd_min, mjd_max)));
-            } else if let Ok(csm) = pop_obj.extract::<PyRef<PyCsmInteractionPopulation>>(py) {
-                rust_populations.push(Box::new(csm.to_generator(mjd_min, mjd_max)));
-            } else if let Ok(cocoon) = pop_obj.extract::<PyRef<PyShockedCocoonPopulation>>(py) {
-                rust_populations.push(Box::new(cocoon.to_generator(mjd_min, mjd_max)));
-            } else if let Ok(tde) = pop_obj.extract::<PyRef<PyTdePopulation>>(py) {
-                rust_populations.push(Box::new(tde.to_generator(mjd_min, mjd_max)));
-            } else if let Ok(fbot) = pop_obj.extract::<PyRef<PyFbotPopulation>>(py) {
-                rust_populations.push(Box::new(fbot.to_generator(mjd_min, mjd_max)));
-            } else if let Ok(ag) = pop_obj.extract::<PyRef<PyAfterglowPopulation>>(py) {
-                rust_populations.push(Box::new(ag.to_generator(mjd_min, mjd_max)));
-            } else if let Ok(grb) = pop_obj.extract::<PyRef<PyGrbPopulation>>(py) {
-                rust_populations.push(Box::new(grb.to_generator(mjd_min, mjd_max)?));
-            } else if let Ok(grb_on) = pop_obj.extract::<PyRef<PyOnAxisGrbPopulation>>(py) {
-                rust_populations.push(Box::new(grb_on.to_generator(mjd_min, mjd_max)?));
-            } else if let Ok(grb_off) = pop_obj.extract::<PyRef<PyOffAxisGrbPopulation>>(py) {
-                rust_populations.push(Box::new(grb_off.to_generator(mjd_min, mjd_max)?));
-            } else {
-                return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
-                    "Unsupported population type",
+        for (pop_idx, raw_entry) in self.populations.iter().enumerate() {
+            let (tuple_label, pop_obj): (Option<String>, PyObject) =
+                if let Ok((lbl, obj)) = raw_entry.extract::<(String, PyObject)>(py) {
+                    (Some(lbl), obj)
+                } else {
+                    (None, raw_entry.clone_ref(py))
+                };
+
+            let explicit_label = tuple_label.or_else(|| {
+                self.population_labels
+                    .as_ref()
+                    .and_then(|v| v.get(pop_idx).cloned())
+            });
+
+            let base_gen: Box<dyn survey_sim::population::PopulationGenerator> =
+                if let Ok(kn) = pop_obj.extract::<PyRef<PyKilonovaPopulation>>(py) {
+                    Box::new(kn.to_generator(mjd_min, mjd_max))
+                } else if let Ok(fm) = pop_obj.extract::<PyRef<PyFixedMetzgerKilonovaPopulation>>(py) {
+                    Box::new(fm.to_generator(mjd_min, mjd_max))
+                } else if let Ok(bu) = pop_obj.extract::<PyRef<PyBu2026KilonovaPopulation>>(py) {
+                    Box::new(bu.to_generator(mjd_min, mjd_max))
+                } else if let Ok(fbu) = pop_obj.extract::<PyRef<PyFixedBu2026KilonovaPopulation>>(py) {
+                    Box::new(fbu.to_generator(mjd_min, mjd_max))
+                } else if let Ok(snia) = pop_obj.extract::<PyRef<PySupernovaIaPopulation>>(py) {
+                    Box::new(snia.to_generator(mjd_min, mjd_max))
+                } else if let Ok(snii) = pop_obj.extract::<PyRef<PySupernovaIIPopulation>>(py) {
+                    Box::new(snii.to_generator(mjd_min, mjd_max))
+                } else if let Ok(snibc) = pop_obj.extract::<PyRef<PySupernovaIbcPopulation>>(py) {
+                    Box::new(snibc.to_generator(mjd_min, mjd_max))
+                } else if let Ok(sniib) = pop_obj.extract::<PyRef<PySupernovaIIbPopulation>>(py) {
+                    Box::new(sniib.to_generator(mjd_min, mjd_max))
+                } else if let Ok(sniax) = pop_obj.extract::<PyRef<PySupernovaIaxPopulation>>(py) {
+                    Box::new(sniax.to_generator(mjd_min, mjd_max))
+                } else if let Ok(csm) = pop_obj.extract::<PyRef<PyCsmInteractionPopulation>>(py) {
+                    Box::new(csm.to_generator(mjd_min, mjd_max))
+                } else if let Ok(cocoon) = pop_obj.extract::<PyRef<PyShockedCocoonPopulation>>(py) {
+                    Box::new(cocoon.to_generator(mjd_min, mjd_max))
+                } else if let Ok(tde) = pop_obj.extract::<PyRef<PyTdePopulation>>(py) {
+                    Box::new(tde.to_generator(mjd_min, mjd_max))
+                } else if let Ok(fbot) = pop_obj.extract::<PyRef<PyFbotPopulation>>(py) {
+                    Box::new(fbot.to_generator(mjd_min, mjd_max))
+                } else if let Ok(ag) = pop_obj.extract::<PyRef<PyAfterglowPopulation>>(py) {
+                    Box::new(ag.to_generator(mjd_min, mjd_max))
+                } else if let Ok(grb) = pop_obj.extract::<PyRef<PyGrbPopulation>>(py) {
+                    Box::new(grb.to_generator(mjd_min, mjd_max)?)
+                } else if let Ok(grb_on) = pop_obj.extract::<PyRef<PyOnAxisGrbPopulation>>(py) {
+                    Box::new(grb_on.to_generator(mjd_min, mjd_max)?)
+                } else if let Ok(grb_off) = pop_obj.extract::<PyRef<PyOffAxisGrbPopulation>>(py) {
+                    Box::new(grb_off.to_generator(mjd_min, mjd_max)?)
+                } else {
+                    return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
+                        "Unsupported population type",
+                    ));
+                };
+
+            if let Some(lbl) = explicit_label {
+                rust_populations.push(Box::new(
+                    survey_sim::population::TransientPopulation::new(&lbl, base_gen),
                 ));
+            } else {
+                rust_populations.push(base_gen);
             }
         }
 
@@ -185,6 +227,7 @@ impl PySimulationPipeline {
                 include_undetected,
                 skymap,
                 trigger_mjd,
+                pad_days,
             )
         });
 
@@ -218,6 +261,7 @@ impl PySimulationPipeline {
                     }
                 })
                 .collect(),
+            efficiency_grids: result.efficiency_grids,
             detected_sources: result
                 .detected_sources
                 .into_iter()
@@ -245,6 +289,7 @@ fn run_pipeline_borrowed(
     include_undetected: bool,
     skymap: Option<&survey_sim::skymap::Skymap>,
     trigger_mjd: Option<f64>,
+    pre_survey_padding_days: f64,
 ) -> PipelineResult {
     use rayon::prelude::*;
     use rand::SeedableRng;
@@ -260,12 +305,21 @@ fn run_pipeline_borrowed(
         }
     }
 
+    let pad_days = pre_survey_padding_days.max(0.0);
+    let injection_duration_years = if survey.duration_years > 0.0 || pad_days > 0.0 {
+        ((survey.mjd_max - (survey.mjd_min - pad_days)) / 365.25).max(0.0)
+    } else {
+        0.0
+    };
+
     let mut total_simulated = 0usize;
     let mut total_detected = 0usize;
     let mut total_undetected = 0usize;
     let mut rate_summaries = Vec::new();
     // Parallel to `rate_summaries`: (n_simulated, n_detected, effective_vt_gpc3_yr).
     let mut per_type_extras: Vec<(usize, usize, f64)> = Vec::new();
+    let mut efficiency_grids: HashMap<String, Vec<(f64, f64)>> = HashMap::new();
+    let mut label_counts: HashMap<String, usize> = HashMap::new();
     let mut all_detected_sources: Vec<DetectedSourceData> = Vec::new();
     let mut all_undetected_sources: Vec<DetectedSourceData> = Vec::new();
 
@@ -278,8 +332,23 @@ fn run_pipeline_borrowed(
             instances.iter_mut().for_each(|inst| inst.t_exp = t_exp);
         }
         let type_name = pop.transient_type().to_string();
+        let base_label = pop
+            .population_label()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| type_name.clone());
+        let count = label_counts.entry(base_label.clone()).or_insert(0);
+        *count += 1;
+        let pop_label = if *count == 1 {
+            base_label.clone()
+        } else {
+            format!("{}_{}", base_label, *count)
+        };
 
-        let model = match models.get(&type_name) {
+        let model = match models
+            .get(&pop_label)
+            .or_else(|| models.get(&base_label))
+            .or_else(|| models.get(&type_name))
+        {
             Some(m) => m,
             None => continue,
         };
@@ -455,35 +524,40 @@ fn run_pipeline_borrowed(
 
         let survey_omega_sr = estimate_survey_omega(survey.n_pixels(), survey.nside());
         let omega_full_sky = 4.0 * std::f64::consts::PI;
+        let eff_vs_z = grid.marginalize_over("z").unwrap_or_default();
+        efficiency_grids.insert(pop_label.clone(), eff_vs_z.clone());
 
         // Exact unbinned Horvitz-Thompson Monte Carlo <VT> estimator
-        // (Horvitz & Thompson 1952; Tiwari 2018) for isotropic comoving draws,
-        // falling back to the binned EfficiencyGrid integral for skymap or catalog draws.
-        let effective_vt_gpc3_yr = if skymap.is_none()
-            && n_transients > 0
-            && pop.unbinned_vt_weight(0.0, &cosmo).is_some()
-        {
+        // (Horvitz & Thompson 1952; Tiwari 2018) for isotropic comoving draws.
+        // Suppresses spurious 4*pi volumetric <VT> when a GW skymap localization overrides
+        // sky coordinates and luminosity distances (`effective_vt_gpc3_yr = 0.0`).
+        let effective_vt_gpc3_yr = if skymap.is_some() {
+            0.0
+        } else if n_transients > 0 && pop.unbinned_vt_weight(0.0, &cosmo).is_some() {
             let sum_v_weights: f64 = detection_results
                 .iter()
                 .filter(|(_, d, _, _)| d.detected)
                 .filter_map(|(idx, _, _, _)| pop.unbinned_vt_weight(instances[*idx].z, &cosmo))
                 .sum();
-            survey.duration_years * sum_v_weights / n_transients as f64
+            injection_duration_years * sum_v_weights / n_transients as f64
         } else {
-            let eff_vs_z = grid.marginalize_over("z").unwrap_or_default();
             compute_rate_with_evolution(&eff_vs_z, 1.0, omega_full_sky, &cosmo, |z| {
                 pop.rate_evolution(z)
-            }) * survey.duration_years
+            }) * injection_duration_years
         };
-        let detections_total = pop.volumetric_rate() * effective_vt_gpc3_yr;
-        let detections_per_year = if survey.duration_years > 0.0 {
+        let detections_total = if skymap.is_some() {
+            0.0
+        } else {
+            pop.volumetric_rate() * effective_vt_gpc3_yr
+        };
+        let detections_per_year = if skymap.is_none() && survey.duration_years > 0.0 {
             detections_total / survey.duration_years
         } else {
             0.0
         };
 
         rate_summaries.push(survey_sim::efficiency::rates::RateSummary {
-            transient_type: type_name.clone(),
+            transient_type: pop_label.clone(),
             volumetric_rate: pop.volumetric_rate(),
             detections_per_year,
             detections_total,
@@ -513,7 +587,7 @@ fn run_pipeline_borrowed(
                         host_extinction_av: inst.host_extinction_av,
                         peak_abs_mag: inst.peak_abs_mag,
                         t_exp: inst.t_exp,
-                        transient_type: type_name.clone(),
+                        transient_type: pop_label.clone(),
                         photometry,
                         non_detections,
                     });
@@ -533,7 +607,7 @@ fn run_pipeline_borrowed(
                         host_extinction_av: inst.host_extinction_av,
                         peak_abs_mag: inst.peak_abs_mag,
                         t_exp: inst.t_exp,
-                        transient_type: type_name.clone(),
+                        transient_type: pop_label.clone(),
                         photometry,
                         non_detections,
                     });
@@ -552,6 +626,7 @@ fn run_pipeline_borrowed(
         n_undetected: total_undetected,
         rate_summaries,
         per_type_extras,
+        efficiency_grids,
         detected_sources: all_detected_sources,
         undetected_sources: all_undetected_sources,
     }
@@ -564,6 +639,8 @@ struct PipelineResult {
     rate_summaries: Vec<survey_sim::efficiency::rates::RateSummary>,
     /// Parallel to `rate_summaries`: (n_simulated, n_detected, effective_vt_gpc3_yr).
     per_type_extras: Vec<(usize, usize, f64)>,
+    /// Per-population marginalized `(z_center, efficiency)` curves keyed by population label.
+    efficiency_grids: HashMap<String, Vec<(f64, f64)>>,
     detected_sources: Vec<DetectedSourceData>,
     undetected_sources: Vec<DetectedSourceData>,
 }
@@ -696,6 +773,8 @@ pub struct PySimulationResult {
     pub n_undetected: usize,
     #[pyo3(get)]
     pub rate_summaries: Vec<PyRateSummary>,
+    #[pyo3(get)]
+    pub efficiency_grids: HashMap<String, Vec<(f64, f64)>>,
     pub detected_sources: Vec<PyDetectedSource>,
     #[pyo3(get)]
     pub undetected_sources: Vec<PyDetectedSource>,
@@ -1113,6 +1192,10 @@ pub fn run_too_simulation(
     let rust_model: Box<dyn survey_sim::lightcurve::LightcurveModel> =
         if let Ok(kn_model) = model.extract::<PyRef<PyMetzgerKNModel>>(py) {
             Box::new(kn_model.to_model())
+        } else if let Ok(bw_model) = model.extract::<PyRef<PyBlastwaveModel>>(py) {
+            Box::new(bw_model.to_model())
+        } else if let Ok(param_model) = model.extract::<PyRef<PyParametricModel>>(py) {
+            Box::new(param_model.to_model())
         } else {
             Box::new(PythonCallbackModel::new(model.clone_ref(py)))
         };

@@ -9,10 +9,179 @@
 use cdshealpix::nested;
 use hdf5;
 use rand::Rng;
-use rand_distr::{Distribution, Normal};
 use thiserror::Error;
 
 use crate::types::{Cosmology, SkyCoord, TransientInstance};
+
+/// Rational Chebyshev complementary error function `erfc(x)` (Cody 1969, Math. Comp. 23, 631),
+/// accurate to `< 1e-15` relative error across the entire real line without tail cancellation.
+fn erfc_cody(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    let ax = x.abs();
+    let r = if ax <= 0.46875 {
+        // |x| <= 0.46875: erfc(x) = 1 - erf(x)
+        const A: [f64; 5] = [
+            3.16112374387056560e00,
+            1.13864154151050156e02,
+            3.77485237685302021e02,
+            3.20937758913846947e03,
+            1.85777706184603153e-01,
+        ];
+        const B: [f64; 4] = [
+            2.36012909523441209e01,
+            2.44024637934444173e02,
+            1.28261652607737228e03,
+            2.84423683343917062e03,
+        ];
+        let y = ax * ax;
+        let num = (((A[4] * y + A[0]) * y + A[1]) * y + A[2]) * y + A[3];
+        let den = (((y + B[0]) * y + B[1]) * y + B[2]) * y + B[3];
+        let erf_x = x * (num / den);
+        return 1.0 - erf_x;
+    } else if ax <= 4.0 {
+        const C: [f64; 9] = [
+            5.64188496988670089e-01,
+            8.88314979438837594e00,
+            6.61191906371416295e01,
+            2.98635138197400131e02,
+            8.81952221241769090e02,
+            1.71204761263407058e03,
+            2.05107837782607147e03,
+            1.23033935479799725e03,
+            2.15311535474403846e-08,
+        ];
+        const D: [f64; 8] = [
+            1.57449261107098347e01,
+            1.17693950891312499e02,
+            5.37181101862009858e02,
+            1.62138957456669019e03,
+            3.29079923573345963e03,
+            4.36261909014324716e03,
+            3.43936767414372164e03,
+            1.23033935480374942e03,
+        ];
+        let mut num = C[8];
+        for &c in C[..8].iter() {
+            num = num * ax + c;
+        }
+        let mut den = 1.0;
+        for &d in D.iter() {
+            den = den * ax + d;
+        }
+        let x_int = (ax * 16.0).floor() / 16.0;
+        let del = (ax - x_int) * (ax + x_int);
+        (-x_int * x_int).exp() * (-del).exp() * (num / den)
+    } else {
+        if ax >= 27.0 {
+            0.0
+        } else {
+            const P: [f64; 6] = [
+                3.05326634961232344e-01,
+                3.60344899949804439e-01,
+                1.25781726111229246e-01,
+                1.60837851487422766e-02,
+                6.58749161529837803e-04,
+                1.63153871373020978e-02,
+            ];
+            const Q: [f64; 5] = [
+                2.56852019228982242e00,
+                1.87295284992346047e00,
+                5.27905102951428412e-01,
+                6.05183413124413191e-02,
+                2.33520497626869185e-03,
+            ];
+            let y = 1.0 / (ax * ax);
+            let mut num = P[5];
+            for &p in P[..5].iter() {
+                num = num * y + p;
+            }
+            let mut den = 1.0;
+            for &q in Q.iter() {
+                den = den * y + q;
+            }
+            let ratio = std::f64::consts::FRAC_2_SQRT_PI * 0.5 - y * (num / den);
+            let x_int = (ax * 16.0).floor() / 16.0;
+            let del = (ax - x_int) * (ax + x_int);
+            (-x_int * x_int).exp() * (-del).exp() * (ratio / ax)
+        }
+    };
+    if x < 0.0 {
+        2.0 - r
+    } else {
+        r
+    }
+}
+
+/// Exact BAYESTAR conditional distance cumulative distribution function `P(0 <= r < d_max | mu, sigma)`
+/// under the volume-weighted ansatz `p(r | pixel) ∝ r^2 * Normal(r; mu, sigma)` for `r >= 0`
+/// (Singer et al. 2016, ApJS 226, 10, Eqs. 2 & 5; `ligo.skymap.distance.conditional_cdf`).
+pub fn bayestar_conditional_cdf(d_max: f64, mu: f64, sigma: f64) -> f64 {
+    if !d_max.is_finite() || d_max <= 0.0 || !mu.is_finite() || !sigma.is_finite() || sigma <= 0.0 {
+        return 0.0;
+    }
+
+    let u0 = -mu / sigma;
+    let u1 = (d_max - mu) / sigma;
+
+    // For extreme negative mu (u0 > 5.0), evaluate the strictly positive rescaled integral
+    // `int r^2 exp(-r^2/(2*sigma^2) - u0*r/sigma) dr` by Simpson quadrature to avoid cancellation.
+    if u0 > 5.0 {
+        let scale = sigma / u0;
+        let r_inf = 45.0 * scale;
+        let r_top = d_max.min(r_inf);
+        let integrate = |upper: f64| -> f64 {
+            if upper <= 0.0 {
+                return 0.0;
+            }
+            const N_STEPS: usize = 2048;
+            let h = upper / N_STEPS as f64;
+            let f = |r: f64| -> f64 {
+                let rs = r / sigma;
+                r * r * (-0.5 * rs * rs - u0 * rs).exp()
+            };
+            let mut s = f(0.0) + f(upper);
+            for k in 1..N_STEPS {
+                let w = if k % 2 == 1 { 4.0 } else { 2.0 };
+                s += w * f(k as f64 * h);
+            }
+            s * (h / 3.0)
+        };
+        let denom = integrate(r_inf);
+        if denom <= 0.0 {
+            return 0.0;
+        }
+        return (integrate(r_top) / denom).clamp(0.0, 1.0);
+    }
+
+    let inv_sqrt_2pi = (2.0 * std::f64::consts::PI).sqrt().recip();
+    let inv_sqrt_2 = std::f64::consts::FRAC_1_SQRT_2;
+
+    let phi0 = inv_sqrt_2pi * (-0.5 * u0 * u0).exp();
+    let phi1 = inv_sqrt_2pi * (-0.5 * u1 * u1).exp();
+
+    // 1 - Phi(u0) = 0.5 * erfc(u0 / sqrt(2))
+    let tail0 = 0.5 * erfc_cody(u0 * inv_sqrt_2);
+
+    // Cancellation-free Phi(u1) - Phi(u0) across negative and positive tails (u1 > u0 since d_max > 0).
+    let delta_phi = if u0 >= 0.0 {
+        0.5 * (erfc_cody(u0 * inv_sqrt_2) - erfc_cody(u1 * inv_sqrt_2))
+    } else if u1 <= 0.0 {
+        0.5 * (erfc_cody(-u1 * inv_sqrt_2) - erfc_cody(-u0 * inv_sqrt_2))
+    } else {
+        1.0 - 0.5 * (erfc_cody(-u0 * inv_sqrt_2) + erfc_cody(u1 * inv_sqrt_2))
+    };
+
+    let mu2_sig2 = mu * mu + sigma * sigma;
+    let numer = mu2_sig2 * delta_phi + sigma * (mu * phi0 - (mu + d_max) * phi1);
+    let denom = mu2_sig2 * tail0 + mu * sigma * phi0;
+
+    if denom <= 0.0 || !numer.is_finite() || !denom.is_finite() {
+        return 0.0;
+    }
+    (numer / denom).clamp(0.0, 1.0)
+}
 
 /// Errors from skymap operations.
 #[derive(Error, Debug)]
@@ -306,8 +475,8 @@ impl Skymap {
         &self,
         covered: &[bool],
         d_max_per_pixel: &[f64],
-        n_samples: usize,
-        rng: &mut impl Rng,
+        _n_samples: usize,
+        _rng: &mut impl Rng,
     ) -> f64 {
         let distmu = match &self.distmu {
             Some(d) => d,
@@ -321,7 +490,7 @@ impl Skymap {
         let mut prob_3d = 0.0;
 
         for (i, &is_covered) in covered.iter().enumerate() {
-            if !is_covered || self.prob[i] < 1e-10 {
+            if !is_covered || self.prob[i] < 1e-12 {
                 continue;
             }
             let d_max = d_max_per_pixel[i];
@@ -331,24 +500,8 @@ impl Skymap {
 
             let mu = distmu[i];
             let sigma = distsigma[i];
-            if sigma <= 0.0 || mu.is_nan() || mu.is_infinite() || mu <= 0.0 {
-                continue;
-            }
-
-            let normal = match Normal::new(mu, sigma) {
-                Ok(n) => n,
-                Err(_) => continue,
-            };
-
-            let mut n_detectable = 0usize;
-            for _ in 0..n_samples {
-                let d: f64 = normal.sample(rng).abs();
-                if d < d_max {
-                    n_detectable += 1;
-                }
-            }
-
-            prob_3d += self.prob[i] * (n_detectable as f64 / n_samples as f64);
+            let cdf = bayestar_conditional_cdf(d_max, mu, sigma);
+            prob_3d += self.prob[i] * cdf;
         }
 
         prob_3d
@@ -441,16 +594,16 @@ impl Skymap {
 
     /// Compute 3D distance-weighted probability for observed pixels.
     ///
-    /// For each observed pixel, samples from the distance posterior and computes
-    /// the fraction of samples within the detection horizon (d < d_max_mpc).
+    /// Evaluates the exact closed-form BAYESTAR volume-weighted conditional distance integral
+    /// `P(0 <= d < d_max_mpc | pixel i)` (Singer et al. 2016, ApJS 226, 10, Eqs. 2 & 5).
     ///
-    /// Returns the sum over observed pixels of: prob[i] * P(d < d_max | pixel i).
+    /// Returns the sum over observed pixels of: `prob[i] * P(d < d_max | pixel i)`.
     pub fn coverage_3d(
         &self,
         covered: &[bool],
         d_max_mpc: f64,
-        n_samples: usize,
-        rng: &mut impl Rng,
+        _n_samples: usize,
+        _rng: &mut impl Rng,
     ) -> f64 {
         let distmu = match &self.distmu {
             Some(d) => d,
@@ -464,32 +617,14 @@ impl Skymap {
         let mut prob_3d = 0.0;
 
         for (i, &is_covered) in covered.iter().enumerate() {
-            if !is_covered || self.prob[i] < 1e-10 {
+            if !is_covered || self.prob[i] < 1e-12 {
                 continue;
             }
 
             let mu = distmu[i];
             let sigma = distsigma[i];
-
-            if sigma <= 0.0 || mu.is_nan() || mu.is_infinite() || mu <= 0.0 {
-                continue;
-            }
-
-            // Sample from the distance posterior
-            let normal = match Normal::new(mu, sigma) {
-                Ok(n) => n,
-                Err(_) => continue,
-            };
-
-            let mut n_detectable = 0usize;
-            for _ in 0..n_samples {
-                let d: f64 = normal.sample(rng).abs();
-                if d < d_max_mpc {
-                    n_detectable += 1;
-                }
-            }
-
-            prob_3d += self.prob[i] * (n_detectable as f64 / n_samples as f64);
+            let cdf = bayestar_conditional_cdf(d_max_mpc, mu, sigma);
+            prob_3d += self.prob[i] * cdf;
         }
 
         prob_3d
@@ -606,5 +741,49 @@ mod tests {
             "Should cover <1% of probability, got {}",
             result_far.prob_2d
         );
+    }
+
+    #[test]
+    fn test_bayestar_conditional_cdf_matches_r2_gaussian_quadrature() {
+        // Check against high-resolution numerical quadrature of r^2 * exp(-(r-mu)^2 / (2*sigma^2))
+        // across positive, near-zero, and negative BAYESTAR DISTMU regimes (Singer et al. 2016, Eq. 2).
+        for &(mu, sigma, d_max) in &[
+            (100.0, 60.0, 100.0),
+            (100.0, 60.0, 150.0),
+            (40.0, 50.0, 80.0),
+            (-30.0, 50.0, 60.0),
+            (-350.0, 50.0, 40.0),
+        ] {
+            let analytic = bayestar_conditional_cdf(d_max, mu, sigma);
+            let r_top = (mu.max(0.0) + 14.0 * sigma).max(d_max * 4.0);
+            let simpson = |upper: f64| -> f64 {
+                const N_STEPS: usize = 4000;
+                let h = upper / N_STEPS as f64;
+                let u0 = -mu / sigma;
+                let f = |r: f64| -> f64 {
+                    let u = (r - mu) / sigma;
+                    r * r * (-0.5 * (u * u - u0 * u0)).exp()
+                };
+                let mut s = f(0.0) + f(upper);
+                for k in 1..N_STEPS {
+                    let w = if k % 2 == 1 { 4.0 } else { 2.0 };
+                    s += w * f(k as f64 * h);
+                }
+                s * (h / 3.0)
+            };
+            let numeric = simpson(d_max) / simpson(r_top);
+            assert!(
+                (analytic - numeric).abs() < 1e-8,
+                "BAYESTAR CDF mismatch for (mu={mu}, sigma={sigma}, d_max={d_max}): analytic={analytic:.12}, numeric={numeric:.12}"
+            );
+
+            // Also confirm r^2 volume weighting shifts probability outward vs pure folded Normal!
+            if mu == 100.0 && sigma == 60.0 && d_max == 100.0 {
+                assert!(
+                    analytic < 0.30,
+                    "At d_max=mu=100, sigma=60, r^2 weighting must push CDF well below 0.5 (got {analytic:.4})"
+                );
+            }
+        }
     }
 }
