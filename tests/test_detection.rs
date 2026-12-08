@@ -285,10 +285,10 @@ fn test_rolling_window_preserves_snr_tiers_and_explosion_filter() {
         times_mjd: obs.iter().map(|o| o.mjd).collect(),
     };
 
-    // Separate bins make each stack a single observation. Detection includes
-    // both raw observations and stacks, so each eligible point counts twice.
+    // Separate bins make each stack a single observation; raw observations and
+    // each stack window are evaluated as independent streams without double-counting.
     for stacked in [false, true] {
-        let multiplier = if stacked { 2 } else { 1 };
+        let multiplier = 1;
         for (primary, secondary, n_total, n_primary) in [
             (10.0, 10.0, 1, 1),
             (10.0, 3.0, 3, 1),

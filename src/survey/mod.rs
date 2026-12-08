@@ -150,12 +150,20 @@ impl SurveyStore {
 
     /// Attach an instrument configuration to this store.
     /// Automatically configures the FoV radius and detector focal-plane geometry.
+    ///
+    /// Note: For the 900-pseudotelescope Argus Array (`detector.fov_deg2 == 8000.0`,
+    /// Law et al. 2022, PASP 134, 035003), each pointing row in an Argus schedule corresponds
+    /// to a single pseudotelescope tile (`~8.89 deg^2`, circular-equivalent radius `1.68 deg`)
+    /// rather than the entire `8,000 deg^2` multiplex dome footprint.
     pub fn with_instrument(mut self, instrument: InstrumentConfig) -> Self {
         let fov_deg2 = instrument.detector.fov_deg2;
-        if fov_deg2 > 0.0 {
+        let upper_name = instrument.name.to_ascii_uppercase();
+        if upper_name.contains("ARGUS") && fov_deg2 > 1000.0 {
+            self.fov_radius_deg = 1.68;
+        } else if fov_deg2 > 0.0 {
             self.fov_radius_deg = (fov_deg2 / std::f64::consts::PI).sqrt();
         }
-        if instrument.name.to_ascii_uppercase().starts_with("ZTF") {
+        if upper_name.starts_with("ZTF") {
             self.footprint = FocalPlaneFootprint::Ztf64Quadrants;
         } else {
             self.footprint = FocalPlaneFootprint::Circular;

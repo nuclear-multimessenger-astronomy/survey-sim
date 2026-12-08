@@ -106,12 +106,13 @@ impl PySurveyStore {
     /// by 1.25 * log10(N) magnitudes, where N is the number of exposures
     /// in each bin.
     #[staticmethod]
-    #[pyo3(signature = (parquet_paths, band="g", nside=64, stack_window_s=None))]
+    #[pyo3(signature = (parquet_paths, band="g", nside=64, stack_window_s=None, fov_radius_deg=None))]
     fn from_argus(
         parquet_paths: Vec<String>,
         band: &str,
         nside: u32,
         stack_window_s: Option<f64>,
+        fov_radius_deg: Option<f64>,
     ) -> PyResult<Self> {
         let mut loader = ArgusLoader::new(parquet_paths, band);
         if let Some(window) = stack_window_s {
@@ -125,6 +126,9 @@ impl PySurveyStore {
         if let Some(inst) = instrument {
             store = store.with_instrument(inst);
         }
+        if let Some(radius) = fov_radius_deg {
+            store = store.with_fov_radius(radius);
+        }
         Ok(Self { inner: store })
     }
 
@@ -133,8 +137,12 @@ impl PySurveyStore {
     /// Expected columns: expMJD, _ra, _dec, filter, fiveSigmaDepth
     /// This matches the format used by Freeburn et al.'s SimulateAfterglows.py.
     #[staticmethod]
-    #[pyo3(signature = (csv_path, nside=64))]
-    fn from_argus_csv(csv_path: &str, nside: u32) -> PyResult<Self> {
+    #[pyo3(signature = (csv_path, nside=64, fov_radius_deg=None))]
+    fn from_argus_csv(
+        csv_path: &str,
+        nside: u32,
+        fov_radius_deg: Option<f64>,
+    ) -> PyResult<Self> {
         use std::io::BufRead;
         let file = std::fs::File::open(csv_path)
             .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
@@ -179,7 +187,10 @@ impl PySurveyStore {
         }
 
         eprintln!("[survey] Loaded {} observations from CSV: {}", obs_vec.len(), csv_path);
-        let store = SurveyStore::new(obs_vec, nside);
+        let mut store = SurveyStore::new(obs_vec, nside).with_instrument(InstrumentConfig::argus());
+        if let Some(radius) = fov_radius_deg {
+            store = store.with_fov_radius(radius);
+        }
         Ok(Self { inner: store })
     }
 

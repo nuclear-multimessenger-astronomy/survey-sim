@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fs::File;
 
 use arrow::array::{AsArray, BooleanArray};
@@ -128,6 +128,9 @@ impl SurveyLoader for ArgusLoader {
                     }
 
                     let alt_deg = alt.value(i);
+                    if !alt_deg.is_finite() || alt_deg <= 0.0 {
+                        continue;
+                    }
                     let alt_rad = alt_deg.to_radians();
                     let airmass = 1.0 / alt_rad.sin();
 
@@ -259,11 +262,11 @@ fn stack_observations(
     raw.sort_by(|a, b| {
         a.healpix
             .cmp(&b.healpix)
-            .then(a.mjd.partial_cmp(&b.mjd).unwrap())
+            .then(a.mjd.partial_cmp(&b.mjd).unwrap_or(std::cmp::Ordering::Equal))
     });
 
-    // Group into (healpix, time_bin) buckets.
-    let mut groups: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    // Group into deterministic (healpix, time_bin) buckets via BTreeMap.
+    let mut groups: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
     for (i, o) in raw.iter().enumerate() {
         let time_bin = (o.mjd / window_days).floor() as i64;
         groups.entry((o.healpix, time_bin)).or_default().push(i);
@@ -289,7 +292,7 @@ fn stack_observations(
 
         // Median single-frame depth (sort a copy).
         let mut depths: Vec<f64> = indices.iter().map(|&i| raw[i].limmag).collect();
-        depths.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        depths.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let median_depth = depths[depths.len() / 2];
 
         // Stacking depth boost from Argus website science requirements.
@@ -299,7 +302,7 @@ fn stack_observations(
         // Median seeing, airmass, sky_brightness.
         let median_f64 = |getter: fn(&RawObs) -> f64| -> f64 {
             let mut vals: Vec<f64> = indices.iter().map(|&i| getter(&raw[i])).collect();
-            vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             vals[vals.len() / 2]
         };
 
@@ -322,4 +325,95 @@ fn stack_observations(
     }
 
     observations
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use arrow::array::{BooleanArray, Float64Array, Int64Array, RecordBatch};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use parquet::arrow::ArrowWriter;
+    use crate::survey::SurveyStore;
+
+    #[test]
+    fn test_argus_loader_drops_subhorizon_deterministic_btreemap_and_tile_fov() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("ra", DataType::Float64, false),
+            Field::new("dec", DataType::Float64, false),
+            Field::new("epoch", DataType::Float64, false),
+            Field::new("limmag", DataType::Float64, false),
+            Field::new("seeing", DataType::Float64, false),
+            Field::new("exptime", DataType::Float64, false),
+            Field::new("alt", DataType::Float64, false),
+            Field::new("sky_brightness", DataType::Float64, false),
+            Field::new("masked", DataType::Boolean, false),
+            Field::new("healpix", DataType::Int64, false),
+        ]));
+
+        // Row 0 & 1: healpix=20, valid alt=45 deg
+        // Row 2: healpix=20, sub-horizon alt=-5 deg (must be filtered out!)
+        // Row 3: healpix=5, valid alt=60 deg (lower healpix must sort first -> obs_id=0)
+        // Row 4: healpix=5, alt=0 deg (horizon boundary -> filtered out!)
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Float64Array::from(vec![120.0, 120.0, 120.0, 40.0, 40.0])),
+                Arc::new(Float64Array::from(vec![20.0, 20.0, 20.0, 10.0, 10.0])),
+                Arc::new(Float64Array::from(vec![
+                    60000.10, 60000.1001, 60000.1002, 60000.20, 60000.2001,
+                ])),
+                Arc::new(Float64Array::from(vec![16.8, 16.8, 16.8, 17.0, 17.0])),
+                Arc::new(Float64Array::from(vec![1.2, 1.2, 1.2, 1.1, 1.1])),
+                Arc::new(Float64Array::from(vec![1.0, 1.0, 1.0, 1.0, 1.0])),
+                Arc::new(Float64Array::from(vec![45.0, 45.0, -5.0, 60.0, 0.0])),
+                Arc::new(Float64Array::from(vec![21.0, 21.0, 21.0, 21.2, 21.2])),
+                Arc::new(BooleanArray::from(vec![false, false, false, false, false])),
+                Arc::new(Int64Array::from(vec![20, 20, 20, 5, 5])),
+            ],
+        )
+        .expect("build record batch");
+
+        let temp_pq = std::env::temp_dir().join(format!(
+            "survey_sim_argus_test_{}.parquet",
+            std::process::id()
+        ));
+        {
+            let file = File::create(&temp_pq).expect("create temp parquet");
+            let mut writer = ArrowWriter::try_new(file, schema, None).expect("parquet writer");
+            writer.write(&batch).expect("write batch");
+            writer.close().expect("close writer");
+        }
+
+        let loader = ArgusLoader::new(vec![temp_pq.to_string_lossy().into_owned()], "g")
+            .with_stacking(900.0);
+        let obs = loader.load().expect("load argus parquet");
+        let _ = std::fs::remove_file(&temp_pq);
+
+        // Two deterministic stacked buckets: healpix=5 (1 frame -> obs_id=0), healpix=20 (2 frames -> obs_id=1).
+        assert_eq!(obs.len(), 2);
+        assert_eq!(obs[0].obs_id, 0);
+        assert!((obs[0].coord.ra - 40.0).abs() < 1e-9);
+        assert!(obs[0].airmass.is_finite() && obs[0].airmass > 1.0);
+        assert_eq!(obs[1].obs_id, 1);
+        assert!((obs[1].coord.ra - 120.0).abs() < 1e-9);
+        assert!((obs[1].exposure_time - 2.0).abs() < 1e-9);
+
+        // Verify per-pseudotelescope tile FoV radius (1.68 deg, ~8.89 deg^2 per Law et al. 2022)
+        // while preserving InstrumentConfig::argus().detector.fov_deg2 == 8000.0.
+        let inst = loader.instrument().unwrap();
+        assert!((inst.detector.fov_deg2 - 8000.0).abs() < 1e-9);
+        let store = SurveyStore::new(obs, 64).with_instrument(inst);
+        assert!((store.fov_radius_deg - 1.68).abs() < 1e-9);
+        assert_eq!(
+            store.query(&SkyCoord::new(120.0, 21.0), 60000.0, 60001.0).len(),
+            1
+        );
+        assert!(
+            store
+                .query(&SkyCoord::new(120.0, 25.0), 60000.0, 60001.0)
+                .is_empty(),
+            "5 deg offset must fall outside single Argus tile FoV (1.68 deg)"
+        );
+    }
 }
