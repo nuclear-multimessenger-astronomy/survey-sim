@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::lightcurve::LightcurveEvaluation;
+use crate::lightcurve::{LightcurveEvaluation, LightcurveModel};
 
 /// Depth boost for stacking N Argus 1-sec exposures (read-noise dominated).
 /// Interpolated from Argus website science requirements (g-band, 5σ).
@@ -30,7 +30,7 @@ fn argus_depth_boost(n: usize) -> f64 {
     TABLE[TABLE.len() - 1].1
 }
 use crate::survey::{SurveyObservation, SurveyStore};
-use crate::types::{TransientInstance, TransientType};
+use crate::types::{SkyCoord, TransientInstance, TransientType};
 
 /// Criteria for determining whether a transient is detected.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -112,6 +112,11 @@ pub struct DetectionCriteria {
     /// Example: `vec![900.0, 3600.0, 86400.0]` for 15-min, 1-hr, 1-day.
     #[serde(default)]
     pub stack_windows_s: Vec<f64>,
+    /// Disable linear sky-flux Gaussian noise injection during simulation detection
+    /// and photometry generation (default: `false`, enabling realistic `sigma_f = f_5sigma / 5`
+    /// sky noise per Feindt et al. 2019 `simsurvey` / `skysurvey`).
+    #[serde(default)]
+    pub noiseless: bool,
 }
 
 impl Default for DetectionCriteria {
@@ -138,6 +143,7 @@ impl Default for DetectionCriteria {
             early_detection_fast_days: 0.0,
             rate_dedup_window_days: 2.0 / 24.0,
             stack_windows_s: Vec::new(),
+            noiseless: false,
         }
     }
 }
@@ -172,6 +178,7 @@ impl DetectionCriteria {
             early_detection_fast_days: 0.0,
             rate_dedup_window_days: 2.0 / 24.0,
             stack_windows_s: Vec::new(),
+            noiseless: false,
         }
     }
 }
@@ -390,31 +397,118 @@ impl DetectionResult {
     }
 }
 
-/// Conservative detectability gate check.
-///
-/// Returns `false` if the transient's theoretical peak brightness is strictly fainter
-/// than the deepest matched observation in the survey (taking into account secondary SNR
-/// thresholds, stacking boosts, and survey-specific sensitivity limits for e.g. ZTF vs LSST),
-/// or if there are fewer observations than `min_detections`.
+/// Deterministic order-independent per-transient noise seed derived from `(pipeline_seed, pop_idx, inst_idx)`
+/// via SplitMix64 mixing (invariant under Rayon thread scheduling and detectability pruning).
+#[inline]
+pub fn instance_noise_seed(pipeline_seed: u64, pop_idx: usize, inst_idx: usize) -> u64 {
+    let mut z = pipeline_seed
+        .wrapping_add((pop_idx as u64).wrapping_mul(0x9E3779B97F4A7C15))
+        .wrapping_add((inst_idx as u64).wrapping_mul(0xBF58476D1CE4E5B9))
+        .wrapping_add(0x94D049BB133111EB);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+    z ^ (z >> 31)
+}
+
+#[inline]
+fn uniform01_from_seed(seed: u64) -> f64 {
+    let mut z = seed.wrapping_add(0x9E3779B97F4A7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+    let bits = z ^ (z >> 31);
+    ((bits >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+}
+
+/// Apply pipeline-level Galactic latitude (`min_galactic_lat`) and seeded logistic
+/// spectroscopic completeness (`spectroscopic_completeness_k`, Perley et al. 2020) cuts.
+pub fn apply_post_detection_cuts(
+    result: &mut DetectionResult,
+    coord: &SkyCoord,
+    criteria: &DetectionCriteria,
+    sample_seed: u64,
+) {
+    if !result.detected {
+        return;
+    }
+    if criteria.min_galactic_lat > 0.0 && coord.galactic_lat().abs() < criteria.min_galactic_lat {
+        result.detected = false;
+        return;
+    }
+    if criteria.spectroscopic_completeness_k > 0.0 {
+        if let Some(peak) = result.peak_mag {
+            let p = 1.0
+                / (1.0
+                    + (criteria.spectroscopic_completeness_k
+                        * (peak - criteria.spectroscopic_completeness_m0))
+                        .exp());
+            let u = uniform01_from_seed(sample_seed ^ 0xA5A5_5A5A_F0F0_0F0F);
+            if u > p {
+                result.detected = false;
+            }
+        }
+    }
+}
+
+/// Single observed photometric point produced during detection evaluation, pairing noisy
+/// observed magnitude/uncertainty with the underlying post-extinction noiseless model magnitude.
+#[derive(Clone, Debug)]
+pub struct PhotometryMeasurement {
+    pub mjd: f64,
+    pub observed_mag: f64,
+    pub mag_err: f64,
+    pub model_mag: f64,
+    pub band: String,
+    pub is_detected: bool,
+}
+
+#[inline]
+fn sample_standard_normal(rng: &mut impl rand::Rng) -> f64 {
+    let u1: f64 = rng.random::<f64>().max(1e-12);
+    let u2: f64 = rng.random::<f64>();
+    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+}
+
+/// Conservative zero-false-negative detectability gate check.
 pub fn is_potentially_detectable(
     instance: &TransientInstance,
     obs_indices: &[usize],
     survey: &SurveyStore,
     criteria: &DetectionCriteria,
 ) -> bool {
-    if obs_indices.len() < criteria.min_detections {
+    is_potentially_detectable_with_model(instance, obs_indices, survey, criteria, None)
+}
+
+/// Model-aware zero-false-negative detectability gate check.
+///
+/// Counts post-explosion visits (`obs.mjd >= instance.t_exp`), queries position-dependent
+/// exposure depth via `survey.depth_at(oi, &instance.coord)`, asks `LightcurveModel::peak_abs_mag_bound`
+/// for a strict physical brightness ceiling (so `Fiesta*`, `MetzgerKN`, and `BlastwaveModel` never
+/// clip events via `instance.peak_abs_mag < -5.0`), and includes both a `~5σ` upward sky-noise
+/// scatter margin and dynamic `1.25 log10(n_post)` stacking boost when stacking is active.
+pub fn is_potentially_detectable_with_model(
+    instance: &TransientInstance,
+    obs_indices: &[usize],
+    survey: &SurveyStore,
+    criteria: &DetectionCriteria,
+    model: Option<&dyn LightcurveModel>,
+) -> bool {
+    let mut n_post = 0usize;
+    let mut deepest_post_obs = f64::NEG_INFINITY;
+    for &oi in obs_indices {
+        let obs = survey.get(oi);
+        if obs.mjd >= instance.t_exp {
+            n_post += 1;
+            let d = survey.depth_at(oi, &instance.coord);
+            if d.is_finite() && d > deepest_post_obs {
+                deepest_post_obs = d;
+            }
+        }
+    }
+
+    if n_post < criteria.min_detections {
         return false;
     }
 
-    // Determine the deepest matched observation five-sigma depth.
-    let deepest_obs = obs_indices
-        .iter()
-        .map(|&oi| survey.get(oi).five_sigma_depth)
-        .fold(f64::NEG_INFINITY, f64::max);
-
-    // Survey-aware depth discovery:
-    // If the observation depths are recorded, use the candidate's actual deepest matched exposure.
-    // If observation depths are unpopulated (<= 0), fallback to survey instrument nominal depth.
     let is_lsst = if let Some(inst) = &survey.instrument {
         let name = inst.name.to_lowercase();
         name.contains("rubin") || name.contains("lsst")
@@ -425,52 +519,59 @@ pub fn is_potentially_detectable(
         })
     };
 
-    let survey_nominal_depth: f64 = if is_lsst {
-        25.0 // Rubin / LSST nominal 5-sigma single-visit depth (g-band)
-    } else {
-        20.8 // ZTF nominal 5-sigma single-visit depth (g-band)
-    };
+    let survey_nominal_depth: f64 = if is_lsst { 25.0 } else { 20.8 };
 
-    let effective_depth = if deepest_obs > 0.0 && deepest_obs.is_finite() {
-        deepest_obs
+    let effective_depth = if deepest_post_obs > 0.0 && deepest_post_obs.is_finite() {
+        deepest_post_obs
     } else if survey_nominal_depth > 0.0 && survey_nominal_depth.is_finite() {
         survey_nominal_depth
     } else {
         return true;
     };
 
-    // Forced photometry / secondary SNR margin:
-    // Allows detections down to SNR = 2.0 (or criteria secondary threshold)
     let snr_sec: f64 = if criteria.snr_threshold_secondary > 0.0 {
         criteria.snr_threshold.min(criteria.snr_threshold_secondary)
     } else {
         criteria.snr_threshold
     };
-    let snr_eff = snr_sec.min(2.0); // forced photometry noise floor (SNR >= 2.0)
-    let snr_margin = 2.5 * (5.0f64 / snr_eff).log10(); // ~1.0 mag boost for SNR=2.0
-    let stack_margin = if !criteria.stack_windows_s.is_empty() { 3.0 } else { 0.0 };
+    // Allow up to a +5-sigma upward Gaussian sky-flux fluctuation toward threshold
+    // (floor at 0.20 sigma_f -> +3.5 mag margin below 5-sigma depth).
+    let snr_min_true = if criteria.noiseless {
+        snr_sec.max(0.20)
+    } else {
+        (snr_sec - 5.0).max(0.20)
+    };
+    let snr_margin = 2.5 * (5.0_f64 / snr_min_true).log10();
+    let stack_margin = if !criteria.stack_windows_s.is_empty() {
+        1.25 * (n_post as f64).max(1.0).log10()
+    } else {
+        0.0
+    };
     let det_limit = effective_depth + snr_margin + stack_margin;
 
-    // Physically-tuned upper bound on peak absolute magnitude
-    // Kilonova: -17.0 mag (AT2017gfo was -16.0; numerical relativity grids bound max kilonova at ~ -16.8)
-    // SNe Ia: -20.5 mag (normal SNe Ia are -19.3)
-    let m_peak_bound = if instance.peak_abs_mag < -5.0 {
-        instance.peak_abs_mag - 1.0
+    let m_peak_bound = if let Some(m) = model {
+        m.peak_abs_mag_bound(instance)
     } else {
-        match instance.transient_type {
-            TransientType::Kilonova => -17.0,
-            TransientType::SupernovaIa => -20.5,
+        let ceiling = match instance.transient_type {
+            TransientType::Kilonova => -19.0,
+            TransientType::SupernovaIa => -22.5,
             TransientType::SupernovaII
             | TransientType::SupernovaIbc
             | TransientType::SupernovaIIb
-            | TransientType::SupernovaIax => -19.5,
-            TransientType::Tde => -22.5,
-            TransientType::Fbot => -22.0,
-            TransientType::Afterglow => -26.0,
-            TransientType::ShockedCocoon => -20.0,
-            TransientType::CsmInteraction => -22.0,
-            TransientType::Custom => -22.0,
-        }
+            | TransientType::SupernovaIax => -22.5,
+            TransientType::Tde => -24.5,
+            TransientType::Fbot => -23.5,
+            TransientType::Afterglow => -38.0,
+            TransientType::ShockedCocoon => -22.5,
+            TransientType::CsmInteraction => -24.0,
+            TransientType::Custom => -25.0,
+        };
+        let bound = if instance.peak_abs_mag < -5.0 {
+            (instance.peak_abs_mag - 1.0).min(ceiling)
+        } else {
+            ceiling
+        };
+        bound - 7.5 * (1.0 + instance.z.max(0.0)).log10()
     };
 
     let dist_mod = if instance.d_l > 0.0 {
@@ -480,9 +581,6 @@ pub fn is_potentially_detectable(
         0.0
     };
 
-    // The brightest possible apparent magnitude occurs under zero line-of-sight dust extinction.
-    // Setting extinction to zero guarantees safety even in red/infrared bands (e.g. LSST y/z)
-    // where dust attenuation is much lower than in optical bands.
     let m_brightest = m_peak_bound + dist_mod;
     m_brightest <= det_limit
 }
@@ -509,7 +607,46 @@ pub fn evaluate_detection_with_t0(
     criteria: &DetectionCriteria,
     explosion_mjd: Option<f64>,
 ) -> DetectionResult {
+    evaluate_detection_seeded_with_photometry(
+        evaluation,
+        observations,
+        None,
+        criteria,
+        explosion_mjd,
+        None,
+        false,
+    )
+    .0
+}
+
+/// Evaluate detection with optional position-dependent depths (`depths_override`, e.g. from
+/// `SurveyStore::depth_at`) and seeded linear sky-flux Gaussian noise (`sigma_f = f_5sigma / 5`
+/// per `simsurvey` Feindt et al. 2019 / `skysurvey`) applied BEFORE `5σ/3σ` SNR thresholding
+/// and WLS rise/fade fitting, returning `(DetectionResult, photometry, non_detections)`.
+pub fn evaluate_detection_seeded_with_photometry(
+    evaluation: &LightcurveEvaluation,
+    observations: &[&SurveyObservation],
+    depths_override: Option<&[f64]>,
+    criteria: &DetectionCriteria,
+    explosion_mjd: Option<f64>,
+    noise_seed: Option<u64>,
+    save_sub_threshold: bool,
+) -> (
+    DetectionResult,
+    Vec<PhotometryMeasurement>,
+    Vec<(f64, f64, String)>,
+) {
+    use rand::SeedableRng;
+
     let mut all_detections: Vec<DetectionPoint> = Vec::new();
+    let mut photometry: Vec<PhotometryMeasurement> = Vec::new();
+    let mut non_detections: Vec<(f64, f64, String)> = Vec::new();
+
+    let mut rng_opt = if !criteria.noiseless {
+        noise_seed.map(rand::rngs::SmallRng::seed_from_u64)
+    } else {
+        None
+    };
 
     let snr_thresh_primary = criteria.snr_threshold;
     let snr_thresh_secondary = if criteria.snr_threshold_secondary > 0.0 {
@@ -518,33 +655,61 @@ pub fn evaluate_detection_with_t0(
         criteria.snr_threshold
     };
 
+    // Sample per-observation (f_obs_ujy, sigma_f_ujy, depth, model_mag) once so stacking and
+    // raw-visit evaluation share a single consistent sky-noise realization.
+    let mut visit_fluxes: Vec<Option<(f64, f64, f64, f64)>> = vec![None; observations.len()];
+    for (i, obs) in observations.iter().enumerate() {
+        let depth = depths_override
+            .and_then(|d| d.get(i).copied())
+            .unwrap_or(obs.five_sigma_depth);
+        if !depth.is_finite() || depth <= 0.0 {
+            continue;
+        }
+        let band_name = &obs.band.0;
+        if let Some(t0) = explosion_mjd {
+            if obs.mjd < t0 {
+                non_detections.push((obs.mjd, depth, band_name.clone()));
+                continue;
+            }
+        }
+        let Some(model_mag) = evaluation
+            .apparent_mags
+            .get(band_name)
+            .and_then(|mags| mags.get(i).copied())
+        else {
+            non_detections.push((obs.mjd, depth, band_name.clone()));
+            continue;
+        };
+        if !model_mag.is_finite() || model_mag >= 90.0 {
+            non_detections.push((obs.mjd, depth, band_name.clone()));
+            continue;
+        }
+
+        let f_true = 10.0_f64.powf(-0.4 * (model_mag - 23.9));
+        let sigma_f = 0.2 * 10.0_f64.powf(-0.4 * (depth - 23.9));
+        let f_obs = if let Some(ref mut rng) = rng_opt {
+            f_true + sigma_f * sample_standard_normal(rng)
+        } else {
+            f_true
+        };
+        visit_fluxes[i] = Some((f_obs, sigma_f, depth, model_mag));
+    }
+
     // ── Flux-stacking detection ──
-    // If stacking windows are specified, group raw observations into time bins,
-    // average the linear fluxes, and detect against the stacked depth.
-    // This properly handles fast transients (GRB afterglows).
     if !criteria.stack_windows_s.is_empty() {
         let seconds_per_day = 86400.0;
 
         for &window_s in &criteria.stack_windows_s {
             let window_days = window_s / seconds_per_day;
 
-            // Group observations by (band, time_bin).
             let mut bins: HashMap<(String, i64), Vec<(usize, f64, f64)>> = HashMap::new();
             for (i, obs) in observations.iter().enumerate() {
-                if let Some(t0) = explosion_mjd {
-                    if obs.mjd < t0 {
-                        continue;
-                    }
-                }
-                let band_name = obs.band.0.clone();
-                let time_bin = (obs.mjd / window_days).floor() as i64;
-                if let Some(mags) = evaluation.apparent_mags.get(&band_name) {
-                    if i < mags.len() {
-                        let app_mag = mags[i];
-                        bins.entry((band_name, time_bin))
-                            .or_default()
-                            .push((i, app_mag, obs.five_sigma_depth));
-                    }
+                if let Some((f_obs, _, depth, _)) = visit_fluxes[i] {
+                    let band_name = obs.band.0.clone();
+                    let time_bin = (obs.mjd / window_days).floor() as i64;
+                    bins.entry((band_name, time_bin))
+                        .or_default()
+                        .push((i, f_obs, depth));
                 }
             }
 
@@ -553,42 +718,21 @@ pub fn evaluate_detection_with_t0(
                     continue;
                 }
                 let n_in_bin = entries.len() as f64;
-
-                // Freeburn stacking: average the linear flux densities within the bin,
-                // then compare against the stacked depth (median + sqrt(N) boost).
-                // This matches Jim's redback fork: flux_density = mean of per-frame fluxes.
-                let total_flux: f64 = entries
-                    .iter()
-                    .map(|&(_, mag, _)| {
-                        if mag < 90.0 {
-                            10.0_f64.powf(-0.4 * (mag - 23.9))
-                        } else {
-                            0.0
-                        }
-                    })
-                    .sum();
+                let total_flux: f64 = entries.iter().map(|&(_, f_obs, _)| f_obs).sum();
                 let mean_flux = total_flux / n_in_bin;
-
                 if mean_flux <= 0.0 {
                     continue;
                 }
-
                 let stacked_mag = 23.9 - 2.5 * mean_flux.log10();
 
-                // Stacked depth: median single-frame depth + 2.5*log10(sqrt(N))
-                // matching Freeburn's redback fork (line 1137).
                 let mut depths: Vec<f64> = entries.iter().map(|e| e.2).collect();
                 depths.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
                 let median_depth = depths[depths.len() / 2];
-                let n = entries.len();
-                // sqrt(N) scaling matching Freeburn's redback fork.
-                let depth_boost = 2.5 * (n as f64).sqrt().log10();
+                let depth_boost = 2.5 * (entries.len() as f64).sqrt().log10();
                 let stacked_depth = median_depth + depth_boost;
-
                 let stacked_snr = snr_from_depth(stacked_mag, stacked_depth);
 
                 if stacked_snr >= snr_thresh_secondary {
-                    // Use midpoint MJD for the stacked detection.
                     let mjd_min = entries
                         .iter()
                         .map(|e| observations[e.0].mjd)
@@ -614,38 +758,46 @@ pub fn evaluate_detection_with_t0(
     }
 
     // ── Per-observation (raw/pre-stacked) detection ──
-    // Match each observation to the corresponding magnitude.
     for (i, obs) in observations.iter().enumerate() {
-        if let Some(t0) = explosion_mjd {
-            if obs.mjd < t0 {
-                continue;
-            }
-        }
+        let Some((f_obs, sigma_f, depth, model_mag)) = visit_fluxes[i] else {
+            continue;
+        };
         let band_name = &obs.band.0;
+        let snr = if sigma_f > 0.0 { f_obs / sigma_f } else { 0.0 };
 
-        // Look up the apparent magnitude for this band at this time index.
-        if let Some(mags) = evaluation.apparent_mags.get(band_name) {
-            if i < mags.len() {
-                let app_mag = mags[i];
-                if !app_mag.is_finite() || app_mag > 90.0 {
-                    continue;
-                }
-                let snr = snr_from_depth(app_mag, obs.five_sigma_depth);
+        if snr >= snr_thresh_secondary && f_obs > 0.0 {
+            let obs_mag = 23.9 - 2.5 * f_obs.log10();
+            let is_primary = snr >= snr_thresh_primary;
+            let mag_err = mag_error_from_snr(snr);
 
-                // Two-tier detection: check against secondary (looser) threshold first.
-                if snr >= snr_thresh_secondary {
-                    // Also check primary (stricter) threshold.
-                    let is_primary = snr >= snr_thresh_primary;
-
-                    // Store detected photometry for candidate window evaluation.
+            all_detections.push(DetectionPoint {
+                mjd: obs.mjd,
+                band: band_name.clone(),
+                mag: obs_mag,
+                mag_err,
+                is_primary,
+            });
+            photometry.push(PhotometryMeasurement {
+                mjd: obs.mjd,
+                observed_mag: obs_mag,
+                mag_err,
+                model_mag,
+                band: band_name.clone(),
+                is_detected: true,
+            });
+        } else {
+            non_detections.push((obs.mjd, depth, band_name.clone()));
+            if save_sub_threshold && f_obs > 0.0 && snr > 0.0 {
+                let obs_mag = 23.9 - 2.5 * f_obs.log10();
+                if (0.0..=30.0).contains(&obs_mag) {
                     let mag_err = mag_error_from_snr(snr);
-
-                    all_detections.push(DetectionPoint {
+                    photometry.push(PhotometryMeasurement {
                         mjd: obs.mjd,
-                        band: band_name.clone(),
-                        mag: app_mag,
+                        observed_mag: obs_mag,
                         mag_err,
-                        is_primary,
+                        model_mag,
+                        band: band_name.clone(),
+                        is_detected: false,
                     });
                 }
             }
@@ -653,30 +805,11 @@ pub fn evaluate_detection_with_t0(
     }
 
     if all_detections.is_empty() {
-        return DetectionResult {
-            detected: false,
-            n_detections: 0,
-            n_detections_primary: 0,
-            n_bands_detected: 0,
-            first_detection_mjd: None,
-            last_detection_mjd: None,
-            detections_per_band: HashMap::new(),
-            best_rise_rate: None,
-            best_fade_rate: None,
-            is_fast_transient: false,
-            peak_mjd: None,
-            peak_mag: None,
-            n_pre_peak: 0,
-            n_post_peak: 0,
-            phase_min_days: None,
-            phase_max_days: None,
-        };
+        return (DetectionResult::non_detected(), photometry, non_detections);
     }
 
     all_detections.sort_by(|a, b| a.mjd.partial_cmp(&b.mjd).unwrap_or(std::cmp::Ordering::Equal));
 
-    // Optional rolling window selection: if `rolling_window_days` is set, evaluate
-    // candidate contiguous sub-windows of width `rw_days` and select the best one.
     if let Some(rw_days) = criteria.rolling_window_days {
         if rw_days > 0.0 && all_detections.len() > 1 {
             let mut best_result: Option<DetectionResult> = None;
@@ -695,11 +828,15 @@ pub fn evaluate_detection_with_t0(
                     }
                 }
             }
-            return best_result.unwrap();
+            return (best_result.unwrap(), photometry, non_detections);
         }
     }
 
-    evaluate_detection_slice(&all_detections, criteria, explosion_mjd)
+    (
+        evaluate_detection_slice(&all_detections, criteria, explosion_mjd),
+        photometry,
+        non_detections,
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -880,14 +1017,22 @@ fn evaluate_detection_slice(
         }
     }
 
-    // Check fast transient criterion.
+    // Check fast transient criterion (<= 0.0 threshold disables that branch cleanly).
     let is_fast = {
-        let rising_fast = best_rise_rate
-            .map(|r| r.abs() >= criteria.min_rise_rate)
-            .unwrap_or(false);
-        let fading_fast = best_fade_rate
-            .map(|r| r >= criteria.min_fade_rate)
-            .unwrap_or(false);
+        let rising_fast = if criteria.min_rise_rate > 0.0 {
+            best_rise_rate
+                .map(|r| r < 0.0 && (-r) >= criteria.min_rise_rate)
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        let fading_fast = if criteria.min_fade_rate > 0.0 {
+            best_fade_rate
+                .map(|r| r >= criteria.min_fade_rate)
+                .unwrap_or(false)
+        } else {
+            false
+        };
         // Early-detection override: if any detection is within early_detection_fast_days
         // of the explosion, the source appeared from nothing and is inherently fast.
         let early_fast = if criteria.early_detection_fast_days > 0.0 {
@@ -977,9 +1122,7 @@ fn evaluate_detection_slice(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::survey::{SurveyObservation, SurveyStore};
-use crate::types::{TransientInstance, TransientType};
-    use crate::types::{Band, SkyCoord};
+    use crate::types::Band;
 
     fn make_obs(mjd: f64, band: &str, depth: f64) -> SurveyObservation {
         SurveyObservation {
@@ -1259,5 +1402,174 @@ use crate::types::{TransientInstance, TransientType};
         assert_eq!(result.n_detections, 4);
         assert_eq!(result.first_detection_mjd, Some(60050.0));
         assert_eq!(result.n_pre_peak, 2);
+    }
+
+    #[test]
+    fn test_zero_rise_or_fade_rate_disables_branch_cleanly() {
+        // Rising by 0.02 mag/day pre-peak (slow!), then fading by 0.45 mag/day post-peak.
+        let obs: Vec<_> = (0..5)
+            .map(|i| make_obs(60000.0 + i as f64, "g", 25.0))
+            .collect();
+        let obs_refs: Vec<&SurveyObservation> = obs.iter().collect();
+        let mut mags = HashMap::new();
+        mags.insert("g".to_string(), vec![20.04, 20.02, 20.00, 20.45, 20.90]);
+        let eval = LightcurveEvaluation {
+            apparent_mags: mags,
+            times_mjd: (0..5).map(|i| 60000.0 + i as f64).collect(),
+        };
+
+        // Disable fade check (min_fade_rate = 0.0) and require fast rise (min_rise_rate = 0.5): must REJECT!
+        let rise_only = DetectionCriteria {
+            require_fast_transient: true,
+            min_rise_rate: 0.5,
+            min_fade_rate: 0.0,
+            ..Default::default()
+        };
+        let r1 = evaluate_detection(&eval, &obs_refs, &rise_only);
+        assert!(!r1.detected, "Disabling fade check must not accept slow rise");
+
+        // Disable rise check (min_rise_rate = 0.0) and require fade >= 0.3: must ACCEPT!
+        let fade_only = DetectionCriteria {
+            require_fast_transient: true,
+            min_rise_rate: 0.0,
+            min_fade_rate: 0.3,
+            ..Default::default()
+        };
+        let r2 = evaluate_detection(&eval, &obs_refs, &fade_only);
+        assert!(r2.detected, "Fade-only fast check should accept 0.45 mag/day fade");
+    }
+
+    #[test]
+    fn test_seeded_linear_sky_flux_noise_at_5sigma_limit() {
+        // At m_true == five_sigma_depth (24.0), true SNR == 5.0, so Gaussian sky-flux noise
+        // N(0, f_5sigma / 5) scatters above 5-sigma ~50% of the time (vs 100% when noiseless=true).
+        let obs = vec![make_obs(60001.0, "r", 24.0)];
+        let obs_refs: Vec<&SurveyObservation> = obs.iter().collect();
+        let mut mags = HashMap::new();
+        mags.insert("r".to_string(), vec![24.0]);
+        let eval = LightcurveEvaluation {
+            apparent_mags: mags,
+            times_mjd: vec![60001.0],
+        };
+
+        let noisy_criteria = DetectionCriteria {
+            min_detections: 1,
+            min_bands: 1,
+            min_per_band: 1,
+            snr_threshold: 5.0,
+            noiseless: false,
+            ..Default::default()
+        };
+        let mut n_pass = 0usize;
+        for s in 0..400u64 {
+            let seed = instance_noise_seed(42, 0, s as usize);
+            let (res, _, _) = evaluate_detection_seeded_with_photometry(
+                &eval,
+                &obs_refs,
+                None,
+                &noisy_criteria,
+                Some(60000.0),
+                Some(seed),
+                false,
+            );
+            if res.detected {
+                n_pass += 1;
+            }
+        }
+        let frac = n_pass as f64 / 400.0;
+        assert!(
+            frac > 0.38 && frac < 0.62,
+            "At m_true == m_5sigma, detection fraction should be ~0.50, got {frac:.3}"
+        );
+
+        let noiseless_criteria = DetectionCriteria {
+            noiseless: true,
+            ..noisy_criteria
+        };
+        let (res_nl, _, _) = evaluate_detection_seeded_with_photometry(
+            &eval,
+            &obs_refs,
+            None,
+            &noiseless_criteria,
+            Some(60000.0),
+            Some(12345),
+            false,
+        );
+        assert!(res_nl.detected);
+    }
+
+    #[test]
+    fn test_is_potentially_detectable_zero_false_negative_high_z_rj_and_early_grb() {
+        use crate::lightcurve::python_model::PythonModelStub;
+        use crate::survey::SurveyStore;
+        use crate::types::{SkyCoord, TransientInstance, TransientType};
+
+        let store = SurveyStore::new(
+            vec![
+                make_obs(60001.0, "g", 24.5),
+                make_obs(60001.2, "r", 24.5),
+            ],
+            64,
+        );
+        let noiseless_crit = DetectionCriteria {
+            min_detections: 2,
+            min_bands: 1,
+            min_per_band: 1,
+            snr_threshold: 5.0,
+            snr_threshold_secondary: 5.0,
+            noiseless: true,
+            ..Default::default()
+        };
+
+        // 1. Bright early on-axis GRB flash (M ~ -36.5 at z = 2.0, d_L = 15800 Mpc -> mu = 45.99,
+        //    m_app ~ 9.5 - 22 mag <= 24.5) with placeholder peak_abs_mag = 0.0 on a non-parametric model.
+        let grb = TransientInstance {
+            coord: SkyCoord::new(0.0, 0.0),
+            z: 2.0,
+            d_l: 15800.0,
+            t_exp: 60000.5,
+            peak_abs_mag: 0.0,
+            transient_type: TransientType::Afterglow,
+            mw_extinction_av: 0.0,
+            host_extinction_av: 0.0,
+            model_params: HashMap::new(),
+        };
+        assert!(is_potentially_detectable_with_model(
+            &grb,
+            &[0, 1],
+            &store,
+            &noiseless_crit,
+            Some(&PythonModelStub),
+        ));
+
+        // 2. High-z (z = 2.0, mu = 45.99) hot Rayleigh-Jeans TDE (M_rest = -24.2, K_RJ ~ -3.4 mag ->
+        //    m_app ~ 45.99 - 24.2 - 3.4 = 18.4 <= 24.5; previously -24.5 - 2.5*log10(3) + 45.99 = 20.3,
+        //    and at d_L = 42000 Mpc [z = 4.5, mu = 48.12] -24.5 - 7.5*log10(5.5) + 48.12 = 18.07 <= 24.5
+        //    whereas bolometric -24.5 - 2.5*log10(5.5) + 48.12 = 21.77, or at depth 21.0 bolometric pruned!).
+        let shallow_store = SurveyStore::new(
+            vec![
+                make_obs(60001.0, "g", 21.0),
+                make_obs(60001.2, "r", 21.0),
+            ],
+            64,
+        );
+        let hot_tde = TransientInstance {
+            coord: SkyCoord::new(0.0, 0.0),
+            z: 4.5,
+            d_l: 42000.0,
+            t_exp: 60000.5,
+            peak_abs_mag: 0.0,
+            transient_type: TransientType::Tde,
+            mw_extinction_av: 0.0,
+            host_extinction_av: 0.0,
+            model_params: HashMap::new(),
+        };
+        assert!(is_potentially_detectable_with_model(
+            &hot_tde,
+            &[0, 1],
+            &shallow_store,
+            &noiseless_crit,
+            Some(&PythonModelStub),
+        ));
     }
 }

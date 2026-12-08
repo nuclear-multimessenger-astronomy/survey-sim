@@ -36,7 +36,9 @@ class FiestaCsmModel:
         Custom mapping from short band name to fiesta filter name.
     """
 
-    def __init__(self, survey="ztf", filters=None, band_map=None):
+    apply_host_extinction = True
+
+    def __init__(self, survey=None, filters=None, band_map=None):
         if CSMInteractionModel is None:
             raise ImportError(
                 "FiestaCsmModel requires fiesta to be installed. "
@@ -79,7 +81,7 @@ class FiestaCsmModel:
         eta = float(params.get("eta", 1.5))
         log10_rho = float(params.get("log10_rho", -12.0))
         log10_kappa = float(params.get("log10_kappa", -0.47))
-        log10_r0 = float(params.get("log10_r0", 14.5))
+        log10_r0 = float(params.get("log10_r0", 1.0))
 
         obs_rest_days = (obs_times_mjd - t_exp) / (1.0 + redshift)
 

@@ -12,17 +12,30 @@ pub struct PyKilonovaPopulation {
     pub(crate) rate: f64,
     pub(crate) z_max: f64,
     pub(crate) peak_abs_mag: f64,
+    pub(crate) host_av_mean: f64,
+    pub(crate) host_av_std: f64,
+    pub(crate) host_av_max: f64,
 }
 
 #[pymethods]
 impl PyKilonovaPopulation {
     #[new]
-    #[pyo3(signature = (rate=1000.0, z_max=0.3, peak_abs_mag=-16.0))]
-    fn new(rate: f64, z_max: f64, peak_abs_mag: f64) -> Self {
+    #[pyo3(signature = (rate=1000.0, z_max=0.3, peak_abs_mag=-16.0, host_av_mean=0.05, host_av_std=0.15, host_av_max=1.5))]
+    fn new(
+        rate: f64,
+        z_max: f64,
+        peak_abs_mag: f64,
+        host_av_mean: f64,
+        host_av_std: f64,
+        host_av_max: f64,
+    ) -> Self {
         Self {
             rate,
             z_max,
             peak_abs_mag,
+            host_av_mean,
+            host_av_std,
+            host_av_max,
         }
     }
 }
@@ -30,6 +43,7 @@ impl PyKilonovaPopulation {
 impl PyKilonovaPopulation {
     pub fn to_generator(&self, mjd_min: f64, mjd_max: f64) -> KilonovaPopulation {
         KilonovaPopulation::new(self.rate, self.z_max, self.peak_abs_mag, mjd_min, mjd_max)
+            .with_host_extinction(self.host_av_mean, self.host_av_std, self.host_av_max)
     }
 }
 
@@ -42,14 +56,36 @@ pub struct PyFixedMetzgerKilonovaPopulation {
     pub(crate) mej: f64,
     pub(crate) vej: f64,
     pub(crate) kappa: f64,
+    pub(crate) host_av_mean: f64,
+    pub(crate) host_av_std: f64,
+    pub(crate) host_av_max: f64,
 }
 
 #[pymethods]
 impl PyFixedMetzgerKilonovaPopulation {
     #[new]
-    #[pyo3(signature = (mej, vej, kappa, rate=1000.0, z_max=0.3))]
-    fn new(mej: f64, vej: f64, kappa: f64, rate: f64, z_max: f64) -> Self {
-        Self { rate, z_max, mej, vej, kappa }
+    #[pyo3(signature = (mej, vej, kappa, rate=1000.0, z_max=0.3, host_av_mean=0.05, host_av_std=0.15, host_av_max=1.5))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        mej: f64,
+        vej: f64,
+        kappa: f64,
+        rate: f64,
+        z_max: f64,
+        host_av_mean: f64,
+        host_av_std: f64,
+        host_av_max: f64,
+    ) -> Self {
+        Self {
+            rate,
+            z_max,
+            mej,
+            vej,
+            kappa,
+            host_av_mean,
+            host_av_std,
+            host_av_max,
+        }
     }
 }
 
@@ -59,6 +95,7 @@ impl PyFixedMetzgerKilonovaPopulation {
             self.rate, self.z_max, mjd_min, mjd_max,
             self.mej, self.vej, self.kappa,
         )
+        .with_host_extinction(self.host_av_mean, self.host_av_std, self.host_av_max)
     }
 }
 
@@ -68,20 +105,36 @@ impl PyFixedMetzgerKilonovaPopulation {
 pub struct PyBu2026KilonovaPopulation {
     pub(crate) rate: f64,
     pub(crate) z_max: f64,
+    pub(crate) host_av_mean: f64,
+    pub(crate) host_av_std: f64,
+    pub(crate) host_av_max: f64,
 }
 
 #[pymethods]
 impl PyBu2026KilonovaPopulation {
     #[new]
-    #[pyo3(signature = (rate=1000.0, z_max=0.3))]
-    fn new(rate: f64, z_max: f64) -> Self {
-        Self { rate, z_max }
+    #[pyo3(signature = (rate=1000.0, z_max=0.3, host_av_mean=0.05, host_av_std=0.15, host_av_max=1.5))]
+    fn new(
+        rate: f64,
+        z_max: f64,
+        host_av_mean: f64,
+        host_av_std: f64,
+        host_av_max: f64,
+    ) -> Self {
+        Self {
+            rate,
+            z_max,
+            host_av_mean,
+            host_av_std,
+            host_av_max,
+        }
     }
 }
 
 impl PyBu2026KilonovaPopulation {
     pub fn to_generator(&self, mjd_min: f64, mjd_max: f64) -> Bu2026KilonovaPopulation {
         Bu2026KilonovaPopulation::new(self.rate, self.z_max, mjd_min, mjd_max)
+            .with_host_extinction(self.host_av_mean, self.host_av_std, self.host_av_max)
     }
 }
 
@@ -99,6 +152,9 @@ pub struct PyFixedBu2026KilonovaPopulation {
     pub(crate) ye_wind: f64,
     pub(crate) inclination_em: f64,
     pub(crate) vary_inclination: bool,
+    pub(crate) host_av_mean: f64,
+    pub(crate) host_av_std: f64,
+    pub(crate) host_av_max: f64,
 }
 
 #[pymethods]
@@ -110,13 +166,16 @@ impl PyFixedBu2026KilonovaPopulation {
         inclination_em=0.0,
         rate=1000.0, z_max=0.3,
         vary_inclination=false,
+        host_av_mean=0.05, host_av_std=0.15, host_av_max=1.5,
     ))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         log10_mej_dyn: f64, v_ej_dyn: f64, ye_dyn: f64,
         log10_mej_wind: f64, v_ej_wind: f64, ye_wind: f64,
         inclination_em: f64,
         rate: f64, z_max: f64,
         vary_inclination: bool,
+        host_av_mean: f64, host_av_std: f64, host_av_max: f64,
     ) -> Self {
         Self {
             rate, z_max,
@@ -124,6 +183,7 @@ impl PyFixedBu2026KilonovaPopulation {
             log10_mej_wind, v_ej_wind, ye_wind,
             inclination_em,
             vary_inclination,
+            host_av_mean, host_av_std, host_av_max,
         }
     }
 }
@@ -135,7 +195,8 @@ impl PyFixedBu2026KilonovaPopulation {
             self.log10_mej_dyn, self.v_ej_dyn, self.ye_dyn,
             self.log10_mej_wind, self.v_ej_wind, self.ye_wind,
             self.inclination_em,
-        );
+        )
+        .with_host_extinction(self.host_av_mean, self.host_av_std, self.host_av_max);
         pop.vary_inclination = self.vary_inclination;
         pop
     }
@@ -194,6 +255,62 @@ impl PySupernovaIIPopulation {
 impl PySupernovaIIPopulation {
     pub fn to_generator(&self, mjd_min: f64, mjd_max: f64) -> SupernovaIIPopulation {
         SupernovaIIPopulation::new(self.rate, self.z_max, self.peak_abs_mag, mjd_min, mjd_max)
+    }
+}
+
+/// Python wrapper for SupernovaIbcPopulation.
+#[pyclass]
+#[pyo3(name = "SupernovaIbcPopulation")]
+pub struct PySupernovaIbcPopulation {
+    pub(crate) rate: f64,
+    pub(crate) z_max: f64,
+    pub(crate) peak_abs_mag: f64,
+}
+
+#[pymethods]
+impl PySupernovaIbcPopulation {
+    #[new]
+    #[pyo3(signature = (rate=25000.0, z_max=0.3, peak_abs_mag=-17.5))]
+    fn new(rate: f64, z_max: f64, peak_abs_mag: f64) -> Self {
+        Self {
+            rate,
+            z_max,
+            peak_abs_mag,
+        }
+    }
+}
+
+impl PySupernovaIbcPopulation {
+    pub fn to_generator(&self, mjd_min: f64, mjd_max: f64) -> SupernovaIbcPopulation {
+        SupernovaIbcPopulation::new(self.rate, self.z_max, self.peak_abs_mag, mjd_min, mjd_max)
+    }
+}
+
+/// Python wrapper for AfterglowPopulation.
+#[pyclass]
+#[pyo3(name = "AfterglowPopulation")]
+pub struct PyAfterglowPopulation {
+    pub(crate) rate: f64,
+    pub(crate) z_max: f64,
+    pub(crate) peak_abs_mag: f64,
+}
+
+#[pymethods]
+impl PyAfterglowPopulation {
+    #[new]
+    #[pyo3(signature = (rate=1.0, z_max=1.0, peak_abs_mag=-22.0))]
+    fn new(rate: f64, z_max: f64, peak_abs_mag: f64) -> Self {
+        Self {
+            rate,
+            z_max,
+            peak_abs_mag,
+        }
+    }
+}
+
+impl PyAfterglowPopulation {
+    pub fn to_generator(&self, mjd_min: f64, mjd_max: f64) -> AfterglowPopulation {
+        AfterglowPopulation::new(self.rate, self.z_max, self.peak_abs_mag, mjd_min, mjd_max)
     }
 }
 
@@ -511,12 +628,14 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyFixedBu2026KilonovaPopulation>()?;
     m.add_class::<PySupernovaIaPopulation>()?;
     m.add_class::<PySupernovaIIPopulation>()?;
+    m.add_class::<PySupernovaIbcPopulation>()?;
     m.add_class::<PySupernovaIIbPopulation>()?;
     m.add_class::<PySupernovaIaxPopulation>()?;
     m.add_class::<PyCsmInteractionPopulation>()?;
     m.add_class::<PyShockedCocoonPopulation>()?;
     m.add_class::<PyTdePopulation>()?;
     m.add_class::<PyFbotPopulation>()?;
+    m.add_class::<PyAfterglowPopulation>()?;
     m.add_class::<PyGrbPopulation>()?;
     m.add_class::<PyOnAxisGrbPopulation>()?;
     m.add_class::<PyOffAxisGrbPopulation>()?;

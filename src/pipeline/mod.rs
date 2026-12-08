@@ -4,8 +4,13 @@ use std::collections::HashMap;
 
 use rayon::prelude::*;
 
-use crate::detection::{evaluate_detection, evaluate_detection_with_t0, DetectionCriteria, DetectionResult};
-use crate::efficiency::rates::{compute_rate, estimate_survey_omega, recover_rate, RateSummary};
+use crate::detection::{
+    apply_post_detection_cuts, evaluate_detection_seeded_with_photometry, instance_noise_seed,
+    is_potentially_detectable_with_model, DetectionCriteria, DetectionResult,
+};
+use crate::efficiency::rates::{
+    compute_rate, estimate_survey_omega, recover_rate, recover_rate_from_vt, RateSummary,
+};
 use crate::efficiency::{EfficiencyGrid, GridAxis};
 use crate::lightcurve::{LightcurveEvaluation, LightcurveModel};
 use crate::population::PopulationGenerator;
@@ -119,7 +124,7 @@ impl SimulationPipeline {
         // Build efficiency grid with redshift axis.
         let mut grid = EfficiencyGrid::new(vec![GridAxis::uniform("z", 0.0, 1.0, self.n_z_bins)]);
 
-        for pop in &self.populations {
+        for (pop_idx, pop) in self.populations.iter().enumerate() {
             log::info!(
                 "Generating {} {} transients...",
                 self.n_transients,
@@ -128,18 +133,15 @@ impl SimulationPipeline {
 
             // Phase 0: Generate population.
             let instances = pop.generate(self.n_transients, &mut rng);
+            let pop_z_max = pop
+                .z_max()
+                .max(instances.iter().map(|i| i.z).fold(0.0_f64, f64::max));
 
-            let actual_z_max = instances
-                .iter()
-                .map(|i| i.z)
-                .fold(0.0f64, f64::max);
-
-            // Rebuild grid with actual z range if needed.
-            if actual_z_max > 0.0 {
+            if pop_z_max > 0.0 {
                 grid = EfficiencyGrid::new(vec![GridAxis::uniform(
                     "z",
                     0.0,
-                    actual_z_max * 1.1,
+                    pop_z_max * 1.05,
                     self.n_z_bins,
                 )]);
             }
@@ -181,13 +183,20 @@ impl SimulationPipeline {
             // Phase 2 & 3: Lightcurve and detection evaluation.
             log::info!("Phase 2 & 3: Lightcurve evaluation & detection...");
             let criteria = &self.criteria;
+            let pipeline_seed = self.seed;
             let detection_results: Vec<(usize, DetectionResult)> = if uses_python {
                 // Sequential for Python models (GIL constraint).
                 let evaluations: Vec<(usize, Vec<usize>, LightcurveEvaluation)> = matched
                     .iter()
                     .filter(|(inst_idx, obs_indices)| {
                         let inst = &instances[*inst_idx];
-                        crate::detection::is_potentially_detectable(inst, obs_indices, &self.survey, criteria)
+                        is_potentially_detectable_with_model(
+                            inst,
+                            obs_indices,
+                            &self.survey,
+                            criteria,
+                            Some(model.as_ref()),
+                        )
                     })
                     .filter_map(|(inst_idx, obs_indices)| {
                         let inst = &instances[*inst_idx];
@@ -213,24 +222,42 @@ impl SimulationPipeline {
                 evaluations
                     .into_iter()
                     .map(|(inst_idx, obs_indices, eval)| {
+                        let inst = &instances[inst_idx];
                         let obs_refs: Vec<&SurveyObservation> = obs_indices
                             .iter()
                             .map(|&oi| self.survey.get(oi))
                             .collect();
-                        let t_exp = instances[inst_idx].t_exp;
-                        let result = evaluate_detection_with_t0(&eval, &obs_refs, criteria, Some(t_exp));
+                        let depths: Vec<f64> = obs_indices
+                            .iter()
+                            .map(|&oi| self.survey.depth_at(oi, &inst.coord))
+                            .collect();
+                        let sample_seed = instance_noise_seed(pipeline_seed, pop_idx, inst_idx);
+                        let (mut result, _, _) = evaluate_detection_seeded_with_photometry(
+                            &eval,
+                            &obs_refs,
+                            Some(&depths),
+                            criteria,
+                            Some(inst.t_exp),
+                            Some(sample_seed),
+                            false,
+                        );
+                        apply_post_detection_cuts(&mut result, &inst.coord, criteria, sample_seed);
                         (inst_idx, result)
                     })
                     .collect()
             } else {
                 // Fused parallel path for Rust-native models:
-                // Evaluates lightcurve and detection together per candidate without materializing
-                // an intermediate multi-gigabyte vector of LightcurveEvaluation objects in memory.
                 matched
                     .par_iter()
                     .filter(|(inst_idx, obs_indices)| {
                         let inst = &instances[*inst_idx];
-                        crate::detection::is_potentially_detectable(inst, obs_indices, &self.survey, criteria)
+                        is_potentially_detectable_with_model(
+                            inst,
+                            obs_indices,
+                            &self.survey,
+                            criteria,
+                            Some(model.as_ref()),
+                        )
                     })
                     .filter_map(|(inst_idx, obs_indices)| {
                         let inst = &instances[*inst_idx];
@@ -238,12 +265,33 @@ impl SimulationPipeline {
                             .iter()
                             .map(|&oi| self.survey.get(oi))
                             .collect();
+                        let depths: Vec<f64> = obs_indices
+                            .iter()
+                            .map(|&oi| self.survey.depth_at(oi, &inst.coord))
+                            .collect();
                         let times: Vec<f64> = obs_refs.iter().map(|o| o.mjd).collect();
                         let bands: Vec<Band> = obs_refs.iter().map(|o| o.band.clone()).collect();
 
                         match model.evaluate(inst, &times, &bands) {
                             Ok(eval) => {
-                                let result = evaluate_detection_with_t0(&eval, &obs_refs, criteria, Some(inst.t_exp));
+                                let sample_seed =
+                                    instance_noise_seed(pipeline_seed, pop_idx, *inst_idx);
+                                let (mut result, _, _) =
+                                    evaluate_detection_seeded_with_photometry(
+                                        &eval,
+                                        &obs_refs,
+                                        Some(&depths),
+                                        criteria,
+                                        Some(inst.t_exp),
+                                        Some(sample_seed),
+                                        false,
+                                    );
+                                apply_post_detection_cuts(
+                                    &mut result,
+                                    &inst.coord,
+                                    criteria,
+                                    sample_seed,
+                                );
                                 Some((*inst_idx, result))
                             }
                             Err(e) => {
@@ -279,21 +327,16 @@ impl SimulationPipeline {
                 }
             }
 
-            // Compute rate.
-            // Use Omega=4π because eff(z) was measured from isotropic (full-sky)
-            // injection, so it already incorporates the sky coverage fraction.
+            // Compute rate & effective <VT> via exact unbinned Horvitz-Thompson Monte Carlo
+            // estimator (Horvitz & Thompson 1952; Tiwari 2018) whenever the population exposes
+            // an exact sampling volume weight V(pop.z_max()) / (1 + z_i), falling back to the
+            // binned EfficiencyGrid integral only for empirical catalog-sampled populations.
             let eff_vs_z = grid.marginalize_over("z").unwrap_or_default();
             let survey_omega = estimate_survey_omega(
                 self.survey.n_pixels(),
                 self.survey.nside(),
             );
             let omega_full_sky = 4.0 * std::f64::consts::PI;
-            let rate_per_year = compute_rate(
-                &eff_vs_z,
-                pop.volumetric_rate(),
-                omega_full_sky,
-                &self.cosmology,
-            );
 
             let overall_eff = if self.n_transients > 0 {
                 n_detected as f64 / self.n_transients as f64
@@ -301,41 +344,59 @@ impl SimulationPipeline {
                 0.0
             };
 
-            // Compute rate recovery (inverse problem).
-            // The recovery denominator uses compute_rate which integrates
-            //   ∫ eff(z) × dV/dz / (1+z) dz
-            // The MC numerator must estimate the same integral. Since the MC
-            // samples z from p(z) ∝ dV/dz, we reweight each detection by
-            // 1/(1+z) to match the time-dilation factor in compute_rate:
-            //   N_obs = R_vol × T × V_full/N_sim × Σ_{detected} 1/(1+z_i)
-            let v_total_gpc3 = self.cosmology.comoving_volume(actual_z_max); // full sky
-            let sum_inv_1pz: f64 = detection_results
-                .iter()
-                .filter(|(_, det)| det.detected)
-                .map(|(idx, _)| 1.0 / (1.0 + instances[*idx].z))
-                .sum();
-            let n_observed = pop.volumetric_rate()
-                * self.survey.duration_years
-                * v_total_gpc3
-                / self.n_transients as f64
-                * sum_inv_1pz;
-            let recovery = recover_rate(
-                &eff_vs_z,
-                n_observed,
-                self.survey.duration_years,
-                omega_full_sky,
-                pop.volumetric_rate(),
-                &self.cosmology,
-            );
+            let unbinned_vt_opt: Option<f64> = if self.n_transients > 0
+                && pop.unbinned_vt_weight(0.0, &self.cosmology).is_some()
+            {
+                let sum_v_weights: f64 = detection_results
+                    .iter()
+                    .filter(|(_, det)| det.detected)
+                    .filter_map(|(idx, _)| {
+                        pop.unbinned_vt_weight(instances[*idx].z, &self.cosmology)
+                    })
+                    .sum();
+                Some(self.survey.duration_years * sum_v_weights / self.n_transients as f64)
+            } else {
+                None
+            };
+
+            let (rate_per_year, detections_total, recovery) =
+                if let Some(effective_vt) = unbinned_vt_opt {
+                    let det_total = pop.volumetric_rate() * effective_vt;
+                    let det_yr = if self.survey.duration_years > 0.0 {
+                        det_total / self.survey.duration_years
+                    } else {
+                        0.0
+                    };
+                    let rec =
+                        recover_rate_from_vt(effective_vt, det_total, pop.volumetric_rate());
+                    (det_yr, det_total, rec)
+                } else {
+                    let det_yr = compute_rate(
+                        &eff_vs_z,
+                        pop.volumetric_rate(),
+                        omega_full_sky,
+                        &self.cosmology,
+                    );
+                    let det_total = det_yr * self.survey.duration_years;
+                    let rec = recover_rate(
+                        &eff_vs_z,
+                        det_total,
+                        self.survey.duration_years,
+                        omega_full_sky,
+                        pop.volumetric_rate(),
+                        &self.cosmology,
+                    );
+                    (det_yr, det_total, rec)
+                };
 
             rate_summaries.push(RateSummary {
                 transient_type: type_name,
                 volumetric_rate: pop.volumetric_rate(),
                 detections_per_year: rate_per_year,
-                detections_total: rate_per_year * self.survey.duration_years,
+                detections_total,
                 overall_efficiency: overall_eff,
                 survey_omega_sr: survey_omega,
-                z_max: actual_z_max,
+                z_max: pop_z_max,
                 recovery: Some(recovery),
             });
 

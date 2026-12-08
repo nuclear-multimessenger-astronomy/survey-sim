@@ -172,6 +172,8 @@ impl Skymap {
             let (lon, lat) =
                 nested::sph_coo(self.depth, ipix as u64, rng.random::<f64>(), rng.random::<f64>());
             inst.coord = SkyCoord::new(lon.to_degrees(), lat.to_degrees());
+            inst.mw_extinction_av =
+                crate::lightcurve::cosmology::mw_extinction_av(inst.coord.ra, inst.coord.dec);
             if let Some(d_l) = self.sample_distance(ipix, rng) {
                 inst.d_l = d_l;
                 inst.z = cosmology.redshift_from_distance(d_l);

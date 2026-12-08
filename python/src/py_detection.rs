@@ -36,6 +36,7 @@ impl PyDetectionCriteria {
         early_detection_fast_days=0.0,
         rate_dedup_window_days=None,
         stack_windows_s=None,
+        noiseless=false,
     ))]
     fn new(
         min_detections: usize,
@@ -59,6 +60,7 @@ impl PyDetectionCriteria {
         early_detection_fast_days: f64,
         rate_dedup_window_days: Option<f64>,
         stack_windows_s: Option<Vec<f64>>,
+        noiseless: bool,
     ) -> Self {
         Self {
             inner: DetectionCriteria {
@@ -83,8 +85,14 @@ impl PyDetectionCriteria {
                 early_detection_fast_days,
                 rate_dedup_window_days: rate_dedup_window_days.unwrap_or(2.0 / 24.0),
                 stack_windows_s: stack_windows_s.unwrap_or_default(),
+                noiseless,
             },
         }
+    }
+
+    #[getter]
+    fn noiseless(&self) -> bool {
+        self.inner.noiseless
     }
 
     fn __repr__(&self) -> String {

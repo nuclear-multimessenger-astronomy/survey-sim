@@ -4,7 +4,7 @@ use lightcurve_fitting::SviModelName;
 
 use crate::types::{Band, TransientInstance, TransientType};
 
-use super::cosmology::{extinction_in_band, k_correction_bolometric};
+use super::cosmology::{extinction_in_band, host_extinction_in_band, k_correction_bolometric};
 use super::{LightcurveEvaluation, LightcurveModel, Result};
 
 /// Speed of light in cm/s (for wavelength → frequency conversion).
@@ -207,47 +207,236 @@ pub fn villar_t0_for_onset(tau_rise: f64, frac: f64) -> f64 {
     tau_rise * ((1.0 - frac) / frac).ln()
 }
 
-/// Maximum (t_peak, flux) of a unit-amplitude Villar curve over rest-frame days [0, max_phase].
-/// The curve has no closed-form peak, so it is located on a 256-step grid and refined by golden
-/// section search inside the bracketing grid cells (about 300 evaluations).
-pub fn villar_peak(beta: f64, gamma: f64, t0: f64, tau_rise: f64, tau_fall: f64, max_phase: f64) -> (f64, f64) {
-    const N: usize = 256;
-    let f = |t: f64| villar_unit_flux(beta, gamma, t0, tau_rise, tau_fall, t);
-    let h = max_phase / N as f64;
-    let (mut k_best, mut f_best) = (0usize, f64::NEG_INFINITY);
-    for k in 0..=N {
-        let v = f(k as f64 * h);
-        if v > f_best {
-            k_best = k;
-            f_best = v;
+/// Helper: refine up to the top 6 local maxima basins on a sorted candidate grid `(ts, fs)`
+/// using 48-step golden-section search, preventing unimodal lock-on errors on bimodal plateau+join
+/// Villar shapes or narrow Gaussian-cutoff transients.
+fn refine_top_basins(
+    ts: &[f64],
+    fs: &[f64],
+    eval_one: impl Fn(f64) -> f64,
+) -> (f64, f64) {
+    if ts.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mut candidates: Vec<usize> = Vec::new();
+    let mut k_global = 0usize;
+    let mut f_global = f64::NEG_INFINITY;
+    for (k, &v) in fs.iter().enumerate() {
+        if !v.is_finite() {
+            continue;
+        }
+        if v > f_global {
+            f_global = v;
+            k_global = k;
+        }
+        let left_ok = k == 0 || !fs[k - 1].is_finite() || v >= fs[k - 1];
+        let right_ok = k + 1 == fs.len() || !fs[k + 1].is_finite() || v >= fs[k + 1];
+        if left_ok && right_ok {
+            candidates.push(k);
         }
     }
-    let (mut a, mut b) = (k_best.saturating_sub(1) as f64 * h, ((k_best + 1).min(N)) as f64 * h);
+    if !f_global.is_finite() {
+        return (ts[0], f64::NEG_INFINITY);
+    }
+    if !candidates.contains(&k_global) {
+        candidates.push(k_global);
+    }
+    candidates.sort_by(|&i, &j| fs[j].total_cmp(&fs[i]));
+    candidates.truncate(6);
+
     let g = 0.5 * (5f64.sqrt() - 1.0);
-    let (mut c, mut d) = (b - g * (b - a), a + g * (b - a));
-    let (mut fc, mut fd) = (f(c), f(d));
-    for _ in 0..48 {
-        if fc > fd {
-            b = d;
-            d = c;
-            fd = fc;
-            c = b - g * (b - a);
-            fc = f(c);
-        } else {
-            a = c;
-            c = d;
-            fc = fd;
-            d = a + g * (b - a);
-            fd = f(d);
+    let mut best_t = ts[k_global];
+    let mut best_f = f_global;
+
+    for k in candidates {
+        if fs[k] > best_f {
+            best_f = fs[k];
+            best_t = ts[k];
+        }
+        let mut a = ts[k.saturating_sub(1)];
+        let mut b = ts[(k + 1).min(ts.len() - 1)];
+        if (b - a).abs() <= 1e-15 {
+            continue;
+        }
+        let (mut c, mut d) = (b - g * (b - a), a + g * (b - a));
+        let (mut fc, mut fd) = (eval_one(c), eval_one(d));
+        for _ in 0..48 {
+            if fc > fd {
+                b = d;
+                d = c;
+                fd = fc;
+                c = b - g * (b - a);
+                fc = eval_one(c);
+            } else {
+                a = c;
+                c = d;
+                fc = fd;
+                d = a + g * (b - a);
+                fd = eval_one(d);
+            }
+        }
+        let t_ref = 0.5 * (a + b);
+        let f_ref = eval_one(t_ref);
+        if f_ref.is_finite() && f_ref > best_f {
+            best_f = f_ref;
+            best_t = t_ref;
         }
     }
-    let t_ref = 0.5 * (a + b);
-    let f_ref = f(t_ref);
-    if f_ref >= f_best {
-        (t_ref, f_ref)
+    (best_t, best_f)
+}
+
+/// Scale-invariant, overflow-safe unit-amplitude Beuermann et al. (1999) / Granot & Sari (2002)
+/// broken-power-law afterglow shape:
+/// `r = 0.05 * softplus((t - t0) / (0.05 * t_b)) + 1e-6`, `F = (r^(2*alpha1) + r^(2*alpha2))^(-1/2)`.
+///
+/// Replaces `lightcurve-fitting`'s unscaled 1-day `ln(1 + exp(t - t0))` softplus, which stretched
+/// sub-day break times (`t_b < 0.1 d`) into ~6-day rises, while avoiding `exp(x)` float64 overflow
+/// at large `(t - t0) / t_b`.
+pub fn afterglow_unit_flux(t0: f64, t_b: f64, alpha1: f64, alpha2: f64, t: f64) -> f64 {
+    const S_SM: f64 = 0.05;
+    const EPS_R: f64 = 1e-6;
+    let tb = t_b.max(1e-12);
+    let x = (t - t0) / (S_SM * tb);
+    let sp = if x > 0.0 {
+        x + (-x).exp().ln_1p()
     } else {
-        (k_best as f64 * h, f_best)
+        x.exp().ln_1p()
+    };
+    let r = S_SM * sp + EPS_R;
+    let ln_r = r.ln();
+    let v1 = 2.0 * alpha1 * ln_r;
+    let v2 = 2.0 * alpha2 * ln_r;
+    let vmax = v1.max(v2);
+    let esum = (v1 - vmax).exp() + (v2 - vmax).exp();
+    (-0.5 * vmax).exp() * esum.powf(-0.5)
+}
+
+fn safe_softplus_1e6(x: f64) -> f64 {
+    let sp = if x > 0.0 {
+        x + (-x).exp().ln_1p()
+    } else {
+        x.exp().ln_1p()
+    };
+    sp + 1e-6
+}
+
+fn safe_sigmoid(x: f64) -> f64 {
+    if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let ex = x.exp();
+        ex / (1.0 + ex)
     }
+}
+
+fn eval_parametric_flux(model: SviModelName, params: &[f64], times: &[f64]) -> Vec<f64> {
+    if model == SviModelName::Afterglow && params.len() >= 5 {
+        let a = params[0].exp();
+        let t0 = params[1];
+        let t_b = params[2].exp();
+        let alpha1 = params[3];
+        let alpha2 = params[4];
+        return times
+            .iter()
+            .map(|&t| a * afterglow_unit_flux(t0, t_b, alpha1, alpha2, t))
+            .collect();
+    }
+    if model == SviModelName::Tde && params.len() >= 6 {
+        let a = params[0].exp();
+        let b = params[1];
+        let t0 = params[2];
+        let tau_rise = params[3].exp().max(1e-12);
+        let tau_fall = params[4].exp().max(1e-12);
+        let alpha = params[5];
+        return times
+            .iter()
+            .map(|&t| {
+                let phase = t - t0;
+                let sig = safe_sigmoid(phase / tau_rise);
+                let phase_soft = safe_softplus_1e6(phase);
+                let decay = (1.0 + phase_soft / tau_fall).powf(-alpha);
+                a * sig * decay + b
+            })
+            .collect();
+    }
+    lightcurve_fitting::eval_model_flux(model, params, times)
+}
+
+fn characteristic_knots_and_scales(model: SviModelName, params: &[f64]) -> (f64, Vec<f64>) {
+    match model {
+        SviModelName::Tde if params.len() >= 5 => {
+            (params[2], vec![params[3].exp().max(1e-4), params[4].exp().max(1e-4)])
+        }
+        SviModelName::Afterglow if params.len() >= 3 => {
+            (params[1], vec![params[2].exp().max(1e-4)])
+        }
+        SviModelName::Arnett if params.len() >= 3 => {
+            (params[1], vec![params[2].exp().max(1e-4)])
+        }
+        SviModelName::Magnetar if params.len() >= 4 => {
+            (params[1], vec![params[2].exp().max(1e-4), params[3].exp().max(1e-4)])
+        }
+        SviModelName::ShockCooling if params.len() >= 4 => {
+            (params[1], vec![params[3].exp().max(1e-4)])
+        }
+        SviModelName::Bazin if params.len() >= 5 => {
+            (params[2], vec![params[3].exp().max(1e-4), params[4].exp().max(1e-4)])
+        }
+        SviModelName::Villar if params.len() >= 6 => (
+            params[3],
+            vec![
+                params[4].exp().max(1e-4),
+                params[2].exp().max(1e-4),
+                params[5].exp().max(1e-4),
+            ],
+        ),
+        _ => (0.0, vec![1.0]),
+    }
+}
+
+/// Maximum (t_peak, flux) of a unit-amplitude Villar curve over rest-frame days [0, max_phase].
+/// Uses a multi-scale linear + logarithmic + knot-anchored grid (`t0`, `t0 + gamma`, `tau_rise`)
+/// followed by multi-basin golden-section refinement so bimodal plateau/join profiles and rapid
+/// rises always resolve the true global maximum.
+pub fn villar_peak(beta: f64, gamma: f64, t0: f64, tau_rise: f64, tau_fall: f64, max_phase: f64) -> (f64, f64) {
+    if !(max_phase > 0.0) {
+        return (0.0, villar_unit_flux(beta, gamma, t0, tau_rise, tau_fall, 0.0));
+    }
+    const N: usize = 256;
+    let f = |t: f64| -> f64 {
+        let v = villar_unit_flux(beta, gamma, t0, tau_rise, tau_fall, t);
+        if v.is_finite() { v } else { f64::NEG_INFINITY }
+    };
+    let h = max_phase / N as f64;
+    let mut ts: Vec<f64> = Vec::with_capacity(N + 180);
+    for k in 0..=N {
+        ts.push(k as f64 * h);
+    }
+    let t_min_log = 1e-4_f64.min(max_phase * 1e-4).max(1e-8);
+    let ln_lo = t_min_log.ln();
+    let ln_hi = max_phase.ln();
+    if ln_hi > ln_lo {
+        for k in 0..=64 {
+            ts.push((ln_lo + (ln_hi - ln_lo) * k as f64 / 64.0).exp());
+        }
+    }
+    let tr = tau_rise.max(1e-4);
+    for anchor in [t0, t0 + gamma, 0.0] {
+        for mult in [-4.0, -2.0, -1.0, -0.5, -0.2, 0.0, 0.2, 0.5, 1.0, 1.5, 2.0, 3.0, 4.5, 6.0, 9.0, 14.0] {
+            let t = anchor + mult * tr;
+            if (0.0..=max_phase).contains(&t) {
+                ts.push(t);
+            }
+        }
+    }
+    for k in 0..=16 {
+        let t = (t0 + gamma * k as f64 / 16.0).clamp(0.0, max_phase);
+        ts.push(t);
+    }
+    ts.sort_by(|a, b| a.total_cmp(b));
+    ts.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
+    let fs: Vec<f64> = ts.iter().map(|&t| f(t)).collect();
+    refine_top_basins(&ts, &fs, f)
 }
 
 /// Villar rise e-folding time whose light curve, started at `VILLAR_ONSET_FRACTION`
@@ -339,65 +528,62 @@ pub fn parse_svi_model_name(name: &str) -> Option<SviModelName> {
 /// `Arnett`, `Magnetar`, `ShockCooling`) gives no explicit `t0`.
 pub const PARAMETRIC_ONSET_FRACTION: f64 = 0.01;
 
-/// Maximum `(t_peak, flux)` of a generic `lightcurve-fitting` parametric model over rest-frame days
-/// `[0, max_phase]`, located on a coarse+early-fine grid and refined by 48 golden-section steps.
+/// Maximum `(t_peak, flux)` of a generic parametric model over rest-frame days `[0, max_phase]`,
+/// located on a multi-scale linear + logarithmic + knot-anchored grid and refined across top
+/// local-maximum basins by 48 golden-section steps.
 pub fn model_peak_flux(model: SviModelName, params: &[f64], max_phase: f64) -> (f64, f64) {
+    if !(max_phase > 0.0) {
+        let v = eval_parametric_flux(model, params, &[0.0])[0];
+        return (0.0, v);
+    }
     const N: usize = 256;
     let eval_one = |t: f64| -> f64 {
-        let v = lightcurve_fitting::eval_model_flux(model, params, &[t])[0];
+        let v = eval_parametric_flux(model, params, &[t])[0];
         if v.is_finite() { v } else { f64::NEG_INFINITY }
     };
     let h = max_phase / N as f64;
-    let mut ts: Vec<f64> = (0..=N).map(|k| k as f64 * h).collect();
-    if max_phase > 10.0 {
-        let early_end = 4.0_f64.min(max_phase);
-        let n_early = ((early_end / 0.02).ceil() as usize).max(1);
-        for k in 0..=n_early {
-            ts.push((k as f64 * 0.02).min(early_end));
-        }
-        ts.sort_by(|a, b| a.total_cmp(b));
-        ts.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
+    let mut ts: Vec<f64> = Vec::with_capacity(N + 256);
+    for k in 0..=N {
+        ts.push(k as f64 * h);
     }
-    let fs = lightcurve_fitting::eval_model_flux(model, params, &ts);
-    let (mut k_best, mut f_best) = (0usize, f64::NEG_INFINITY);
-    for (k, &v) in fs.iter().enumerate() {
-        if v.is_finite() && v > f_best {
-            k_best = k;
-            f_best = v;
+    let t_min_log = 1e-4_f64.min(max_phase * 1e-4).max(1e-8);
+    let ln_lo = t_min_log.ln();
+    let ln_hi = max_phase.ln();
+    if ln_hi > ln_lo {
+        for k in 0..=96 {
+            ts.push((ln_lo + (ln_hi - ln_lo) * k as f64 / 96.0).exp());
         }
     }
-    let (mut a, mut b) = (
-        ts[k_best.saturating_sub(1)],
-        ts[(k_best + 1).min(ts.len() - 1)],
-    );
-    let g = 0.5 * (5f64.sqrt() - 1.0);
-    let (mut c, mut d) = (b - g * (b - a), a + g * (b - a));
-    let (mut fc, mut fd) = (eval_one(c), eval_one(d));
-    for _ in 0..48 {
-        if fc > fd {
-            b = d;
-            d = c;
-            fd = fc;
-            c = b - g * (b - a);
-            fc = eval_one(c);
-        } else {
-            a = c;
-            c = d;
-            fc = fd;
-            d = a + g * (b - a);
-            fd = eval_one(d);
+    let (t0, scales) = characteristic_knots_and_scales(model, params);
+    if (0.0..=max_phase).contains(&t0) {
+        ts.push(t0);
+    }
+    for s in scales {
+        for k in 0..=40 {
+            let mult = -3.0 + 11.0 * (k as f64 / 40.0);
+            let t = t0 + mult * s;
+            if (0.0..=max_phase).contains(&t) {
+                ts.push(t);
+            }
+        }
+        for k in 0..=24 {
+            let u = -3.0 + 4.0 * (k as f64 / 24.0);
+            let off = s * 10f64.powf(u);
+            for t in [t0 + off, (t0 - off).max(0.0)] {
+                if (0.0..=max_phase).contains(&t) {
+                    ts.push(t);
+                }
+            }
         }
     }
-    let t_ref = 0.5 * (a + b);
-    let f_ref = eval_one(t_ref);
-    if f_ref >= f_best {
-        (t_ref, f_ref)
-    } else {
-        (ts[k_best], f_best)
-    }
+    ts.sort_by(|a, b| a.total_cmp(b));
+    ts.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
+
+    let fs = eval_parametric_flux(model, params, &ts);
+    refine_top_basins(&ts, &fs, eval_one)
 }
 
-/// Shift `t0` (>= 0) so a translation-invariant `eval_model_flux` shape starts at `frac` of its
+/// Shift `t0` (>= 0) so a translation-invariant parametric shape starts at `frac` of its
 /// peak at `t = 0`, preventing `t = 0` peak blowup when callers omit `t0`.
 fn solve_t0_for_onset(
     model: SviModelName,
@@ -409,68 +595,41 @@ fn solve_t0_for_onset(
     let mut p = params_zero_t0.to_vec();
     p[t0_idx] = 0.0;
     let eval_phase = |phase: f64| -> f64 {
-        let v = lightcurve_fitting::eval_model_flux(model, &p, &[phase])[0];
+        let v = eval_parametric_flux(model, &p, &[phase])[0];
         if v.is_finite() { v } else { 0.0 }
     };
 
-    // Sample `phase = t - t0` over `[-max_phase, max_phase]` plus a fine `[-12, 4]` d sub-grid
-    // covering sub-day peaks (e.g., narrow `t_b < 0.1 d` afterglows and fast shock cooling).
     const N: usize = 256;
-    let mut phases: Vec<f64> = (0..=N)
-        .map(|k| -max_phase + (2.0 * max_phase) * k as f64 / N as f64)
-        .collect();
-    let fine_lo = (-12.0_f64).max(-max_phase);
-    let fine_hi = 4.0_f64.min(max_phase);
-    if fine_hi > fine_lo {
-        for k in 0..=128 {
-            phases.push(fine_lo + (fine_hi - fine_lo) * k as f64 / 128.0);
+    let (_, scales) = characteristic_knots_and_scales(model, &p);
+    let min_scale = scales.iter().copied().fold(1.0_f64, f64::min).max(1e-5);
+    let mut phases: Vec<f64> = Vec::with_capacity(N + 256);
+    for k in 0..=N {
+        phases.push(-max_phase + (2.0 * max_phase) * k as f64 / N as f64);
+    }
+    phases.push(0.0);
+    for &s in &scales {
+        for k in 0..=40 {
+            let mult = -6.0 + 14.0 * (k as f64 / 40.0);
+            phases.push((mult * s).clamp(-max_phase, max_phase));
+        }
+        for k in 0..=28 {
+            let u = -3.5 + 5.0 * (k as f64 / 28.0);
+            let off = s * 10f64.powf(u);
+            phases.push(off.clamp(-max_phase, max_phase));
+            phases.push((-off).clamp(-max_phase, max_phase));
         }
     }
     phases.sort_by(|a, b| a.total_cmp(b));
     phases.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
 
-    let vals = lightcurve_fitting::eval_model_flux(model, &p, &phases);
-    let (mut k_pk, mut f_pk) = (0usize, f64::NEG_INFINITY);
-    for (k, &v) in vals.iter().enumerate() {
-        if v.is_finite() && v > f_pk {
-            k_pk = k;
-            f_pk = v;
-        }
-    }
+    let vals = eval_parametric_flux(model, &p, &phases);
+    let (p_pk, f_pk) = refine_top_basins(&phases, &vals, |ph| {
+        let v = eval_parametric_flux(model, &p, &[ph])[0];
+        if v.is_finite() { v } else { f64::NEG_INFINITY }
+    });
     if !(f_pk.is_finite() && f_pk > 0.0) {
         return 0.0;
     }
-
-    // Golden-section peak refinement inside `[phases[k_pk - 1], phases[k_pk + 1]]`.
-    let (mut ga, mut gb) = (
-        phases[k_pk.saturating_sub(1)],
-        phases[(k_pk + 1).min(phases.len() - 1)],
-    );
-    let gr = 0.5 * (5f64.sqrt() - 1.0);
-    let (mut gc, mut gd) = (gb - gr * (gb - ga), ga + gr * (gb - ga));
-    let (mut fc, mut fd) = (eval_phase(gc), eval_phase(gd));
-    for _ in 0..48 {
-        if fc > fd {
-            gb = gd;
-            gd = gc;
-            fd = fc;
-            gc = gb - gr * (gb - ga);
-            fc = eval_phase(gc);
-        } else {
-            ga = gc;
-            gc = gd;
-            fc = fd;
-            gd = ga + gr * (gb - ga);
-            fd = eval_phase(gd);
-        }
-    }
-    let p_ref = 0.5 * (ga + gb);
-    let f_ref = eval_phase(p_ref);
-    let (p_pk, f_pk) = if f_ref >= f_pk {
-        (p_ref, f_ref)
-    } else {
-        (phases[k_pk], f_pk)
-    };
     let target = frac * f_pk;
 
     // Already faint enough at `t0 = 0` (`phase = 0`), provided the peak itself is at `phase >= 0`.
@@ -478,11 +637,12 @@ fn solve_t0_for_onset(
         return 0.0;
     }
 
-    // Bracket a point `left < p_pk` where `f(left) <= target`, extending down to `-512.0` if needed.
+    // Bracket a point `left < p_pk` where `f(left) <= target`, scaling initial step to `min_scale`.
     let mut right = p_pk;
-    let mut left = p_pk - 1.0;
-    let mut step = 1.0;
-    while eval_phase(left) > target && step < 512.0 {
+    let mut step = (0.1 * min_scale).clamp(1e-5, 1.0);
+    let mut left = p_pk - step;
+    let max_step = 512.0_f64.max(4.0 * max_phase);
+    while eval_phase(left) > target && step < max_step {
         right = left;
         step *= 2.0;
         left = p_pk - step;
@@ -491,7 +651,7 @@ fn solve_t0_for_onset(
         return 0.0;
     }
 
-    for _ in 0..56 {
+    for _ in 0..64 {
         let mid = 0.5 * (left + right);
         if eval_phase(mid) <= target {
             left = mid;
@@ -644,7 +804,7 @@ impl LightcurveModel for ParametricModel {
         }
 
         // --- Generic path for all other models ---
-        let mut norm_flux = lightcurve_fitting::eval_model_flux(model, &params, &rest_times);
+        let mut norm_flux = eval_parametric_flux(model, &params, &rest_times);
         if model == SviModelName::Bazin {
             // A Bazin curve with unit amplitude peaks below 1 (e.g. ~0.5 when tau_fall ~ 2 tau_rise),
             // so normalize by its peak: `peak_abs_mag` is then the actual peak magnitude.
@@ -698,7 +858,8 @@ impl LightcurveModel for ParametricModel {
         let mut apparent_mags = HashMap::with_capacity(unique_bands.len());
         for band_name in unique_bands {
             let mw_ext = extinction_in_band(instance.mw_extinction_av, band_name);
-            let host_ext = extinction_in_band(instance.host_extinction_av, band_name);
+            let host_ext =
+                host_extinction_in_band(instance.host_extinction_av, band_name, instance.z);
             let color_offset = self.color_offsets.get(band_name).copied().unwrap_or(0.0);
 
             let mags: Vec<f64> = norm_flux
@@ -734,6 +895,25 @@ impl LightcurveModel for ParametricModel {
 
     fn max_phase_days_for_type(&self, transient_type: TransientType) -> f64 {
         self.resolved_max_phase_for_type(transient_type)
+    }
+
+    fn peak_abs_mag_bound(&self, instance: &TransientInstance) -> f64 {
+        let model = self
+            .model_override
+            .unwrap_or_else(|| default_model_for_type(instance.transient_type));
+        let k_corr = k_correction_bolometric(instance.z.max(0.0));
+        if model == SviModelName::MetzgerKN {
+            // MetzgerKN computes physical blackbody luminosity independent of instance.peak_abs_mag;
+            // apply Rayleigh-Jeans (-7.5 log10(1 + z)) ceiling for hot early blue kilonova emission.
+            -19.0 - 7.5 * (1.0 + instance.z.max(0.0)).log10()
+        } else {
+            let min_color = self
+                .color_offsets
+                .values()
+                .copied()
+                .fold(0.0_f64, f64::min);
+            instance.peak_abs_mag + k_corr + min_color - 0.35
+        }
     }
 }
 
@@ -771,13 +951,15 @@ impl ParametricModel {
         let d_l_cm = instance.d_l * MPC_CM;
 
         let mag_map = lightcurve_fitting::metzger_kn_mags(params, rest_times, &band_freqs, d_l_cm);
+        let k_corr = k_correction_bolometric(instance.z);
 
-        // Apply extinction to the raw AB mags for unique bands
+        // Apply cosmological bandwidth compression (1 + z) and extinction to raw AB mags
         let mut apparent_mags = HashMap::with_capacity(unique_bands.len());
         for band_name in &unique_bands {
             if let Some(raw_mags) = mag_map.get(band_name) {
                 let mw_ext = extinction_in_band(instance.mw_extinction_av, band_name);
-                let host_ext = extinction_in_band(instance.host_extinction_av, band_name);
+                let host_ext =
+                    host_extinction_in_band(instance.host_extinction_av, band_name, instance.z);
                 let mags: Vec<f64> = raw_mags
                     .iter()
                     .zip(rest_times.iter())
@@ -785,7 +967,7 @@ impl ParametricModel {
                         if t_rest < 0.0 || t_rest > max_phase || m >= 90.0 {
                             99.0
                         } else {
-                            m + mw_ext + host_ext
+                            m + k_corr + mw_ext + host_ext
                         }
                     })
                     .collect();
@@ -1099,7 +1281,7 @@ mod bazin_tests {
         let mu = 5.0 * (inst.d_l * 1e6 / 10.0).log10();
         let expected = inst.peak_abs_mag + mu + k_correction_bolometric(inst.z)
             + extinction_in_band(inst.mw_extinction_av, "r")
-            + extinction_in_band(inst.host_extinction_av, "r");
+            + host_extinction_in_band(inst.host_extinction_av, "r", inst.z);
         (rest, ev.apparent_mags["r"].clone(), expected)
     }
 
@@ -1644,17 +1826,76 @@ mod other_parametric_tests {
         assert_eq!(parse_svi_model_name("MetzgerKN"), Some(SviModelName::MetzgerKN));
         assert_eq!(parse_svi_model_name("unknown_model"), None);
 
-        // Very narrow t_b = 0.02 d afterglow inside 100 d window must still peak-normalize cleanly
+        // Very narrow t_b = 0.02 d afterglow inside 100 d window must peak on its physical ~0.02 d
+        // timescale (not stretched to ~6 d by an unscaled 1-day softplus) and stay finite at t = 100 d
         let model = ParametricModel::new().with_model(SviModelName::Afterglow);
         let mut p_narrow = HashMap::new();
         p_narrow.insert("t_b".into(), 0.02);
         p_narrow.insert("alpha1".into(), -0.8);
         p_narrow.insert("alpha2".into(), 1.8);
         let inst = clean_instance(TransientType::Afterglow, -23.0, p_narrow);
-        let (_, m) = eval_rest_r(&model, &inst, 0.005);
-        let m_pk = m.iter().copied().fold(f64::INFINITY, f64::min);
+        let (t_n, m) = eval_rest_r(&model, &inst, 0.001);
+        let (k_n, m_pk) = m
+            .iter()
+            .enumerate()
+            .fold((0, f64::INFINITY), |a, (i, &v)| if v < a.1 { (i, v) } else { a });
         assert!((m_pk - (-23.0)).abs() < 0.01, "Narrow afterglow peak {m_pk} vs -23.0");
         assert!(m[0] - m_pk >= 4.8, "Narrow afterglow onset delta {} < 4.8", m[0] - m_pk);
+        assert!(
+            t_n[k_n] > 0.005 && t_n[k_n] < 0.10,
+            "t_b=0.02 d afterglow should peak near ~0.02 d, got {:.4} d",
+            t_n[k_n]
+        );
+        assert!(m.last().unwrap().is_finite(), "Late-time afterglow overflowed at 100 d");
+
+        // Narrow Gaussian-cutoff ShockCooling at t0 = 6.0 d inside max_phase = 10.0 d (where uniform
+        // 256-step grid spacing h = 0.039 d previously stepped across tau_tr = 0.04 d)
+        let model_sc_narrow = ParametricModel::new()
+            .with_model(SviModelName::ShockCooling)
+            .with_max_phase(10.0);
+        let mut p_sc = HashMap::new();
+        p_sc.insert("t0".into(), 6.0);
+        p_sc.insert("n".into(), 0.5);
+        p_sc.insert("tau_tr".into(), 0.04);
+        let inst_sc = clean_instance(TransientType::SupernovaIIb, -17.5, p_sc);
+        let (_, m_sc) = eval_rest_r(&model_sc_narrow, &inst_sc, 0.002);
+        let m_sc_pk = m_sc.iter().copied().fold(f64::INFINITY, f64::min);
+        assert!(
+            (m_sc_pk - (-17.5)).abs() < 0.01,
+            "Narrow offset ShockCooling peak {m_sc_pk} vs -17.5"
+        );
+
+        // MetzgerKN cosmological (1 + z) bandwidth compression check: at fixed d_L and fixed
+        // rest-frame frequency (g at z = 0 vs r at 1 + z = lambda_r / lambda_g = 6231 / 4770),
+        // observed F_nu carries (1 + z), brightening apparent AB mag by -2.5 log10(1 + z).
+        let z_bw = 6231.0 / 4770.0 - 1.0;
+        let mut kn_p = HashMap::new();
+        kn_p.insert("mej".into(), 0.03);
+        kn_p.insert("vej".into(), 0.2);
+        kn_p.insert("kappa".into(), 1.0);
+        let mut kn_z0 = clean_instance(TransientType::Kilonova, -16.0, kn_p.clone());
+        kn_z0.d_l = 100.0;
+        kn_z0.z = 0.0;
+        let mut kn_zz = clean_instance(TransientType::Kilonova, -16.0, kn_p);
+        kn_zz.d_l = 100.0;
+        kn_zz.z = z_bw;
+        let kn_model = ParametricModel::new().with_model(SviModelName::MetzgerKN);
+        let ev0 = kn_model
+            .evaluate(&kn_z0, &[kn_z0.t_exp + 1.0], &[Band::new("g")])
+            .unwrap();
+        let evz = kn_model
+            .evaluate(
+                &kn_zz,
+                &[kn_zz.t_exp + 1.0 * (1.0 + z_bw)],
+                &[Band::new("r")],
+            )
+            .unwrap();
+        let dm = evz.apparent_mags["r"][0] - ev0.apparent_mags["g"][0];
+        let expected_dm = -2.5 * (1.0 + z_bw).log10();
+        assert!(
+            (dm - expected_dm).abs() < 1e-6,
+            "MetzgerKN (1+z) bandwidth factor mismatch: got {dm:.6}, expected {expected_dm:.6}"
+        );
     }
 }
 

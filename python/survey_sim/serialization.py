@@ -30,6 +30,7 @@ def _truncate_payload(obj: Any, time_decimals: int = 3, mag_decimals: int = 3, p
             ## skip rate_summaries
             if k == "rate_summaries":
                 truncated_dict[k] = v
+                continue
             # Apply decimal places to time-related floats or lists
             if 'time' in k or 't_exp' in k:
                 if isinstance(v, float):
@@ -185,7 +186,7 @@ def _serialize_detected_source(source):
     non_detections = _get_source_data(source, "non_detections")
     times, mags, errs, bands = photometry
     nd_times, nd_depths, nd_bands = non_detections
-    return _serialize_dict_floats({
+    payload = {
         "z": source.z,
         "peak_abs_mag": source.peak_abs_mag,
         "t_exp": source.t_exp,
@@ -198,7 +199,17 @@ def _serialize_detected_source(source):
         "non_detections_times": list(nd_times),
         "non_detections_depths": list(nd_depths),
         "non_detections_bands": list(nd_bands),
-    })
+    }
+    for opt_field in ("ra", "dec", "mw_extinction_av", "host_extinction_av"):
+        if hasattr(source, opt_field):
+            val = getattr(source, opt_field)
+            if val is not None:
+                payload[opt_field] = val
+    if hasattr(source, "model_mags"):
+        mm = _get_source_data(source, "model_mags")
+        if mm is not None:
+            payload["photometry_model_mags"] = list(mm)
+    return _serialize_dict_floats(payload)
 
 
 def _serialize_simulation_result(result):
@@ -583,7 +594,8 @@ class _MockDetectedSource:
         self.n_non_detections = len(data["non_detections_times"])
         self._photometry = (data["photometry_times"], data["photometry_mags"], data["photometry_errs"], data["photometry_bands"])
         self._non_detections = (data["non_detections_times"], data["non_detections_depths"], data["non_detections_bands"])
-        for k in ["z", "peak_abs_mag", "t_exp", "transient_type", "true_params"]:
+        self.model_mags = list(data.get("photometry_model_mags", data["photometry_mags"]))
+        for k in ["z", "ra", "dec", "mw_extinction_av", "host_extinction_av", "peak_abs_mag", "t_exp", "transient_type", "true_params"]:
             if k in data: setattr(self, k, data[k])
             
     def photometry(self): return self._photometry

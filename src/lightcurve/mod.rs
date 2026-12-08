@@ -76,6 +76,32 @@ pub trait LightcurveModel: Send + Sync {
             .unwrap_or_else(|| self.max_phase_days_for_type(instance.transient_type))
     }
 
+    /// Conservative brightest (most negative) rest-frame + K-corrected absolute magnitude bound
+    /// `M_min(instance)` such that `m_app(t) >= M_min(instance) + mu(d_L)` at zero dust extinction.
+    ///
+    /// Used by the pre-evaluation detectability gate to guarantee zero false negatives across
+    /// both peak-normalized parametric templates and physics-driven models (`Fiesta*`, `MetzgerKN`,
+    /// `BlastwaveModel`) whose brightness does not depend on `instance.peak_abs_mag`.
+    fn peak_abs_mag_bound(&self, instance: &TransientInstance) -> f64 {
+        let ceiling = match instance.transient_type {
+            TransientType::Kilonova => -19.0,
+            TransientType::SupernovaIa => -22.5,
+            TransientType::SupernovaII
+            | TransientType::SupernovaIbc
+            | TransientType::SupernovaIIb
+            | TransientType::SupernovaIax => -22.5,
+            TransientType::Tde => -24.5,
+            TransientType::Fbot => -23.5,
+            TransientType::Afterglow => -38.0,
+            TransientType::ShockedCocoon => -22.5,
+            TransientType::CsmInteraction => -24.0,
+            TransientType::Custom => -25.0,
+        };
+        // Rayleigh-Jeans thermal / steep blue SED K-correction ceiling (F_nu ~ nu^2 => K(z) = -7.5 log10(1 + z)),
+        // strictly <= bolometric -2.5 log10(1 + z) for all z >= 0 so hot high-z blackbodies are never pruned.
+        ceiling - 7.5 * (1.0 + instance.z.max(0.0)).log10()
+    }
+
     /// Evaluate multiple transients in a single batch call.
     ///
     /// Default implementation falls back to sequential `evaluate()` calls.

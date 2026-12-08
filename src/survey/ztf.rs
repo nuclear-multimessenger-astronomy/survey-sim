@@ -1,6 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufReader, BufWriter, Read as IoRead, Write as IoWrite};
 use std::path::Path;
+use std::sync::OnceLock;
+use std::time::UNIX_EPOCH;
 
 use hdf5::H5Type;
 use rayon::prelude::*;
@@ -9,6 +11,69 @@ use crate::instrument::InstrumentConfig;
 use crate::types::{Band, SkyCoord};
 
 use super::{Result, SurveyLoader, SurveyObservation};
+
+/// Official ZTF primary + secondary survey grid centers bundled in `ZTF_Fields.txt` (`760bb94`).
+static ZTF_FIELD_CENTERS: OnceLock<HashMap<i16, (f64, f64)>> = OnceLock::new();
+
+fn ztf_field_centers() -> &'static HashMap<i16, (f64, f64)> {
+    ZTF_FIELD_CENTERS.get_or_init(|| {
+        let raw = include_str!("../../python/survey_sim/data/ZTF_Fields.txt");
+        let mut map = HashMap::with_capacity(1800);
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('%') {
+                continue;
+            }
+            let mut parts = trimmed.split_whitespace();
+            let (Some(id_s), Some(ra_s), Some(dec_s)) = (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            if let (Ok(id), Ok(ra), Ok(dec)) =
+                (id_s.parse::<i16>(), ra_s.parse::<f64>(), dec_s.parse::<f64>())
+            {
+                map.insert(id, (ra, dec));
+            }
+        }
+        map
+    })
+}
+
+/// Look up the official ZTF camera bore-sight `(ra_deg, dec_deg)` for `field_id`, if present.
+pub fn ztf_field_center(field_id: i16) -> Option<(f64, f64)> {
+    ztf_field_centers().get(&field_id).copied()
+}
+
+/// Circular vector-mean right ascension in `[0, 360)` degrees, avoiding the `180 deg` arithmetic
+/// median error when quadrants straddle the `RA = 0 / 360 deg` meridian.
+pub fn circular_mean_ra_deg(ras_deg: &[f64]) -> f64 {
+    if ras_deg.is_empty() {
+        return 0.0;
+    }
+    let (mut sum_sin, mut sum_cos) = (0.0_f64, 0.0_f64);
+    for &ra in ras_deg {
+        let (s, c) = ra.to_radians().sin_cos();
+        sum_sin += s;
+        sum_cos += c;
+    }
+    if sum_sin.abs() < 1e-12 && sum_cos.abs() < 1e-12 {
+        return ras_deg[0].rem_euclid(360.0);
+    }
+    sum_sin.atan2(sum_cos).to_degrees().rem_euclid(360.0)
+}
+
+fn median_f64(vals: &mut [f64]) -> f64 {
+    if vals.is_empty() {
+        return 0.0;
+    }
+    vals.sort_unstable_by(|a, b| a.total_cmp(b));
+    let n = vals.len();
+    if n % 2 == 0 {
+        0.5 * (vals[n / 2 - 1] + vals[n / 2])
+    } else {
+        vals[n / 2]
+    }
+}
 
 /// Loads ZTF observations from a CSV observation log.
 ///
@@ -95,52 +160,74 @@ struct ZtfCcdObs {
 }
 
 /// Loads ZTF observations from IRSA HDF5 files (one or more per-year files).
-/// Aggregates CCD-level rows to per-exposure observations using median statistics.
+/// Aggregates quadrant-level rows deterministically into per-exposure observations plus
+/// per-quadrant `[f32; 64]` limiting magnitudes.
 pub struct ZtfHdf5Loader {
     h5_paths: Vec<String>,
+    program_ids: Option<Vec<i8>>,
 }
 
 impl ZtfHdf5Loader {
     pub fn new(paths: &[&str]) -> Self {
         Self {
             h5_paths: paths.iter().map(|s| s.to_string()).collect(),
+            program_ids: None,
         }
     }
 
-    /// Aggregate CCD-level rows into per-exposure `SurveyObservation`s.
-    fn aggregate(rows: Vec<ZtfCcdObs>) -> Vec<SurveyObservation> {
-        // Group by expid.
-        let mut groups: HashMap<i32, Vec<ZtfCcdObs>> = HashMap::new();
+    pub fn with_program_ids(mut self, program_ids: Vec<i8>) -> Self {
+        self.program_ids = Some(program_ids);
+        self
+    }
+
+    /// Aggregate CCD-level rows into deterministic per-exposure `SurveyObservation`s and
+    /// per-quadrant `[f32; 64]` depths.
+    fn aggregate(
+        rows: Vec<ZtfCcdObs>,
+        program_ids: Option<&[i8]>,
+    ) -> (Vec<SurveyObservation>, Vec<[f32; 64]>) {
+        let mut groups: BTreeMap<i32, Vec<ZtfCcdObs>> = BTreeMap::new();
         for row in rows {
+            if let Some(allowed) = program_ids {
+                if !allowed.contains(&row.programid) {
+                    continue;
+                }
+            }
+            if !(row.maglimit.is_finite() && row.maglimit > 0.0) {
+                continue;
+            }
             groups.entry(row.expid).or_default().push(row);
         }
 
         let mut observations = Vec::with_capacity(groups.len());
+        let mut quadrants = Vec::with_capacity(groups.len());
+
         for (expid, ccds) in groups {
             let first = &ccds[0];
             let obsjd = first.obsjd;
             let fid = first.fid;
             let exptime = first.exptime;
 
-            // Median helper: sort and pick middle value.
-            let median_f64 = |vals: &mut Vec<f64>| -> f64 {
-                vals.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
-                let n = vals.len();
-                if n % 2 == 0 {
-                    (vals[n / 2 - 1] + vals[n / 2]) / 2.0
-                } else {
-                    vals[n / 2]
-                }
+            let (ra, dec) = if let Some(center) = ztf_field_center(first.field) {
+                center
+            } else {
+                let ras: Vec<f64> = ccds.iter().map(|c| c.ra).collect();
+                let mut decs: Vec<f64> = ccds.iter().map(|c| c.dec).collect();
+                (circular_mean_ra_deg(&ras), median_f64(&mut decs))
             };
 
-            let mut ras: Vec<f64> = ccds.iter().map(|c| c.ra).collect();
-            let mut decs: Vec<f64> = ccds.iter().map(|c| c.dec).collect();
+            let mut q_depths = [0.0_f32; 64];
+            for c in &ccds {
+                if (0..64).contains(&c.rcid) && c.maglimit.is_finite() && c.maglimit > 0.0 {
+                    let idx = c.rcid as usize;
+                    q_depths[idx] = q_depths[idx].max(c.maglimit);
+                }
+            }
+
             let mut maglimits: Vec<f64> = ccds.iter().map(|c| c.maglimit as f64).collect();
             let mut seeings: Vec<f64> = ccds.iter().map(|c| c.seeing as f64).collect();
             let mut airmasses: Vec<f64> = ccds.iter().map(|c| c.airmass as f64).collect();
 
-            let ra = median_f64(&mut ras);
-            let dec = median_f64(&mut decs);
             let maglimit = median_f64(&mut maglimits);
             let seeing = median_f64(&mut seeings);
             let airmass = median_f64(&mut airmasses);
@@ -164,18 +251,16 @@ impl ZtfHdf5Loader {
                 seeing_fwhm: seeing,
                 exposure_time: exptime as f64,
                 airmass,
-                sky_brightness: 0.0, // not available in HDF5 metadata
+                sky_brightness: 0.0,
                 night,
             });
+            quadrants.push(q_depths);
         }
 
-        observations
+        (observations, quadrants)
     }
-}
 
-impl SurveyLoader for ZtfHdf5Loader {
-    fn load(&self) -> Result<Vec<SurveyObservation>> {
-        // Read HDF5 files in parallel with rayon.
+    pub fn load_with_quadrants(&self) -> Result<(Vec<SurveyObservation>, Vec<[f32; 64]>)> {
         let file_results: Vec<std::result::Result<Vec<ZtfCcdObs>, String>> = self
             .h5_paths
             .par_iter()
@@ -195,14 +280,21 @@ impl SurveyLoader for ZtfHdf5Loader {
             }
         }
 
-        let observations = Self::aggregate(all_rows);
+        let (observations, quadrants) =
+            Self::aggregate(all_rows, self.program_ids.as_deref());
         log::info!(
             "Aggregated to {} unique exposures from {} HDF5 file(s)",
             observations.len(),
             self.h5_paths.len()
         );
 
-        Ok(observations)
+        Ok((observations, quadrants))
+    }
+}
+
+impl SurveyLoader for ZtfHdf5Loader {
+    fn load(&self) -> Result<Vec<SurveyObservation>> {
+        self.load_with_quadrants().map(|(obs, _)| obs)
     }
 
     fn bands(&self) -> Vec<Band> {
@@ -222,63 +314,121 @@ impl SurveyLoader for ZtfHdf5Loader {
 // ZTF Boom HDF5 loader (monthly per-CCD files from ztf_boom pipeline)
 // ---------------------------------------------------------------------------
 
+const BOOM_CACHE_MAGIC: &[u8; 8] = b"ZTFB0002";
+
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+    hash
+}
+
 /// Raw CCD-level row matching the boom HDF5 compound dtype.
 #[derive(H5Type, Clone, Debug)]
 #[repr(C)]
-struct ZtfBoomObs {
-    obsjd: f64,
-    field: i16,
-    rcid: i8,
-    ra: f64,
-    dec: f64,
-    nalertpackets: i16,
-    programid: i8,
-    expid: i32,
-    fid: i8,
-    scimaglim: f32,
-    diffmaglim: f32,
-    sciinpseeing: f32,
-    difffwhm: f32,
-    exptime: i16,
+pub(crate) struct ZtfBoomObs {
+    pub obsjd: f64,
+    pub field: i16,
+    pub rcid: i8,
+    pub ra: f64,
+    pub dec: f64,
+    pub nalertpackets: i16,
+    pub programid: i8,
+    pub expid: i32,
+    pub fid: i8,
+    pub scimaglim: f32,
+    pub diffmaglim: f32,
+    pub sciinpseeing: f32,
+    pub difffwhm: f32,
+    pub exptime: i16,
 }
 
 /// Loads ZTF observations from boom-pipeline monthly HDF5 files.
-/// Aggregates CCD-level rows to per-exposure observations using median statistics.
+/// Resolves official field centers from `ZTF_Fields.txt`, filters optional `program_ids`,
+/// orders exposures deterministically, and retains compact `[f32; 64]` quadrant depths.
 pub struct ZtfBoomLoader {
     h5_paths: Vec<String>,
+    program_ids: Option<Vec<i8>>,
 }
 
 impl ZtfBoomLoader {
     pub fn new(paths: &[&str]) -> Self {
         Self {
             h5_paths: paths.iter().map(|s| s.to_string()).collect(),
+            program_ids: None,
         }
     }
 
-    /// Derive a cache file path from the input HDF5 paths.
-    /// Cache is stored next to the first HDF5 file with a hash of all paths.
-    fn cache_path(h5_paths: &[String]) -> Option<String> {
-        if h5_paths.is_empty() {
+    /// Filter exposures/quadrants to the specified ZTF `programid` values
+    /// (e.g. `vec![1, 2]` for public MSIP + partnership per ZTFReST Andreoni et al. 2021,
+    /// or `vec![1]` for public archive only per Masci et al. 2019).
+    pub fn with_program_ids(mut self, mut program_ids: Vec<i8>) -> Self {
+        program_ids.sort_unstable();
+        program_ids.dedup();
+        self.program_ids = Some(program_ids);
+        self
+    }
+
+    /// Derive a collision-resistant cache file path incorporating canonical paths, byte sizes,
+    /// modification timestamps, and `program_ids` filter settings.
+    pub fn cache_path(&self) -> Option<String> {
+        if self.h5_paths.is_empty() {
             return None;
         }
-        let parent = Path::new(&h5_paths[0]).parent()?;
-        // Simple hash: number of files + first and last path.
-        let key = format!(
-            "boom_cache_n{}_{}.bin",
-            h5_paths.len(),
-            // Use a simple checksum of path lengths to detect changes.
-            h5_paths.iter().map(|p| p.len()).sum::<usize>()
-        );
+        let parent = Path::new(&self.h5_paths[0]).parent()?;
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        hash = fnv1a_update(hash, BOOM_CACHE_MAGIC);
+
+        match self.program_ids {
+            None => {
+                hash = fnv1a_update(hash, &[0xFF]);
+            }
+            Some(ref ids) => {
+                let mut sorted = ids.clone();
+                sorted.sort_unstable();
+                sorted.dedup();
+                hash = fnv1a_update(hash, &(sorted.len() as u64).to_le_bytes());
+                for &pid in &sorted {
+                    hash = fnv1a_update(hash, &[pid as u8]);
+                }
+            }
+        }
+
+        hash = fnv1a_update(hash, &(self.h5_paths.len() as u64).to_le_bytes());
+        for p_str in &self.h5_paths {
+            let p = Path::new(p_str);
+            let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            let canon_bytes = canon.to_string_lossy();
+            hash = fnv1a_update(hash, &(canon_bytes.len() as u64).to_le_bytes());
+            hash = fnv1a_update(hash, canon_bytes.as_bytes());
+            if let Ok(meta) = std::fs::metadata(p) {
+                hash = fnv1a_update(hash, &meta.len().to_le_bytes());
+                if let Ok(mtime) = meta.modified() {
+                    if let Ok(dur) = mtime.duration_since(UNIX_EPOCH) {
+                        hash = fnv1a_update(hash, &dur.as_secs().to_le_bytes());
+                        hash = fnv1a_update(hash, &dur.subsec_nanos().to_le_bytes());
+                    }
+                }
+            }
+        }
+
+        let key = format!("boom_cache_v2_n{}_{:016x}.bin", self.h5_paths.len(), hash);
         Some(parent.join(key).to_string_lossy().to_string())
     }
 
-    /// Save aggregated observations to a binary cache file.
-    fn save_cache(path: &str, obs: &[SurveyObservation]) -> std::io::Result<()> {
+    /// Save aggregated observations and per-quadrant `[f32; 64]` depths to a v2 binary cache file.
+    fn save_cache(
+        path: &str,
+        obs: &[SurveyObservation],
+        quadrants: &[[f32; 64]],
+    ) -> std::io::Result<()> {
         let file = std::fs::File::create(path)?;
         let mut w = BufWriter::new(file);
+        w.write_all(BOOM_CACHE_MAGIC)?;
         let n = obs.len() as u64;
         w.write_all(&n.to_le_bytes())?;
-        for o in obs {
+        for (o, q) in obs.iter().zip(quadrants.iter()) {
             w.write_all(&o.obs_id.to_le_bytes())?;
             w.write_all(&o.coord.ra.to_le_bytes())?;
             w.write_all(&o.coord.dec.to_le_bytes())?;
@@ -293,18 +443,32 @@ impl ZtfBoomLoader {
             w.write_all(&o.airmass.to_le_bytes())?;
             w.write_all(&o.sky_brightness.to_le_bytes())?;
             w.write_all(&o.night.to_le_bytes())?;
+            for &d in q {
+                w.write_all(&d.to_le_bytes())?;
+            }
         }
+        w.flush()?;
         Ok(())
     }
 
-    /// Load aggregated observations from a binary cache file.
-    fn load_cache(path: &str) -> std::io::Result<Vec<SurveyObservation>> {
+    /// Load aggregated observations and per-quadrant `[f32; 64]` depths from a v2 binary cache file.
+    fn load_cache(path: &str) -> std::io::Result<(Vec<SurveyObservation>, Vec<[f32; 64]>)> {
         let file = std::fs::File::open(path)?;
         let mut r = BufReader::new(file);
+        let mut magic = [0u8; 8];
+        r.read_exact(&mut magic)?;
+        if &magic != BOOM_CACHE_MAGIC {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "stale ZTF boom cache header",
+            ));
+        }
         let mut buf8 = [0u8; 8];
+        let mut buf4 = [0u8; 4];
         r.read_exact(&mut buf8)?;
         let n = u64::from_le_bytes(buf8) as usize;
         let mut obs = Vec::with_capacity(n);
+        let mut quadrants = Vec::with_capacity(n);
         for _ in 0..n {
             r.read_exact(&mut buf8)?;
             let obs_id = u64::from_le_bytes(buf8);
@@ -332,6 +496,11 @@ impl ZtfBoomLoader {
             let sky_brightness = f64::from_le_bytes(buf8);
             r.read_exact(&mut buf8)?;
             let night = i64::from_le_bytes(buf8);
+            let mut q = [0.0_f32; 64];
+            for slot in &mut q {
+                r.read_exact(&mut buf4)?;
+                *slot = f32::from_le_bytes(buf4);
+            }
             obs.push(SurveyObservation {
                 obs_id,
                 coord: SkyCoord::new(ra, dec),
@@ -344,45 +513,62 @@ impl ZtfBoomLoader {
                 sky_brightness,
                 night,
             });
+            quadrants.push(q);
         }
-        Ok(obs)
+        Ok((obs, quadrants))
     }
 
-    fn aggregate(rows: Vec<ZtfBoomObs>) -> Vec<SurveyObservation> {
-        // Group by (field, obsjd, fid) since expid is not populated in boom files.
-        let mut groups: HashMap<(i16, i64, i8), Vec<ZtfBoomObs>> = HashMap::new();
+    pub(crate) fn aggregate(
+        rows: Vec<ZtfBoomObs>,
+        program_ids: Option<&[i8]>,
+    ) -> (Vec<SurveyObservation>, Vec<[f32; 64]>) {
+        // Group deterministically in chronological (obsjd_sec, field, fid) order.
+        let mut groups: BTreeMap<(i64, i16, i8), Vec<ZtfBoomObs>> = BTreeMap::new();
         for row in rows {
-            // Quantize obsjd to avoid floating-point grouping issues.
-            // ZTF exposures are 30s apart minimum, so rounding to nearest second is safe.
+            if let Some(allowed) = program_ids {
+                if !allowed.contains(&row.programid) {
+                    continue;
+                }
+            }
+            if !(row.diffmaglim.is_finite() && row.diffmaglim > 0.0) {
+                continue;
+            }
             let obsjd_key = (row.obsjd * 86400.0).round() as i64;
-            groups.entry((row.field, obsjd_key, row.fid)).or_default().push(row);
+            groups
+                .entry((obsjd_key, row.field, row.fid))
+                .or_default()
+                .push(row);
         }
 
-        let mut obs_id_counter = 0u64;
         let mut observations = Vec::with_capacity(groups.len());
-        for (_key, ccds) in groups {
+        let mut quadrants = Vec::with_capacity(groups.len());
+
+        for (obs_id_counter, ((_obsjd_key, field, fid), ccds)) in
+            (0_u64..).zip(groups.into_iter())
+        {
             let first = &ccds[0];
             let obsjd = first.obsjd;
-            let fid = first.fid;
             let exptime = first.exptime;
 
-            let median_f64 = |vals: &mut Vec<f64>| -> f64 {
-                vals.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
-                let n = vals.len();
-                if n % 2 == 0 {
-                    (vals[n / 2 - 1] + vals[n / 2]) / 2.0
-                } else {
-                    vals[n / 2]
-                }
+            let (ra, dec) = if let Some(center) = ztf_field_center(field) {
+                center
+            } else {
+                let ras: Vec<f64> = ccds.iter().map(|c| c.ra).collect();
+                let mut decs: Vec<f64> = ccds.iter().map(|c| c.dec).collect();
+                (circular_mean_ra_deg(&ras), median_f64(&mut decs))
             };
 
-            let mut ras: Vec<f64> = ccds.iter().map(|c| c.ra).collect();
-            let mut decs: Vec<f64> = ccds.iter().map(|c| c.dec).collect();
+            let mut q_depths = [0.0_f32; 64];
+            for c in &ccds {
+                if (0..64).contains(&c.rcid) && c.diffmaglim.is_finite() && c.diffmaglim > 0.0 {
+                    let idx = c.rcid as usize;
+                    q_depths[idx] = q_depths[idx].max(c.diffmaglim);
+                }
+            }
+
             let mut diffmaglims: Vec<f64> = ccds.iter().map(|c| c.diffmaglim as f64).collect();
             let mut seeings: Vec<f64> = ccds.iter().map(|c| c.sciinpseeing as f64).collect();
 
-            let ra = median_f64(&mut ras);
-            let dec = median_f64(&mut decs);
             let maglimit = median_f64(&mut diffmaglims);
             let seeing = median_f64(&mut seeings);
 
@@ -408,25 +594,22 @@ impl ZtfBoomLoader {
                 sky_brightness: 0.0,
                 night,
             });
-            obs_id_counter += 1;
+            quadrants.push(q_depths);
         }
 
-        observations
+        (observations, quadrants)
     }
-}
 
-impl SurveyLoader for ZtfBoomLoader {
-    fn load(&self) -> Result<Vec<SurveyObservation>> {
-        // Try loading from cache first.
-        let cache_path = Self::cache_path(&self.h5_paths);
+    /// Load aggregated exposures alongside their compact `[f32; 64]` per-quadrant `diffmaglim` table.
+    pub fn load_with_quadrants(&self) -> Result<(Vec<SurveyObservation>, Vec<[f32; 64]>)> {
+        let cache_path = self.cache_path();
         if let Some(ref cp) = cache_path {
-            if let Ok(obs) = Self::load_cache(cp) {
-                log::info!("Loaded {} observations from cache {}", obs.len(), cp);
-                return Ok(obs);
+            if let Ok(cached) = Self::load_cache(cp) {
+                log::info!("Loaded {} observations from cache {}", cached.0.len(), cp);
+                return Ok(cached);
             }
         }
 
-        // Read HDF5 files in parallel with rayon.
         let file_results: Vec<std::result::Result<Vec<ZtfBoomObs>, String>> = self
             .h5_paths
             .par_iter()
@@ -446,23 +629,29 @@ impl SurveyLoader for ZtfBoomLoader {
             }
         }
 
-        let observations = Self::aggregate(all_rows);
+        let (observations, quadrants) =
+            Self::aggregate(all_rows, self.program_ids.as_deref());
         log::info!(
             "Aggregated to {} unique exposures from {} boom HDF5 file(s)",
             observations.len(),
             self.h5_paths.len()
         );
 
-        // Save cache for next time.
         if let Some(ref cp) = cache_path {
-            if let Err(e) = Self::save_cache(cp, &observations) {
+            if let Err(e) = Self::save_cache(cp, &observations, &quadrants) {
                 log::warn!("Failed to save cache: {}", e);
             } else {
                 log::info!("Saved cache to {}", cp);
             }
         }
 
-        Ok(observations)
+        Ok((observations, quadrants))
+    }
+}
+
+impl SurveyLoader for ZtfBoomLoader {
+    fn load(&self) -> Result<Vec<SurveyObservation>> {
+        self.load_with_quadrants().map(|(obs, _)| obs)
     }
 
     fn bands(&self) -> Vec<Band> {
@@ -475,5 +664,154 @@ impl SurveyLoader for ZtfBoomLoader {
 
     fn instrument(&self) -> Option<InstrumentConfig> {
         Some(InstrumentConfig::ztf())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_boom_row(
+        obsjd: f64,
+        field: i16,
+        rcid: i8,
+        ra: f64,
+        dec: f64,
+        programid: i8,
+        fid: i8,
+        diffmaglim: f32,
+    ) -> ZtfBoomObs {
+        ZtfBoomObs {
+            obsjd,
+            field,
+            rcid,
+            ra,
+            dec,
+            nalertpackets: 3,
+            programid,
+            expid: 0,
+            fid,
+            scimaglim: diffmaglim + 0.3,
+            diffmaglim,
+            sciinpseeing: 2.0,
+            difffwhm: 2.1,
+            exptime: 30,
+        }
+    }
+
+    #[test]
+    fn test_ztf_fields_table_and_circular_ra_wraparound() {
+        assert_eq!(ztf_field_centers().len(), 1778);
+        let (ra1, dec1) = ztf_field_center(1).expect("field 1 present");
+        assert!((ra1 - 0.0).abs() < 1e-5 && (dec1 - (-89.05)).abs() < 1e-5);
+        let (ra255, dec255) = ztf_field_center(255).expect("field 255 present");
+        assert!((ra255 - 75.09111).abs() < 1e-5 && (dec255 - (-24.25)).abs() < 1e-5);
+
+        // Quadrants straddling RA = 0 / 360 deg must average near 0 deg, not 180 deg.
+        let mean_ra = circular_mean_ra_deg(&[358.5, 359.5, 0.5, 1.5]);
+        assert!(
+            mean_ra < 1e-6 || (360.0 - mean_ra) < 1e-6,
+            "Circular RA mean across 0/360 wrap gave {mean_ra}"
+        );
+    }
+
+    #[test]
+    fn test_boom_aggregate_program_ids_quadrants_and_deterministic_btreemap() {
+        // Exposure A (later JD, field 255, single off-center quadrant rcid=0, program 1)
+        // Exposure B (earlier JD, custom non-grid field 9999 straddling RA=0/360, program 2)
+        // Exposure C (Caltech private programid=3 -> excluded when program_ids=[1, 2])
+        let rows_order_1 = vec![
+            mk_boom_row(2_460_001.5, 255, 0, 78.40, -26.75, 1, 2, 20.8),
+            mk_boom_row(2_460_000.5, 9999, 10, 359.2, 5.0, 2, 1, 21.1),
+            mk_boom_row(2_460_000.5, 9999, 11, 0.8, 5.0, 2, 1, 20.5),
+            mk_boom_row(2_460_002.5, 255, 4, 76.40, -26.85, 3, 2, 20.9),
+        ];
+        let mut rows_order_2 = rows_order_1.clone();
+        rows_order_2.reverse();
+
+        let (obs1, q1) = ZtfBoomLoader::aggregate(rows_order_1, Some(&[1, 2]));
+        let (obs2, q2) = ZtfBoomLoader::aggregate(rows_order_2, Some(&[1, 2]));
+
+        assert_eq!(obs1.len(), 2, "programid=3 exposure must be filtered out");
+        assert_eq!(obs2.len(), 2);
+        for k in 0..2 {
+            assert_eq!(obs1[k].obs_id, k as u64);
+            assert_eq!(obs1[k].obs_id, obs2[k].obs_id);
+            assert!((obs1[k].mjd - obs2[k].mjd).abs() < 1e-12);
+            assert_eq!(q1[k], q2[k]);
+        }
+
+        // Exposure 0 is chronologically earlier (field 9999 fallback -> circular RA = 0.0 deg)
+        assert!(obs1[0].coord.ra < 1e-5 || (360.0 - obs1[0].coord.ra) < 1e-5);
+        assert!((q1[0][10] - 21.1).abs() < 1e-5 && (q1[0][11] - 20.5).abs() < 1e-5);
+        assert_eq!(q1[0][0], 0.0, "Unpopulated quadrant must remain 0.0");
+
+        // Exposure 1 uses official ZTF_Fields.txt center for field 255 (75.09111, -24.25),
+        // NOT the skewed single-quadrant alert coordinate (78.40, -26.75).
+        assert!((obs1[1].coord.ra - 75.09111).abs() < 1e-5);
+        assert!((obs1[1].coord.dec - (-24.25)).abs() < 1e-5);
+        assert!((q1[1][0] - 20.8).abs() < 1e-5 && q1[1][1] == 0.0);
+    }
+
+    #[test]
+    fn test_boom_cache_path_no_collision_and_v2_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("ztf_boom_cache_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let f_a = dir.join("ztf_202001.h5");
+        let f_b = dir.join("ztf_202002.h5");
+        // Same path string length! Different contents/sizes and program_ids must never collide.
+        std::fs::write(&f_a, b"alpha").unwrap();
+        std::fs::write(&f_b, b"bravo_longer_payload").unwrap();
+
+        let p_a = f_a.to_string_lossy().to_string();
+        let p_b = f_b.to_string_lossy().to_string();
+        assert_eq!(p_a.len(), p_b.len());
+
+        let l_a_all = ZtfBoomLoader::new(&[&p_a]);
+        let l_b_all = ZtfBoomLoader::new(&[&p_b]);
+        let l_a_p1 = ZtfBoomLoader::new(&[&p_a]).with_program_ids(vec![1]);
+        let l_a_p12 = ZtfBoomLoader::new(&[&p_a]).with_program_ids(vec![2, 1]);
+
+        let cp_a = l_a_all.cache_path().unwrap();
+        let cp_b = l_b_all.cache_path().unwrap();
+        let cp_p1 = l_a_p1.cache_path().unwrap();
+        let cp_p12 = l_a_p12.cache_path().unwrap();
+        let cp_p12_sorted = ZtfBoomLoader::new(&[&p_a])
+            .with_program_ids(vec![1, 2])
+            .cache_path()
+            .unwrap();
+
+        assert_ne!(cp_a, cp_b, "Same-length distinct files must not share cache path");
+        assert_ne!(cp_a, cp_p1, "Different program_ids filters must not share cache path");
+        assert_ne!(cp_p1, cp_p12);
+        assert_eq!(cp_p12, cp_p12_sorted, "program_ids order must normalize cleanly");
+
+        // Verify v2 binary cache roundtrip of observations + [f32; 64] quadrant table.
+        let cache_file = dir.join("roundtrip_v2.bin").to_string_lossy().to_string();
+        let mut q = [0.0_f32; 64];
+        q[7] = 20.65;
+        q[63] = 19.95;
+        let sample_obs = vec![SurveyObservation {
+            obs_id: 42,
+            coord: SkyCoord::new(123.45, -12.34),
+            mjd: 60123.456,
+            band: Band::new("g"),
+            five_sigma_depth: 20.65,
+            seeing_fwhm: 1.85,
+            exposure_time: 30.0,
+            airmass: 1.1,
+            sky_brightness: 0.0,
+            night: 60123,
+        }];
+        ZtfBoomLoader::save_cache(&cache_file, &sample_obs, &[q]).unwrap();
+        let (loaded_obs, loaded_q) = ZtfBoomLoader::load_cache(&cache_file).unwrap();
+        assert_eq!(loaded_obs.len(), 1);
+        assert_eq!(loaded_obs[0].obs_id, 42);
+        assert_eq!(loaded_obs[0].band.0, "g");
+        assert_eq!(loaded_q[0][7], 20.65);
+        assert_eq!(loaded_q[0][63], 19.95);
+        assert_eq!(loaded_q[0][0], 0.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

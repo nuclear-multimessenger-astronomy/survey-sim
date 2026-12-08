@@ -60,6 +60,16 @@ pub fn recover_rate(
     // Multiply by T to get VT in Gpc^3 yr.
     let rate_per_unit = compute_rate(efficiency_vs_z, 1.0, survey_omega_sr, cosmo);
     let effective_vt = rate_per_unit * survey_duration_years;
+    recover_rate_from_vt(effective_vt, n_expected_detections, input_rate)
+}
+
+/// Recover the volumetric rate and Poisson confidence intervals directly from an exact
+/// effective volume-time `<VT>` (Gpc^3 yr) and expected detection count.
+pub fn recover_rate_from_vt(
+    effective_vt: f64,
+    n_expected_detections: f64,
+    input_rate: f64,
+) -> RateRecovery {
 
     let recovered_rate = if effective_vt > 0.0 {
         n_expected_detections / effective_vt

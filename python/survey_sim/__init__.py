@@ -11,12 +11,14 @@ from survey_sim.survey_sim import (
     FixedBu2026KilonovaPopulation,
     SupernovaIaPopulation,
     SupernovaIIPopulation,
+    SupernovaIbcPopulation,
     SupernovaIIbPopulation,
     SupernovaIaxPopulation,
     CsmInteractionPopulation,
     ShockedCocoonPopulation,
     TdePopulation,
     FbotPopulation,
+    AfterglowPopulation,
     GrbPopulation,
     OnAxisGrbPopulation,
     OffAxisGrbPopulation,
@@ -92,7 +94,7 @@ def _ensure_observing_scenario(run):
     return str(p)
 
 
-def load_ztf_survey(start="201803", end="202603", nside=64):
+def load_ztf_survey(start="201803", end="202603", nside=64, program_ids=None):
     """Load ZTF boom-pipeline survey, auto-downloading from HF if needed.
 
     Parameters
@@ -103,16 +105,19 @@ def load_ztf_survey(start="201803", end="202603", nside=64):
         Last month (YYYYMM). Default: "202603".
     nside : int
         HEALPix NSIDE for spatial indexing. Default: 64.
+    program_ids : list[int] or None
+        Optional ZTF ``programid`` filter (e.g. ``[1, 2]`` for public + partnership
+        or ``[1]`` for public MSIP archive). Defaults to ``None`` (all programs).
 
     Returns
     -------
     SurveyStore
     """
     paths = _ensure_ztf_boom(start=start, end=end)
-    return SurveyStore.from_ztf_boom(paths, nside=nside)
+    return SurveyStore.from_ztf_boom(paths, nside=nside, program_ids=program_ids)
 
 
-def load_ztf_survey_local(data_dir, start="201803", end="202103", nside=64):
+def load_ztf_survey_local(data_dir, start="201803", end="202103", nside=64, program_ids=None):
     """Load ZTF boom-pipeline survey from a local directory of HDF5 files.
 
     Parameters
@@ -122,11 +127,12 @@ def load_ztf_survey_local(data_dir, start="201803", end="202103", nside=64):
     start : str
         First month (YYYYMM).
     end : str
-        Last month (YYYYMM, exclusive).
+        Last month (YYYYMM, inclusive).
     nside : int
         HEALPix NSIDE for spatial indexing.
+    program_ids : list[int] or None
+        Optional ZTF ``programid`` filter (e.g. ``[1, 2]`` or ``[1]``).
     """
-    import glob
     from pathlib import Path
     data_dir = Path(data_dir)
     all_files = sorted(data_dir.glob("ztf_*.h5"))
@@ -134,7 +140,7 @@ def load_ztf_survey_local(data_dir, start="201803", end="202103", nside=64):
              if start <= f.stem.split("_")[1] <= end]
     if not paths:
         raise FileNotFoundError(f"No ZTF HDF5 files in {data_dir} for range {start}-{end}")
-    return SurveyStore.from_ztf_boom(paths, nside=nside)
+    return SurveyStore.from_ztf_boom(paths, nside=nside, program_ids=program_ids)
 
 
 def load_gw_events(run="O5a"):
@@ -222,12 +228,14 @@ __all__ = [
     "FixedBu2026KilonovaPopulation",
     "SupernovaIaPopulation",
     "SupernovaIIPopulation",
+    "SupernovaIbcPopulation",
     "SupernovaIIbPopulation",
     "SupernovaIaxPopulation",
     "CsmInteractionPopulation",
     "ShockedCocoonPopulation",
     "TdePopulation",
     "FbotPopulation",
+    "AfterglowPopulation",
     "GrbPopulation",
     "OnAxisGrbPopulation",
     "OffAxisGrbPopulation",
