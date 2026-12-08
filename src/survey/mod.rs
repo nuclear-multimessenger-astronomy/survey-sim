@@ -272,6 +272,9 @@ impl SurveyStore {
         mjd_max: f64,
         radius_deg: f64,
     ) -> Vec<usize> {
+        if !radius_deg.is_finite() || radius_deg < 0.0 || mjd_max < mjd_min {
+            return Vec::new();
+        }
         let candidates = self
             .spatial_index
             .query_cone(coord.ra, coord.dec, radius_deg);

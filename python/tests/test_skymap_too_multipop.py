@@ -10,6 +10,7 @@ from survey_sim import (
     FixedBu2026KilonovaPopulation,
     FixedMetzgerKilonovaPopulation,
     GwEvent,
+    OnAxisGrbPopulation,
     SimulationPipeline,
     Skymap,
     SurveyStore,
@@ -286,3 +287,119 @@ def test_labeled_population_preserves_cosmic_rate_evolution():
     vt_evolved_unlabeled = res_unlabeled.rate_summaries[0].effective_vt_gpc3_yr
     assert vt_evolved_labeled == pytest.approx(vt_evolved_unlabeled, rel=1e-12)
     assert vt_evolved_labeled > vt_flat_labeled * 1.4
+
+
+def test_negative_distmu_skymap_place_instances_and_small_dmax_cdf():
+    """Steep negative-DISTMU skymap pixels sample distances without exp underflow and small-d_max CDF avoids cancellation."""
+    sm = Skymap.from_arrays(1, [1.0 / 12] * 12, distmu=[-2000.0] * 12, distsigma=[50.0] * 12)
+    cov = sm.coverage_2d([180.0], [0.0], 180.0, 90.0)
+    assert cov.coverage_3d(sm, d_max_mpc=20.0) == pytest.approx(1.0, abs=1e-4)
+
+    # Small d_max << sigma CDF check (previously suffered 53.8% cancellation error at d_max=0.001, mu=100, sigma=60)
+    sm_broad = Skymap.from_arrays(1, [1.0 / 12] * 12, distmu=[100.0] * 12, distsigma=[60.0] * 12)
+    cov_broad = sm_broad.coverage_2d([180.0], [0.0], 180.0, 90.0)
+    got_small = cov_broad.coverage_3d(sm_broad, d_max_mpc=0.001)
+    ref_small = _numeric_bayestar_cdf(0.001, 100.0, 60.0)
+    assert got_small == pytest.approx(ref_small, rel=1e-6)
+
+    mjds = np.array([60000.1, 60000.5], dtype=np.float64)
+    survey = SurveyStore.from_arrays(
+        mjds,
+        np.array([0.0, 0.0], dtype=np.float64),
+        np.array([0.0, 0.0], dtype=np.float64),
+        np.array([26.0, 26.0], dtype=np.float64),
+        ["r", "r"],
+        fov_radius_deg=180.0,
+    )
+    pop = FixedMetzgerKilonovaPopulation(0.03, 0.25, 0.5, rate=300.0, z_max=0.5)
+    det = DetectionCriteria(min_detections=2, min_bands=1, noiseless=True)
+    res = SimulationPipeline(
+        survey,
+        [pop],
+        {"Kilonova": _InspectingCallbackModel(apparent_mag=18.0)},
+        det,
+        n_transients=30,
+        skymap=sm,
+        trigger_mjd=60000.0,
+    ).run(include_undetected=True)
+    all_sources = list(res.sources()) + list(res.undetected_sources)
+    assert len(all_sources) == 30
+    assert res.n_detected >= 28
+    assert all(0.0 < s.z < 0.01 for s in all_sources)
+
+
+def test_label_collision_dedup_padding_validation_and_labeled_grb_catalog_padding(tmp_path):
+    """Explicit suffixed labels never collide/overwrite efficiency_grids, non-finite padding raises ValueError, and catalog GRBs support labels + padding."""
+    mjds = np.array([60000.0, 60001.0], dtype=np.float64)
+    survey = SurveyStore.from_arrays(
+        mjds,
+        np.array([0.0, 0.0], dtype=np.float64),
+        np.array([0.0, 0.0], dtype=np.float64),
+        np.array([24.0, 24.0], dtype=np.float64),
+        ["r", "r"],
+        fov_radius_deg=180.0,
+    )
+    pop = FixedMetzgerKilonovaPopulation(0.03, 0.25, 0.5, rate=50.0, z_max=0.05)
+    det = DetectionCriteria(min_detections=1, min_bands=1, noiseless=True)
+    model = _InspectingCallbackModel(apparent_mag=18.0, active_days=6.0)
+
+    # Non-finite pre_survey_padding_days must raise ValueError instead of producing NaN <VT>
+    with pytest.raises(ValueError, match="pre_survey_padding_days must be finite"):
+        SimulationPipeline(survey, [pop], {"Kilonova": model}, det, n_transients=10, pre_survey_padding_days=float("inf"))
+    with pytest.raises(ValueError, match="pre_survey_padding_days must be finite"):
+        SimulationPipeline(survey, [pop], {"Kilonova": model}, det, n_transients=10, pre_survey_padding_days=float("nan"))
+
+    # Empty SurveyStore with padding must stay finite and non-NaN
+    empty_survey = SurveyStore.from_arrays(
+        np.array([], dtype=np.float64),
+        np.array([], dtype=np.float64),
+        np.array([], dtype=np.float64),
+        np.array([], dtype=np.float64),
+        [],
+    )
+    res_empty = SimulationPipeline(
+        empty_survey, [pop], {"Kilonova": model}, det, n_transients=10, pre_survey_padding_days=5.0
+    ).run()
+    assert res_empty.rate_summaries[0].effective_vt_gpc3_yr == 0.0
+    assert res_empty.rate_summaries[0].detections_total == 0.0
+    assert res_empty.rate_summaries[0].survey_duration_years == 0.0
+
+    # Collision avoidance when an explicit label matches an auto-suffixed name ("Kilonova_2")
+    res_coll = SimulationPipeline(
+        survey,
+        [pop, ("Kilonova_2", pop), pop],
+        {"Kilonova": model, "Kilonova_2": model},
+        det,
+        n_transients=20,
+    ).run()
+    assert [r.transient_type for r in res_coll.rate_summaries] == ["Kilonova", "Kilonova_2", "Kilonova_3"]
+    assert set(res_coll.efficiency_grids.keys()) == {"Kilonova", "Kilonova_2", "Kilonova_3"}
+
+    # Labeled catalog-sampled OnAxisGrbPopulation + pre_survey_padding_days > 0
+    csv_file = tmp_path / "grb_cat.csv"
+    csv_file.write_text(
+        "z,d_L,Eiso,Gamma_0,thv,logn0,logepse,logepsB,logthc,p,av,p_rvs,logepse_rvs,logepsB_rvs,detectable,peak_mag,Swift_flux,Fermi_flux\n"
+        "0.2,9.0e26,1e52,100.0,0.05,-1.0,-1.0,-2.0,-1.0,2.3,0.0,2.3,-1.0,-2.0,True,18.0,1e-7,1e-7\n"
+        "0.4,2.0e27,1e52,100.0,0.05,-1.0,-1.0,-2.0,-1.0,2.3,0.0,2.3,-1.0,-2.0,True,18.0,1e-7,1e-7\n"
+    )
+    grb_pop = OnAxisGrbPopulation(str(csv_file), rate=1.0, z_max=1.0)
+    res_grb_0 = SimulationPipeline(
+        survey,
+        [("OnAxis_GRB", grb_pop)],
+        {"OnAxis_GRB": _InspectingCallbackModel(apparent_mag=18.0, active_days=6.0)},
+        det,
+        n_transients=300,
+        seed=17,
+        pre_survey_padding_days=0.0,
+    ).run()
+    res_grb_pad = SimulationPipeline(
+        survey,
+        [("OnAxis_GRB", grb_pop)],
+        {"OnAxis_GRB": _InspectingCallbackModel(apparent_mag=18.0, active_days=6.0)},
+        det,
+        n_transients=300,
+        seed=17,
+        pre_survey_padding_days=5.0,
+    ).run()
+    assert "OnAxis_GRB" in res_grb_pad.efficiency_grids
+    assert res_grb_pad.rate_summaries[0].effective_vt_gpc3_yr > res_grb_0.rate_summaries[0].effective_vt_gpc3_yr * 4.0

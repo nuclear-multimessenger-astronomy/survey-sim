@@ -59,8 +59,13 @@ impl PySimulationPipeline {
         trigger_mjd: Option<f64>,
         population_labels: Option<Vec<String>>,
         pre_survey_padding_days: f64,
-    ) -> Self {
-        Self {
+    ) -> PyResult<Self> {
+        if !pre_survey_padding_days.is_finite() {
+            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                "pre_survey_padding_days must be finite",
+            ));
+        }
+        Ok(Self {
             survey,
             populations,
             models,
@@ -73,7 +78,7 @@ impl PySimulationPipeline {
             trigger_mjd,
             population_labels,
             pre_survey_padding_days: pre_survey_padding_days.max(0.0),
-        }
+        })
     }
 
     /// Run the simulation pipeline.
@@ -102,9 +107,19 @@ impl PySimulationPipeline {
             }
         }
 
-        let pad_days = self.pre_survey_padding_days.max(0.0);
-        let mjd_min = survey_ref.inner.mjd_min - pad_days;
-        let mjd_max = survey_ref.inner.mjd_max;
+        let pad_days = if self.pre_survey_padding_days.is_finite() {
+            self.pre_survey_padding_days.max(0.0)
+        } else {
+            0.0
+        };
+        let (mjd_min, mjd_max) = if survey_ref.inner.mjd_min.is_finite()
+            && survey_ref.inner.mjd_max.is_finite()
+            && survey_ref.inner.mjd_max >= survey_ref.inner.mjd_min
+        {
+            (survey_ref.inner.mjd_min - pad_days, survey_ref.inner.mjd_max)
+        } else {
+            (60000.0, 60000.0)
+        };
 
         // Build populations (accepting either population objects directly or `(label, pop)` 2-tuples).
         let mut rust_populations: Vec<Box<dyn survey_sim::population::PopulationGenerator>> =
@@ -231,7 +246,11 @@ impl PySimulationPipeline {
             )
         });
 
-        let survey_duration_years = survey_ref.inner.duration_years;
+        let survey_duration_years = if survey_ref.inner.duration_years.is_finite() {
+            survey_ref.inner.duration_years.max(0.0)
+        } else {
+            0.0
+        };
         let per_type_extras = result.per_type_extras.clone();
         Ok(PySimulationResult {
             n_simulated: result.n_simulated,
@@ -305,12 +324,20 @@ fn run_pipeline_borrowed(
         }
     }
 
-    let pad_days = pre_survey_padding_days.max(0.0);
-    let injection_duration_years = if survey.duration_years > 0.0 || pad_days > 0.0 {
-        ((survey.mjd_max - (survey.mjd_min - pad_days)) / 365.25).max(0.0)
+    let pad_days = if pre_survey_padding_days.is_finite() {
+        pre_survey_padding_days.max(0.0)
     } else {
         0.0
     };
+    let has_valid_mjd_span = survey.mjd_min.is_finite()
+        && survey.mjd_max.is_finite()
+        && survey.mjd_max >= survey.mjd_min;
+    let injection_duration_years =
+        if has_valid_mjd_span && (survey.duration_years > 0.0 || pad_days > 0.0) {
+            ((survey.mjd_max - (survey.mjd_min - pad_days)) / 365.25).max(0.0)
+        } else {
+            0.0
+        };
 
     let mut total_simulated = 0usize;
     let mut total_detected = 0usize;
@@ -320,6 +347,7 @@ fn run_pipeline_borrowed(
     let mut per_type_extras: Vec<(usize, usize, f64)> = Vec::new();
     let mut efficiency_grids: HashMap<String, Vec<(f64, f64)>> = HashMap::new();
     let mut label_counts: HashMap<String, usize> = HashMap::new();
+    let mut used_labels: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut all_detected_sources: Vec<DetectedSourceData> = Vec::new();
     let mut all_undetected_sources: Vec<DetectedSourceData> = Vec::new();
 
@@ -337,11 +365,16 @@ fn run_pipeline_borrowed(
             .map(|s| s.to_string())
             .unwrap_or_else(|| type_name.clone());
         let count = label_counts.entry(base_label.clone()).or_insert(0);
-        *count += 1;
-        let pop_label = if *count == 1 {
-            base_label.clone()
-        } else {
-            format!("{}_{}", base_label, *count)
+        let pop_label = loop {
+            *count += 1;
+            let candidate = if *count == 1 {
+                base_label.clone()
+            } else {
+                format!("{}_{}", base_label, *count)
+            };
+            if used_labels.insert(candidate.clone()) {
+                break candidate;
+            }
         };
 
         let model = match models
