@@ -3,32 +3,6 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::lightcurve::{LightcurveEvaluation, LightcurveModel};
-
-/// Depth boost for stacking N Argus 1-sec exposures (read-noise dominated).
-/// Interpolated from Argus website science requirements (g-band, 5σ).
-fn argus_depth_boost(n: usize) -> f64 {
-    if n <= 1 {
-        return 0.0;
-    }
-    const TABLE: [(f64, f64); 5] = [
-        (0.0, 0.0),       // N=1
-        (1.778, 3.2),     // N=60 (1 min)
-        (2.954, 4.7),     // N=900 (15 min)
-        (3.556, 5.5),     // N=3600 (1 hr)
-        (4.459, 6.4),     // N=28800 (1 night)
-    ];
-    let log_n = (n as f64).log10();
-    if log_n >= TABLE[TABLE.len() - 1].0 {
-        return TABLE[TABLE.len() - 1].1;
-    }
-    for i in 1..TABLE.len() {
-        if log_n <= TABLE[i].0 {
-            let frac = (log_n - TABLE[i - 1].0) / (TABLE[i].0 - TABLE[i - 1].0);
-            return TABLE[i - 1].1 + frac * (TABLE[i].1 - TABLE[i - 1].1);
-        }
-    }
-    TABLE[TABLE.len() - 1].1
-}
 use crate::survey::{SurveyObservation, SurveyStore};
 use crate::types::{SkyCoord, TransientInstance, TransientType};
 
@@ -638,8 +612,8 @@ pub fn evaluate_detection_seeded_with_photometry(
 ) {
     use rand::SeedableRng;
 
-    let mut all_detections: Vec<DetectionPoint> = Vec::new();
-    let mut photometry: Vec<PhotometryMeasurement> = Vec::new();
+    let mut raw_detections: Vec<DetectionPoint> = Vec::new();
+    let mut raw_photometry: Vec<PhotometryMeasurement> = Vec::new();
     let mut non_detections: Vec<(f64, f64, String)> = Vec::new();
 
     let mut rng_opt = if !criteria.noiseless {
@@ -655,9 +629,30 @@ pub fn evaluate_detection_seeded_with_photometry(
         criteria.snr_threshold
     };
 
-    // Sample per-observation (f_obs_ujy, sigma_f_ujy, depth, model_mag) once so stacking and
-    // raw-visit evaluation share a single consistent sky-noise realization.
-    let mut visit_fluxes: Vec<Option<(f64, f64, f64, f64)>> = vec![None; observations.len()];
+    // Identify bands that carry at least one active model prediction (< 90 mag).
+    let active_bands: HashSet<&str> = evaluation
+        .apparent_mags
+        .iter()
+        .filter(|(_, mags)| mags.iter().any(|&m| m.is_finite() && m < 90.0))
+        .map(|(b, _)| b.as_str())
+        .collect();
+
+    // Pass 1: Sample per-observation (f_obs_ujy, sigma_f_ujy, depth, model_mag, f_true_ujy, is_active)
+    // on active post-explosion visits first (preserving identical RNG draw sequence when unstacked).
+    // Pre-explosion visits (`obs.mjd < t0`) are strictly excluded and recorded in `non_detections`.
+    #[derive(Clone, Copy)]
+    struct VisitFlux {
+        f_obs: f64,
+        f_true: f64,
+        sigma_f: f64,
+        depth: f64,
+        model_mag: f64,
+        is_active: bool,
+    }
+
+    let mut visit_fluxes: Vec<Option<VisitFlux>> = vec![None; observations.len()];
+    let mut inactive_post_indices: Vec<(usize, f64)> = Vec::new();
+
     for (i, obs) in observations.iter().enumerate() {
         let depth = depths_override
             .and_then(|d| d.get(i).copied())
@@ -682,6 +677,9 @@ pub fn evaluate_detection_seeded_with_photometry(
         };
         if !model_mag.is_finite() || model_mag >= 90.0 {
             non_detections.push((obs.mjd, depth, band_name.clone()));
+            if !criteria.stack_windows_s.is_empty() && active_bands.contains(band_name.as_str()) {
+                inactive_post_indices.push((i, depth));
+            }
             continue;
         }
 
@@ -692,110 +690,77 @@ pub fn evaluate_detection_seeded_with_photometry(
         } else {
             f_true
         };
-        visit_fluxes[i] = Some((f_obs, sigma_f, depth, model_mag));
+        visit_fluxes[i] = Some(VisitFlux {
+            f_obs,
+            f_true,
+            sigma_f,
+            depth,
+            model_mag,
+            is_active: true,
+        });
     }
 
-    // ── Flux-stacking detection ──
-    if !criteria.stack_windows_s.is_empty() {
-        let seconds_per_day = 86400.0;
-
-        for &window_s in &criteria.stack_windows_s {
-            let window_days = window_s / seconds_per_day;
-
-            let mut bins: HashMap<(String, i64), Vec<(usize, f64, f64)>> = HashMap::new();
-            for (i, obs) in observations.iter().enumerate() {
-                if let Some((f_obs, _, depth, _)) = visit_fluxes[i] {
-                    let band_name = obs.band.0.clone();
-                    let time_bin = (obs.mjd / window_days).floor() as i64;
-                    bins.entry((band_name, time_bin))
-                        .or_default()
-                        .push((i, f_obs, depth));
-                }
-            }
-
-            for ((band_name, _), entries) in &bins {
-                if entries.is_empty() {
-                    continue;
-                }
-                let n_in_bin = entries.len() as f64;
-                let total_flux: f64 = entries.iter().map(|&(_, f_obs, _)| f_obs).sum();
-                let mean_flux = total_flux / n_in_bin;
-                if mean_flux <= 0.0 {
-                    continue;
-                }
-                let stacked_mag = 23.9 - 2.5 * mean_flux.log10();
-
-                let mut depths: Vec<f64> = entries.iter().map(|e| e.2).collect();
-                depths.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                let median_depth = depths[depths.len() / 2];
-                let depth_boost = 2.5 * (entries.len() as f64).sqrt().log10();
-                let stacked_depth = median_depth + depth_boost;
-                let stacked_snr = snr_from_depth(stacked_mag, stacked_depth);
-
-                if stacked_snr >= snr_thresh_secondary {
-                    let mjd_min = entries
-                        .iter()
-                        .map(|e| observations[e.0].mjd)
-                        .fold(f64::INFINITY, f64::min);
-                    let mjd_max = entries
-                        .iter()
-                        .map(|e| observations[e.0].mjd)
-                        .fold(f64::NEG_INFINITY, f64::max);
-                    let mjd_mid = 0.5 * (mjd_min + mjd_max);
-                    let is_primary = stacked_snr >= snr_thresh_primary;
-                    let mag_err = mag_error_from_snr(stacked_snr);
-
-                    all_detections.push(DetectionPoint {
-                        mjd: mjd_mid,
-                        band: band_name.clone(),
-                        mag: stacked_mag,
-                        mag_err,
-                        is_primary,
-                    });
-                }
-            }
-        }
+    // Pass 1b: When stacking is configured, populate post-explosion zero-flux frames in modeled bands
+    // so short flashes inside a longer co-add bin are physically diluted by all post-explosion frames in that bin.
+    for (i, depth) in inactive_post_indices {
+        let sigma_f = 0.2 * 10.0_f64.powf(-0.4 * (depth - 23.9));
+        let f_obs = if let Some(ref mut rng) = rng_opt {
+            sigma_f * sample_standard_normal(rng)
+        } else {
+            0.0
+        };
+        visit_fluxes[i] = Some(VisitFlux {
+            f_obs,
+            f_true: 0.0,
+            sigma_f,
+            depth,
+            model_mag: 99.0,
+            is_active: false,
+        });
     }
 
-    // ── Per-observation (raw/pre-stacked) detection ──
+    // ── Timescale 0: Per-observation (raw/unstacked) evaluation ──
     for (i, obs) in observations.iter().enumerate() {
-        let Some((f_obs, sigma_f, depth, model_mag)) = visit_fluxes[i] else {
+        let Some(vf) = visit_fluxes[i] else {
             continue;
         };
+        if !vf.is_active {
+            continue;
+        }
         let band_name = &obs.band.0;
-        let snr = if sigma_f > 0.0 { f_obs / sigma_f } else { 0.0 };
+        let snr = if vf.sigma_f > 0.0 { vf.f_obs / vf.sigma_f } else { 0.0 };
 
-        if snr >= snr_thresh_secondary && f_obs > 0.0 {
-            let obs_mag = 23.9 - 2.5 * f_obs.log10();
+        if snr >= snr_thresh_secondary && vf.f_obs > 0.0 {
+            let obs_mag = 23.9 - 2.5 * vf.f_obs.log10();
             let is_primary = snr >= snr_thresh_primary;
             let mag_err = mag_error_from_snr(snr);
 
-            all_detections.push(DetectionPoint {
+            raw_detections.push(DetectionPoint {
                 mjd: obs.mjd,
                 band: band_name.clone(),
                 mag: obs_mag,
                 mag_err,
                 is_primary,
             });
-            photometry.push(PhotometryMeasurement {
+            raw_photometry.push(PhotometryMeasurement {
                 mjd: obs.mjd,
                 observed_mag: obs_mag,
                 mag_err,
-                model_mag,
+                model_mag: vf.model_mag,
                 band: band_name.clone(),
                 is_detected: true,
             });
         } else {
-            non_detections.push((obs.mjd, depth, band_name.clone()));
-            if save_sub_threshold && f_obs > 0.0 && snr > 0.0 {
-                let obs_mag = 23.9 - 2.5 * f_obs.log10();
+            non_detections.push((obs.mjd, vf.depth, band_name.clone()));
+            if save_sub_threshold && vf.f_obs > 0.0 && snr > 0.0 {
+                let obs_mag = 23.9 - 2.5 * vf.f_obs.log10();
                 if (0.0..=30.0).contains(&obs_mag) {
                     let mag_err = mag_error_from_snr(snr);
-                    photometry.push(PhotometryMeasurement {
+                    raw_photometry.push(PhotometryMeasurement {
                         mjd: obs.mjd,
                         observed_mag: obs_mag,
                         mag_err,
-                        model_mag,
+                        model_mag: vf.model_mag,
                         band: band_name.clone(),
                         is_detected: false,
                     });
@@ -804,19 +769,174 @@ pub fn evaluate_detection_seeded_with_photometry(
         }
     }
 
-    if all_detections.is_empty() {
-        return (DetectionResult::non_detected(), photometry, non_detections);
+    let mut best_result =
+        evaluate_points_with_rolling_window(&raw_detections, criteria, explosion_mjd);
+    let mut best_photometry = raw_photometry;
+
+    // ── Independent per-timescale flux-stacking evaluations ──
+    // Each window in `criteria.stack_windows_s` is evaluated as an independent detection stream
+    // on post-explosion visits (`obs.mjd >= t0`), preventing artificial multi-window + raw
+    // concatenation double-counting of identical photons.
+    if !criteria.stack_windows_s.is_empty() {
+        let seconds_per_day = 86400.0;
+
+        // Pre-group post-explosion visit indices per band sorted by MJD.
+        let mut band_post_indices: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, obs) in observations.iter().enumerate() {
+            if visit_fluxes[i].is_some() {
+                band_post_indices
+                    .entry(obs.band.0.clone())
+                    .or_default()
+                    .push(i);
+            }
+        }
+        for indices in band_post_indices.values_mut() {
+            indices.sort_by(|&a, &b| {
+                observations[a]
+                    .mjd
+                    .partial_cmp(&observations[b].mjd)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+
+        for &window_s in &criteria.stack_windows_s {
+            if !window_s.is_finite() || window_s <= 0.0 {
+                continue;
+            }
+            let window_days = window_s / seconds_per_day;
+            let mut win_detections: Vec<DetectionPoint> = Vec::new();
+            let mut win_photometry: Vec<PhotometryMeasurement> = Vec::new();
+
+            for (band_name, sorted_indices) in &band_post_indices {
+                if sorted_indices.is_empty() {
+                    continue;
+                }
+
+                // Sequential binning starting at the first post-explosion visit in each sequence.
+                let mut bin_start = observations[sorted_indices[0]].mjd;
+                let mut current_bin: Vec<usize> = vec![sorted_indices[0]];
+                let mut bins: Vec<Vec<usize>> = Vec::new();
+
+                for &idx in &sorted_indices[1..] {
+                    if observations[idx].mjd - bin_start < window_days {
+                        current_bin.push(idx);
+                    } else {
+                        bins.push(std::mem::take(&mut current_bin));
+                        bin_start = observations[idx].mjd;
+                        current_bin.push(idx);
+                    }
+                }
+                bins.push(current_bin);
+
+                for entries in &bins {
+                    if entries.is_empty() {
+                        continue;
+                    }
+                    // Skip pure empty-sky bins where the model is inactive on every frame.
+                    if !entries
+                        .iter()
+                        .any(|&idx| visit_fluxes[idx].map_or(false, |vf| vf.is_active))
+                    {
+                        continue;
+                    }
+
+                    let n_in_bin = entries.len() as f64;
+                    let mut sum_f_obs = 0.0;
+                    let mut sum_f_true = 0.0;
+                    let mut sum_var = 0.0;
+                    let mut mjd_sum = 0.0;
+
+                    for &idx in entries {
+                        if let Some(vf) = visit_fluxes[idx] {
+                            sum_f_obs += vf.f_obs;
+                            sum_f_true += vf.f_true;
+                            sum_var += vf.sigma_f * vf.sigma_f;
+                            mjd_sum += observations[idx].mjd;
+                        }
+                    }
+
+                    let mean_flux = sum_f_obs / n_in_bin;
+                    let mean_true_flux = sum_f_true / n_in_bin;
+                    let sigma_mean = sum_var.sqrt() / n_in_bin;
+                    let stacked_snr = if sigma_mean > 0.0 {
+                        mean_flux / sigma_mean
+                    } else {
+                        0.0
+                    };
+                    let mjd_mid = mjd_sum / n_in_bin;
+                    let stacked_model_mag = if mean_true_flux > 0.0 {
+                        23.9 - 2.5 * mean_true_flux.log10()
+                    } else {
+                        99.0
+                    };
+
+                    if mean_flux > 0.0 && stacked_snr >= snr_thresh_secondary {
+                        let stacked_mag = 23.9 - 2.5 * mean_flux.log10();
+                        let is_primary = stacked_snr >= snr_thresh_primary;
+                        let mag_err = mag_error_from_snr(stacked_snr);
+
+                        win_detections.push(DetectionPoint {
+                            mjd: mjd_mid,
+                            band: band_name.clone(),
+                            mag: stacked_mag,
+                            mag_err,
+                            is_primary,
+                        });
+                        win_photometry.push(PhotometryMeasurement {
+                            mjd: mjd_mid,
+                            observed_mag: stacked_mag,
+                            mag_err,
+                            model_mag: stacked_model_mag,
+                            band: band_name.clone(),
+                            is_detected: true,
+                        });
+                    } else if save_sub_threshold && mean_flux > 0.0 && stacked_snr > 0.0 {
+                        let stacked_mag = 23.9 - 2.5 * mean_flux.log10();
+                        if (0.0..=30.0).contains(&stacked_mag) {
+                            let mag_err = mag_error_from_snr(stacked_snr);
+                            win_photometry.push(PhotometryMeasurement {
+                                mjd: mjd_mid,
+                                observed_mag: stacked_mag,
+                                mag_err,
+                                model_mag: stacked_model_mag,
+                                band: band_name.clone(),
+                                is_detected: false,
+                            });
+                        }
+                    }
+                }
+            }
+
+            let cand_result =
+                evaluate_points_with_rolling_window(&win_detections, criteria, explosion_mjd);
+            if is_better_result(&cand_result, &best_result) {
+                best_result = cand_result;
+                best_photometry = win_photometry;
+            }
+        }
     }
 
-    all_detections.sort_by(|a, b| a.mjd.partial_cmp(&b.mjd).unwrap_or(std::cmp::Ordering::Equal));
+    (best_result, best_photometry, non_detections)
+}
+
+fn evaluate_points_with_rolling_window(
+    pts: &[DetectionPoint],
+    criteria: &DetectionCriteria,
+    explosion_mjd: Option<f64>,
+) -> DetectionResult {
+    if pts.is_empty() {
+        return DetectionResult::non_detected();
+    }
+    let mut sorted = pts.to_vec();
+    sorted.sort_by(|a, b| a.mjd.partial_cmp(&b.mjd).unwrap_or(std::cmp::Ordering::Equal));
 
     if let Some(rw_days) = criteria.rolling_window_days {
-        if rw_days > 0.0 && all_detections.len() > 1 {
+        if rw_days > 0.0 && sorted.len() > 1 {
             let mut best_result: Option<DetectionResult> = None;
-            for i in 0..all_detections.len() {
-                let t_end = all_detections[i].mjd + rw_days + 1e-7;
-                let j = all_detections[i..].partition_point(|p| p.mjd <= t_end) + i;
-                let cand = evaluate_detection_slice(&all_detections[i..j], criteria, explosion_mjd);
+            for i in 0..sorted.len() {
+                let t_end = sorted[i].mjd + rw_days + 1e-7;
+                let j = sorted[i..].partition_point(|p| p.mjd <= t_end) + i;
+                let cand = evaluate_detection_slice(&sorted[i..j], criteria, explosion_mjd);
                 match &best_result {
                     Some(curr) => {
                         if is_better_result(&cand, curr) {
@@ -828,15 +948,11 @@ pub fn evaluate_detection_seeded_with_photometry(
                     }
                 }
             }
-            return (best_result.unwrap(), photometry, non_detections);
+            return best_result.unwrap();
         }
     }
 
-    (
-        evaluate_detection_slice(&all_detections, criteria, explosion_mjd),
-        photometry,
-        non_detections,
-    )
+    evaluate_detection_slice(&sorted, criteria, explosion_mjd)
 }
 
 #[derive(Clone, Debug)]

@@ -809,18 +809,40 @@ z,d_L,Eiso,Gamma_0,thv,logn0,logepse,logepsB,logthc,p,av,p_rvs,logepse_rvs,logep
     }
 
     let eval_on = bw.evaluate(&on_inst, &times_mjd, &bands).expect("blastwave on-axis");
-    for &b in BANDS {
+    assert_eq!(eval_on.times_mjd.len(), times_mjd.len());
+    for (b_idx, &b) in BANDS.iter().enumerate() {
         let mags = &eval_on.apparent_mags[b];
-        assert_eq!(mags.len(), rest_days.len());
+        assert_eq!(
+            mags.len(),
+            times_mjd.len(),
+            "Blastwave [{b}] must stay global-index aligned with times_mjd"
+        );
         assert!(mags.iter().all(|m| m.is_finite()), "Blastwave [{b}]: non-finite mag");
-        assert!(mags.iter().all(|&m| m < 35.0), "Blastwave [{b}]: unexpected 99.0/faint mag {mags:?}");
+        for k in 0..rest_days.len() {
+            for other_b_idx in 0..BANDS.len() {
+                let global_idx = k * BANDS.len() + other_b_idx;
+                if other_b_idx == b_idx {
+                    assert!(
+                        mags[global_idx] < 35.0,
+                        "Blastwave [{b}] at global idx {global_idx}: unexpected faint/99 mag {:.3}",
+                        mags[global_idx]
+                    );
+                } else {
+                    assert_eq!(
+                        mags[global_idx], 99.0,
+                        "Blastwave [{b}] off-band slot {global_idx} must be 99.0 sentinel"
+                    );
+                }
+            }
+        }
     }
     // Synchrotron spectrum is red (F_nu decreases with nu): m_z <= m_i <= m_r <= m_g.
     for k in 0..rest_days.len() {
-        let mg = eval_on.apparent_mags["g"][k];
-        let mr = eval_on.apparent_mags["r"][k];
-        let mi = eval_on.apparent_mags["i"][k];
-        let mz = eval_on.apparent_mags["z"][k];
+        let base = k * BANDS.len();
+        let mg = eval_on.apparent_mags["g"][base];
+        let mr = eval_on.apparent_mags["r"][base + 1];
+        let mi = eval_on.apparent_mags["i"][base + 2];
+        let mz = eval_on.apparent_mags["z"][base + 3];
         assert!(
             mz <= mi + 1e-6 && mi <= mr + 1e-6 && mr <= mg + 1e-6,
             "Synchrotron color ordering violated at epoch {k}: g={mg:.3}, r={mr:.3}, i={mi:.3}, z={mz:.3}"
@@ -838,11 +860,8 @@ z,d_L,Eiso,Gamma_0,thv,logn0,logepse,logepsB,logthc,p,av,p_rvs,logepse_rvs,logep
         .collect();
     let r_bands_hi = vec![Band::new("r"); rest_days.len()];
     let eval_hi = bw.evaluate(&on_hi, &r_times_hi, &r_bands_hi).expect("blastwave z=0.8");
-    for (k, (&m_lo, &m_hi)) in eval_on.apparent_mags["r"]
-        .iter()
-        .zip(eval_hi.apparent_mags["r"].iter())
-        .enumerate()
-    {
+    for (k, &m_hi) in eval_hi.apparent_mags["r"].iter().enumerate() {
+        let m_lo = eval_on.apparent_mags["r"][k * BANDS.len() + 1];
         assert!(m_hi.is_finite() && m_hi < 35.0);
         assert!(
             m_hi > m_lo + 1.5,

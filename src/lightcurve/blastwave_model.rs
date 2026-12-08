@@ -2,7 +2,6 @@ use std::collections::HashMap;
 
 use blastwave::afterglow::afterglow::Afterglow;
 use blastwave::afterglow::eats::EATS;
-use blastwave::afterglow::forward_grid::ForwardGrid;
 use blastwave::afterglow::models::{Dict, get_radiation_model};
 use blastwave::constants::{C_SPEED, MASS_P, MPC};
 use blastwave::hydro::config::{JetConfig, SpreadMode};
@@ -10,7 +9,7 @@ use blastwave::hydro::sim_box::SimBox;
 
 use crate::types::{Band, TransientInstance};
 
-use super::cosmology::extinction_in_band;
+use super::cosmology::{extinction_in_band, host_extinction_in_band};
 use super::{LightcurveEvaluation, LightcurveError, LightcurveModel, Result};
 
 const SECONDS_PER_DAY: f64 = 86400.0;
@@ -27,21 +26,57 @@ pub struct BlastwaveModel {
 
 impl Default for BlastwaveModel {
     fn default() -> Self {
-        let mut freqs = HashMap::new();
-        freqs.insert("g".to_string(), 6.3e14); // Argus g-band
         Self {
             radiation_model: "sync_ssa_smooth".to_string(),
-            band_frequencies: freqs,
+            band_frequencies: Self::default_band_frequencies(),
             max_phase_days: 100.0,
         }
     }
 }
 
 impl BlastwaveModel {
+    /// Standard optical/NIR effective frequencies `nu = c / lambda_eff` (Hz) covering
+    /// Rubin (`ugrizy`), ZTF (`gri`), Argus (`g`), and Johnson-Cousins (`ubvrR`) filters.
+    pub fn default_band_frequencies() -> HashMap<String, f64> {
+        let mut freqs = HashMap::new();
+        for (name, nu) in [
+            ("u", 8.17e14),
+            ("lsstu", 8.17e14),
+            ("b", 6.81e14),
+            ("B", 6.81e14),
+            ("g", 6.29e14),
+            ("lsstg", 6.29e14),
+            ("ztfg", 6.29e14),
+            ("argus_g", 6.30e14),
+            ("v", 5.45e14),
+            ("V", 5.45e14),
+            ("r", 4.81e14),
+            ("lsstr", 4.81e14),
+            ("ztfr", 4.81e14),
+            ("R", 4.68e14),
+            ("Rc", 4.68e14),
+            ("i", 3.93e14),
+            ("lssti", 3.93e14),
+            ("ztfi", 3.93e14),
+            ("z", 3.45e14),
+            ("lsstz", 3.45e14),
+            ("y", 3.00e14),
+            ("lssty", 3.00e14),
+        ] {
+            freqs.insert(name.to_string(), nu);
+        }
+        freqs
+    }
+
     pub fn new(radiation_model: &str, band_frequencies: HashMap<String, f64>) -> Self {
+        let freqs = if band_frequencies.is_empty() {
+            Self::default_band_frequencies()
+        } else {
+            band_frequencies
+        };
         Self {
             radiation_model: radiation_model.to_string(),
-            band_frequencies,
+            band_frequencies: freqs,
             max_phase_days: 100.0,
         }
     }
@@ -225,11 +260,6 @@ impl LightcurveModel for BlastwaveModel {
         let d_mpc = instance.d_l;
         let d_cm = d_mpc * MPC;
 
-        // Compute tmax from the latest observation time (with margin).
-        let t_max_obs = times_mjd
-            .iter()
-            .map(|&t| (t - instance.t_exp) * SECONDS_PER_DAY)
-            .fold(0.0_f64, f64::max);
         // The PDE must extend far beyond the observer-frame query times because
         // the EATS surface maps observer times to much later lab-frame times.
         // Use 1e10 s (matching Python blastwave's default).
@@ -282,80 +312,52 @@ impl LightcurveModel for BlastwaveModel {
 
         let flux_factor = (1.0 + z) / (4.0 * std::f64::consts::PI * d_cm * d_cm);
         let max_phase = self.max_phase_days_for_instance(instance);
+        let host_av = av.max(instance.host_extinction_av);
 
-        // Collect all observations with time since explosion.
-        let mut obs_with_ts: Vec<(usize, String, f64, f64)> = Vec::new(); // (idx, band, t_mjd, t_s)
-        let mut results: Vec<(usize, String, f64, f64)> = Vec::with_capacity(times_mjd.len());
+        // Pre-allocate global-index aligned magnitude arrays (`times_mjd.len()` per unique band)
+        // filled with 99.0 sentinels so multi-band `evaluate_detection` index `i` stays aligned.
+        let mut apparent_mags: HashMap<String, Vec<f64>> = HashMap::new();
+        for band in bands {
+            apparent_mags
+                .entry(band.0.clone())
+                .or_insert_with(|| vec![99.0; times_mjd.len()]);
+        }
 
+        // Group active post-explosion observations by band.
+        let mut band_groups: HashMap<String, Vec<(usize, f64)>> = HashMap::new(); // band -> [(idx, t_s)]
+        let mut n_active_obs = 0usize;
         for (i, (&t_mjd, band)) in times_mjd.iter().zip(bands.iter()).enumerate() {
-            let band_name = band.to_string();
-            if !self.band_frequencies.contains_key(&band_name) {
+            let band_name = &band.0;
+            if !self.band_frequencies.contains_key(band_name) {
                 continue;
             }
             let dt_days = t_mjd - instance.t_exp;
             let t_rest_days = dt_days / (1.0 + z);
             let t_s = dt_days * SECONDS_PER_DAY;
-            if t_s <= 0.0 || t_rest_days > max_phase {
-                results.push((i, band_name, 99.0, t_mjd));
-            } else {
-                obs_with_ts.push((i, band_name, t_mjd, t_s));
+            if t_s > 0.0 && t_rest_days <= max_phase {
+                band_groups
+                    .entry(band_name.clone())
+                    .or_default()
+                    .push((i, t_s));
+                n_active_obs += 1;
             }
         }
 
-        // EATS evaluation: compute luminosity at each observation time.
-        // For efficiency with many observations (e.g., raw 1-sec cadence),
-        // subsample to log-spaced times and interpolate.
-        const MAX_EATS_CALLS: usize = 30;
+        // EATS evaluation: up to 128 direct calls per band, otherwise 128-node log-spaced
+        // time grid with power-law-exact log-flux interpolation (linear-flux fallback at zero boundaries).
+        const MAX_EATS_CALLS: usize = 128;
+        let mut best_mag = 99.0_f64;
 
-        if obs_with_ts.len() <= MAX_EATS_CALLS {
-            // Few observations: evaluate each directly.
-            for &(idx, ref band_name, t_mjd, t_s) in &obs_with_ts {
-                let nu = self.band_frequencies[band_name];
-                let lum = if let Some(rs) = rs_data {
-                    afterglow.luminosity_total(
-                        t_s, nu, 1e-3, 100, true,
-                        &eats, y_data, rs, t_data, theta_data, tool,
-                    )
-                } else {
-                    afterglow.luminosity(
-                        t_s, nu, 1e-3, 100, true,
-                        &eats, y_data, t_data, theta_data, tool,
-                    )
-                };
+        for (band_name, obs) in &band_groups {
+            let nu = self.band_frequencies[band_name];
+            let a_host = host_extinction_in_band(host_av, band_name, z);
+            let a_mw = extinction_in_band(instance.mw_extinction_av, band_name);
+            let band_mags = apparent_mags
+                .get_mut(band_name)
+                .expect("band pre-allocated in apparent_mags");
 
-                let f_nu = lum * flux_factor;
-                let f_ujy = f_nu / 1e-29; // microjansky
-                let mag = if f_ujy > 0.0 { 23.9 - 2.5 * f_ujy.log10() } else { 99.0 };
-                let a_host = extinction_in_band(av, band_name);
-                let a_mw = extinction_in_band(instance.mw_extinction_av, band_name);
-                results.push((idx, band_name.clone(), mag + a_host + a_mw, t_mjd));
-            }
-        } else {
-            // Many observations: evaluate on a log-spaced grid and interpolate.
-            // Group by band (usually just one for Argus).
-            let mut band_groups: HashMap<String, Vec<(usize, f64, f64)>> = HashMap::new();
-            for &(idx, ref band_name, t_mjd, t_s) in &obs_with_ts {
-                band_groups.entry(band_name.clone()).or_default().push((idx, t_mjd, t_s));
-            }
-
-            for (band_name, obs) in &band_groups {
-                let nu = self.band_frequencies[band_name];
-
-                // Build log-spaced evaluation grid.
-                let t_min = obs.iter().map(|o| o.2).fold(f64::INFINITY, f64::min);
-                let t_max = obs.iter().map(|o| o.2).fold(0.0_f64, f64::max);
-                let log_min = t_min.max(1.0).ln();
-                let log_max = t_max.ln();
-                let n_grid = MAX_EATS_CALLS.min(obs.len());
-                let mut grid_times = Vec::with_capacity(n_grid);
-                let mut grid_mags = Vec::with_capacity(n_grid);
-                for k in 0..n_grid {
-                    let log_t = log_min + (log_max - log_min) * k as f64 / (n_grid - 1).max(1) as f64;
-                    grid_times.push(log_t.exp());
-                }
-
-                let mut max_lum = 0.0_f64;
-                for &t_s in &grid_times {
+            if obs.len() <= MAX_EATS_CALLS {
+                for &(idx, t_s) in obs {
                     let lum = if let Some(rs) = rs_data {
                         afterglow.luminosity_total(
                             t_s, nu, 1e-3, 100, true,
@@ -367,68 +369,110 @@ impl LightcurveModel for BlastwaveModel {
                             &eats, y_data, t_data, theta_data, tool,
                         )
                     };
-                    if lum > max_lum { max_lum = lum; }
-                    let f_nu = lum * flux_factor;
-                    let f_ujy = f_nu / 1e-29; // microjansky
-                    let mag = if f_ujy > 0.0 { 23.9 - 2.5 * f_ujy.log10() } else { 99.0 };
-                    grid_mags.push(mag);
-                }
-                eprintln!("[eats-grid] z={z:.3} Eiso={eiso:.1e} G0={gamma_0:.0} thc={theta_c:.4} thv={theta_v:.4} n0={n0:.1e} eps_e={eps_e:.1e} eps_b={eps_b:.1e} max_lum={max_lum:.2e} d_cm={d_cm:.2e} flux_factor={flux_factor:.2e} t_range=[{t_min:.0}..{t_max:.0}]s grid_mags={grid_mags:?}");
 
-                // Interpolate for each observation.
-                let a_host = extinction_in_band(av, band_name);
-                let a_mw = extinction_in_band(instance.mw_extinction_av, band_name);
-                for &(idx, t_mjd, t_s) in obs {
-                    // Find bracketing grid points and linearly interpolate in log-t space.
-                    let log_t = t_s.ln();
-                    let mag = if grid_times.len() == 1 {
-                        grid_mags[0]
+                    let f_nu = lum * flux_factor;
+                    let f_ujy = f_nu / 1e-29;
+                    let mag_ext = if f_ujy > 0.0 && f_ujy.is_finite() {
+                        (23.9 - 2.5 * f_ujy.log10()) + a_host + a_mw
                     } else {
-                        // Binary search for bracket.
-                        let mut lo = 0;
-                        let mut hi = grid_times.len() - 1;
-                        while lo < hi - 1 {
-                            let mid = (lo + hi) / 2;
-                            if grid_times[mid].ln() <= log_t { lo = mid; } else { hi = mid; }
-                        }
+                        99.0
+                    };
+                    if mag_ext < best_mag {
+                        best_mag = mag_ext;
+                    }
+                    band_mags[idx] = mag_ext;
+                }
+            } else {
+                let t_min = obs.iter().map(|o| o.1).fold(f64::INFINITY, f64::min);
+                let t_max = obs.iter().map(|o| o.1).fold(0.0_f64, f64::max);
+                let log_min = t_min.max(1e-3).ln();
+                let log_max = t_max.max(t_min.max(1e-3)).ln();
+                let n_grid = if (log_max - log_min).abs() < 1e-12 {
+                    1
+                } else {
+                    MAX_EATS_CALLS.min(obs.len())
+                };
+                let mut grid_log_times = Vec::with_capacity(n_grid);
+                let mut grid_flux_ujy = Vec::with_capacity(n_grid);
+                for k in 0..n_grid {
+                    let log_t = if n_grid == 1 {
+                        log_min
+                    } else {
+                        log_min + (log_max - log_min) * k as f64 / (n_grid - 1) as f64
+                    };
+                    let t_s = log_t.exp();
+                    let lum = if let Some(rs) = rs_data {
+                        afterglow.luminosity_total(
+                            t_s, nu, 1e-3, 100, true,
+                            &eats, y_data, rs, t_data, theta_data, tool,
+                        )
+                    } else {
+                        afterglow.luminosity(
+                            t_s, nu, 1e-3, 100, true,
+                            &eats, y_data, t_data, theta_data, tool,
+                        )
+                    };
+                    let f_ujy = ((lum * flux_factor) / 1e-29).max(0.0);
+                    grid_log_times.push(log_t);
+                    grid_flux_ujy.push(if f_ujy.is_finite() { f_ujy } else { 0.0 });
+                }
+
+                log::debug!(
+                    "[eats-grid] band={band_name} z={z:.3} Eiso={eiso:.1e} G0={gamma_0:.0} thc={theta_c:.4} thv={theta_v:.4} n_grid={n_grid} t_range=[{t_min:.1}..{t_max:.1}]s"
+                );
+
+                for &(idx, t_s) in obs {
+                    let log_t = t_s.max(1e-3).ln();
+                    let f_interp = if grid_log_times.len() == 1 {
+                        grid_flux_ujy[0]
+                    } else if log_t <= grid_log_times[0] {
+                        grid_flux_ujy[0]
+                    } else if log_t >= grid_log_times[grid_log_times.len() - 1] {
+                        grid_flux_ujy[grid_log_times.len() - 1]
+                    } else {
+                        let hi = grid_log_times.partition_point(|&lt| lt <= log_t);
+                        let lo = hi.saturating_sub(1);
                         if lo == hi {
-                            grid_mags[lo]
+                            grid_flux_ujy[lo]
                         } else {
-                            let log_lo = grid_times[lo].ln();
-                            let log_hi = grid_times[hi].ln();
-                            let frac = (log_t - log_lo) / (log_hi - log_lo);
-                            grid_mags[lo] + frac * (grid_mags[hi] - grid_mags[lo])
+                            let denom = grid_log_times[hi] - grid_log_times[lo];
+                            let frac = if denom > 0.0 {
+                                ((log_t - grid_log_times[lo]) / denom).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            let f_lo = grid_flux_ujy[lo];
+                            let f_hi = grid_flux_ujy[hi];
+                            if f_lo > 0.0 && f_hi > 0.0 {
+                                (f_lo.ln() + frac * (f_hi.ln() - f_lo.ln())).exp()
+                            } else {
+                                f_lo + frac * (f_hi - f_lo)
+                            }
                         }
                     };
-                    results.push((idx, band_name.clone(), mag + a_host + a_mw, t_mjd));
+
+                    let mag_ext = if f_interp > 0.0 && f_interp.is_finite() {
+                        (23.9 - 2.5 * f_interp.log10()) + a_host + a_mw
+                    } else {
+                        99.0
+                    };
+                    if mag_ext < best_mag {
+                        best_mag = mag_ext;
+                    }
+                    band_mags[idx] = mag_ext;
                 }
             }
         }
 
-        // Debug: log brightest magnitude for this GRB.
-        {
-            let best = results.iter().map(|r| r.2).fold(99.0_f64, f64::min);
-            if best < 30.0 {
-                eprintln!("[eats] z={z:.3} Eiso={eiso:.1e} thc={theta_c:.3} thv={theta_v:.3} peak_mag={best:.1} n_obs={}",
-                    obs_with_ts.len());
-            }
-        }
-
-        // Sort by original observation index and build output.
-        results.sort_by_key(|r| r.0);
-        let mut apparent_mags: HashMap<String, Vec<f64>> = HashMap::new();
-        let mut out_times: Vec<f64> = Vec::with_capacity(results.len());
-        for (_idx, band_name, mag, t_mjd) in results {
-            apparent_mags
-                .entry(band_name)
-                .or_default()
-                .push(mag);
-            out_times.push(t_mjd);
+        if best_mag < 30.0 {
+            log::debug!(
+                "[eats] z={z:.3} Eiso={eiso:.1e} thc={theta_c:.3} thv={theta_v:.3} peak_mag={best_mag:.1} n_obs={n_active_obs}"
+            );
         }
 
         Ok(LightcurveEvaluation {
             apparent_mags,
-            times_mjd: out_times,
+            times_mjd: times_mjd.to_vec(),
         })
     }
 

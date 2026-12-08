@@ -244,8 +244,13 @@ impl OnAxisGrbPopulation {
             .map(|(i, _)| i)
             .collect();
 
-        eprintln!("[pop] Catalog: {} total on-axis, {} detectable (peak<24.5), {} Swift/BAT, {} Fermi/GBM",
-            n_total, eligible_indices.len(), n_swift, n_fermi);
+        log::info!(
+            "[pop] Catalog: {} total on-axis, {} detectable (peak<24.5), {} Swift/BAT, {} Fermi/GBM",
+            n_total,
+            eligible_indices.len(),
+            n_swift,
+            n_fermi
+        );
 
         Self {
             catalog,
@@ -325,7 +330,11 @@ impl PopulationGenerator for OnAxisGrbPopulation {
     }
 
     fn volumetric_rate(&self) -> f64 {
-        self.rate
+        if self.n_total == 0 {
+            0.0
+        } else {
+            self.rate * (self.eligible_indices.len() as f64 / self.n_total as f64)
+        }
     }
 
     fn transient_type(&self) -> TransientType {
@@ -538,5 +547,22 @@ z,d_L,Eiso,Gamma_0,thv,logn0,logepse,logepsB,logthc,p,av,p_rvs,logepse_rvs,logep
             assert!(inst.z <= 1.0, "redshift should be <= z_max");
             assert!(inst.z > 0.0, "redshift should be > 0");
         }
+    }
+
+    #[test]
+    fn test_on_axis_volumetric_rate_scales_by_eligible_fraction() {
+        let csv_data = "\
+z,d_L,Eiso,Gamma_0,thv,logn0,logepse,logepsB,logthc,p,av,p_rvs,logepse_rvs,logepsB_rvs,detectable,peak_mag,Swift_flux,Fermi_flux
+1.0,3.09e28,1e52,100.0,0.05,-1.0,-1.0,-2.0,-1.0,2.3,0.1,2.3,-1.0,-2.0,True,22.0,1e-7,1e-7
+2.0,6.0e28,1e51,80.0,0.05,-2.0,-1.5,-3.0,-0.8,2.5,0.2,2.5,-1.5,-3.0,False,26.5,1e-8,1e-8
+3.0,8.0e28,1e51,80.0,0.05,-2.0,-1.5,-3.0,-0.8,2.5,0.2,2.5,-1.5,-3.0,False,27.0,1e-8,1e-8
+4.0,9.5e28,1e51,80.0,0.05,-2.0,-1.5,-3.0,-0.8,2.5,0.2,2.5,-1.5,-3.0,False,28.0,1e-8,1e-8\n";
+        let mut reader = csv::Reader::from_reader(csv_data.as_bytes());
+        let rows: Vec<GrbRow> = reader.deserialize().map(|r| r.unwrap()).collect();
+        let catalog = Arc::new(GrbCatalog { rows });
+        let pop = OnAxisGrbPopulation::new(catalog, 1.6, 6.0, 60000.0, 60365.0);
+        assert_eq!(pop.n_total, 4);
+        assert_eq!(pop.n_eligible(), 1);
+        assert!((pop.volumetric_rate() - 0.4).abs() < 1e-12);
     }
 }

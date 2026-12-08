@@ -522,11 +522,10 @@ impl PyBlastwaveModel {
         band_frequencies: Option<HashMap<String, f64>>,
         max_phase_days: f64,
     ) -> Self {
-        let freqs = band_frequencies.unwrap_or_else(|| {
-            let mut m = HashMap::new();
-            m.insert("g".to_string(), 6.3e14);
-            m
-        });
+        let freqs = match band_frequencies {
+            Some(m) if !m.is_empty() => m,
+            _ => BlastwaveModel::default_band_frequencies(),
+        };
         Self {
             radiation_model: radiation_model.to_string(),
             band_frequencies: freqs,
