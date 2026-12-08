@@ -9,7 +9,11 @@ use std::collections::HashMap;
 
 use rayon::prelude::*;
 
-use crate::detection::{evaluate_detection, DetectionCriteria, DetectionResult};
+use crate::detection::{
+    apply_post_detection_cuts, evaluate_detection_seeded_with_photometry, instance_noise_seed,
+    DetectionCriteria, DetectionResult,
+};
+use crate::lightcurve::cosmology::mw_extinction_av;
 use crate::lightcurve::LightcurveModel;
 use crate::population::PopulationGenerator;
 use crate::survey::observing_scenario::GwEvent;
@@ -149,16 +153,23 @@ pub fn run_too_simulation(
         }
         let mut instance = instances.remove(0);
 
-        // Override position, distance, and timing to match the GW event.
+        // Override position, Galactic extinction, distance, and timing to match the GW event.
         instance.coord = crate::types::SkyCoord::new(event.ra, event.dec);
+        instance.mw_extinction_av = mw_extinction_av(event.ra, event.dec);
         instance.d_l = event.distance_mpc;
         instance.z = cosmology.redshift_from_distance(event.distance_mpc);
         instance.t_exp = trigger_mjd; // explosion at trigger time
 
-        // Store inclination from the GW event if available.
+        // Store raw GW inclination [0, pi] and equatorial-symmetry-folded [0, pi/2] EM viewing angle
+        // (`inclination_EM`) expected by axisymmetric kilonova surrogates (e.g. Bu2026).
+        let inc_mod_pi = event.inclination.rem_euclid(std::f64::consts::PI);
+        let inc_em = inc_mod_pi.min(std::f64::consts::PI - inc_mod_pi);
         instance
             .model_params
             .insert("inclination".to_string(), event.inclination);
+        instance
+            .model_params
+            .insert("inclination_EM".to_string(), inc_em);
 
         // Generate ToO observations for this event.
         let trigger = TooTrigger {
@@ -174,11 +185,12 @@ pub fn run_too_simulation(
             return None;
         }
 
-        // Build a temporary survey store.
-        let store = SurveyStore::new(observations, 64);
+        // Build a temporary survey store configured with the ToO strategy's instrument FoV
+        // (e.g. Rubin 9.6 deg^2 Andreoni+2024; ULTRASAT 204 deg^2 Shvartzvald+2024; ZTF 64-quadrant).
+        let store = SurveyStore::new(observations, 64).with_instrument(strategy.instrument());
 
         // Phase 1: Spatial matching.
-        let time_window = 100.0;
+        let time_window = model.max_phase_days_for_instance(&instance);
         let mjd_min = instance.t_exp;
         let mjd_max = instance.t_exp + time_window * (1.0 + instance.z);
         let obs_indices = store.query(&instance.coord, mjd_min, mjd_max);
@@ -221,9 +233,23 @@ pub fn run_too_simulation(
             Err(_) => return None,
         };
 
-        // Phase 3: Detection evaluation.
+        // Phase 3: Detection evaluation with explosion MJD context and position-dependent depth.
         let obs_refs: Vec<_> = obs_indices.iter().map(|&oi| store.get(oi)).collect();
-        let detection = evaluate_detection(&eval, &obs_refs, criteria);
+        let depths: Vec<f64> = obs_indices
+            .iter()
+            .map(|&oi| store.depth_at(oi, &instance.coord))
+            .collect();
+        let sample_seed = instance_noise_seed(42, 0, idx);
+        let (mut detection, _, _) = evaluate_detection_seeded_with_photometry(
+            &eval,
+            &obs_refs,
+            Some(&depths),
+            criteria,
+            Some(instance.t_exp),
+            Some(sample_seed),
+            false,
+        );
+        apply_post_detection_cuts(&mut detection, &instance.coord, criteria, sample_seed);
 
         Some(TooEventResult {
             event: (*event).clone(),

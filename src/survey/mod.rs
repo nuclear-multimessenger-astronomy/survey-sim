@@ -264,7 +264,7 @@ impl SurveyStore {
     }
 
     /// Query observations overlapping a sky position within an MJD range,
-    /// with an additional angular separation filter.
+    /// with an explicit circular angular separation filter `radius_deg`.
     pub fn query_with_radius(
         &self,
         coord: &SkyCoord,
@@ -272,7 +272,9 @@ impl SurveyStore {
         mjd_max: f64,
         radius_deg: f64,
     ) -> Vec<usize> {
-        let candidates = self.spatial_index.query(coord.ra, coord.dec);
+        let candidates = self
+            .spatial_index
+            .query_cone(coord.ra, coord.dec, radius_deg);
 
         candidates
             .into_iter()
@@ -462,5 +464,21 @@ mod tests {
         assert_eq!(store_partial.depth_at(0, &c_rc60), 0.0);
         // Central inter-CCD chip gap at (0.2, 0.0) also has zero effective depth.
         assert_eq!(store_partial.depth_at(0, &SkyCoord::new(0.2, 0.0)), 0.0);
+    }
+
+    #[test]
+    fn test_query_with_radius_wide_cone() {
+        // At nside=64, 1-ring HEALPix neighbors span only ~1.8 deg; verify query_with_radius
+        // uses query_cone so an observation 6.5 deg away is found when radius_deg = 8.0.
+        let store = SurveyStore::new(vec![single_obs(120.0, 10.0, 22.0)], 64);
+        let target_in = SkyCoord::new(120.0, 16.5);
+        let target_out = SkyCoord::new(120.0, 19.0);
+        assert_eq!(
+            store.query_with_radius(&target_in, 59999.0, 60001.0, 8.0),
+            vec![0]
+        );
+        assert!(store
+            .query_with_radius(&target_out, 59999.0, 60001.0, 8.0)
+            .is_empty());
     }
 }

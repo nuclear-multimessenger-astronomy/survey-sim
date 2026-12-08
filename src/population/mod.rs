@@ -37,6 +37,12 @@ pub trait PopulationGenerator: Send + Sync {
         let z_pos = z.max(0.0);
         Some(cosmo.comoving_volume(self.z_max()) * self.rate_evolution(z_pos) / (1.0 + z_pos))
     }
+
+    /// Optional unique label identifying this population in multi-population pipelines
+    /// (e.g. `"BNS_Kilonova"` vs `"NSBH_Kilonova"` when both share `TransientType::Kilonova`).
+    fn population_label(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// A named population with its generator.
@@ -51,5 +57,55 @@ impl TransientPopulation {
             name: name.to_string(),
             generator,
         }
+    }
+}
+
+impl PopulationGenerator for TransientPopulation {
+    fn generate(&self, n: usize, rng: &mut dyn rand::RngCore) -> Vec<TransientInstance> {
+        self.generator.generate(n, rng)
+    }
+
+    fn volumetric_rate(&self) -> f64 {
+        self.generator.volumetric_rate()
+    }
+
+    fn transient_type(&self) -> TransientType {
+        self.generator.transient_type()
+    }
+
+    fn z_max(&self) -> f64 {
+        self.generator.z_max()
+    }
+
+    fn rate_evolution(&self, z: f64) -> f64 {
+        self.generator.rate_evolution(z)
+    }
+
+    fn unbinned_vt_weight(&self, z: f64, cosmo: &Cosmology) -> Option<f64> {
+        self.generator.unbinned_vt_weight(z, cosmo)
+    }
+
+    fn population_label(&self) -> Option<&str> {
+        Some(self.name.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::population::generator::CsmInteractionPopulation;
+
+    #[test]
+    fn test_transient_population_delegates_rate_evolution_and_vt_weight() {
+        let cosmo = Cosmology::default();
+        let inner = CsmInteractionPopulation::new(250.0, 0.3, -17.5, 60000.0, 60365.25);
+        let expected_evol = inner.rate_evolution(0.2);
+        let expected_vt = inner.unbinned_vt_weight(0.2, &cosmo);
+        assert!(expected_evol > 1.5);
+
+        let wrapped = TransientPopulation::new("CSM_Evolved", Box::new(inner));
+        assert_eq!(wrapped.population_label(), Some("CSM_Evolved"));
+        assert!((wrapped.rate_evolution(0.2) - expected_evol).abs() < 1e-12);
+        assert_eq!(wrapped.unbinned_vt_weight(0.2, &cosmo), expected_vt);
     }
 }

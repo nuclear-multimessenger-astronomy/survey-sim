@@ -13,7 +13,8 @@ use crate::efficiency::rates::{
 };
 use crate::efficiency::{EfficiencyGrid, GridAxis};
 use crate::lightcurve::{LightcurveEvaluation, LightcurveModel};
-use crate::population::PopulationGenerator;
+use crate::population::{PopulationGenerator, TransientPopulation};
+use crate::skymap::Skymap;
 use crate::survey::{SurveyObservation, SurveyStore};
 use crate::types::{Band, Cosmology, TransientInstance};
 
@@ -23,7 +24,7 @@ pub struct SimulationPipeline {
     pub survey: SurveyStore,
     /// Transient populations to simulate.
     pub populations: Vec<Box<dyn PopulationGenerator>>,
-    /// Lightcurve models keyed by transient type name.
+    /// Lightcurve models keyed by population label or transient type name.
     pub models: HashMap<String, Box<dyn LightcurveModel>>,
     /// Detection criteria.
     pub criteria: DetectionCriteria,
@@ -35,14 +36,23 @@ pub struct SimulationPipeline {
     pub cosmology: Cosmology,
     /// Number of redshift bins for the efficiency grid.
     pub n_z_bins: usize,
+    /// Optional 2D/3D gravitational-wave skymap localization overriding isotropic sky/distance draws.
+    pub skymap: Option<Skymap>,
+    /// Optional fixed trigger/explosion MJD overriding uniform explosion-time draws.
+    pub trigger_mjd: Option<f64>,
+    /// Optional pre-survey explosion-time boundary padding in days (`t_exp` drawn over
+    /// `[survey.mjd_min - pad, survey.mjd_max]`, scaling `<VT>` by `T_inj / T_survey`).
+    pub pre_survey_padding_days: f64,
 }
 
 /// Result of a simulation run.
 pub struct SimulationResult {
     /// Rate summaries per population.
     pub rate_summaries: Vec<RateSummary>,
-    /// Efficiency grid (redshift only for simplicity; extensible).
+    /// Primary/last efficiency grid (kept for backwards compatibility).
     pub efficiency_grid: EfficiencyGrid,
+    /// Per-population efficiency grids keyed by resolved population label.
+    pub efficiency_grids: HashMap<String, EfficiencyGrid>,
     /// All detection results (for detailed analysis).
     pub detection_results: Vec<(TransientInstance, DetectionResult)>,
     /// Total transients simulated.
@@ -85,11 +95,34 @@ impl SimulationPipeline {
             seed,
             cosmology: Cosmology::default(),
             n_z_bins: 30,
+            skymap: None,
+            trigger_mjd: None,
+            pre_survey_padding_days: 0.0,
         }
+    }
+
+    pub fn with_skymap(mut self, skymap: Skymap) -> Self {
+        self.skymap = Some(skymap);
+        self
+    }
+
+    pub fn with_trigger_mjd(mut self, trigger_mjd: f64) -> Self {
+        self.trigger_mjd = Some(trigger_mjd);
+        self
+    }
+
+    pub fn with_pre_survey_padding_days(mut self, padding_days: f64) -> Self {
+        self.pre_survey_padding_days = padding_days.max(0.0);
+        self
     }
 
     pub fn add_population(&mut self, pop: Box<dyn PopulationGenerator>) {
         self.populations.push(pop);
+    }
+
+    pub fn add_labeled_population(&mut self, label: &str, pop: Box<dyn PopulationGenerator>) {
+        self.populations
+            .push(Box::new(TransientPopulation::new(label, pop)));
     }
 
     pub fn add_model(&mut self, name: &str, model: Box<dyn LightcurveModel>) {
@@ -121,37 +154,88 @@ impl SimulationPipeline {
             })
             .fold(0.0f64, f64::max);
 
-        // Build efficiency grid with redshift axis.
-        let mut grid = EfficiencyGrid::new(vec![GridAxis::uniform("z", 0.0, 1.0, self.n_z_bins)]);
+        // Build default efficiency grid and per-population efficiency grids map.
+        let mut last_grid =
+            EfficiencyGrid::new(vec![GridAxis::uniform("z", 0.0, 1.0, self.n_z_bins)]);
+        let mut efficiency_grids: HashMap<String, EfficiencyGrid> = HashMap::new();
+        let mut label_counts: HashMap<String, usize> = HashMap::new();
+        let pad_days = self.pre_survey_padding_days.max(0.0);
+        let injection_duration_years = if self.survey.duration_years > 0.0 || pad_days > 0.0 {
+            ((self.survey.mjd_max - (self.survey.mjd_min - pad_days)) / 365.25).max(0.0)
+        } else {
+            0.0
+        };
 
         for (pop_idx, pop) in self.populations.iter().enumerate() {
+            let type_name = pop.transient_type().to_string();
+            let base_label = pop
+                .population_label()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| type_name.clone());
+            let count = label_counts.entry(base_label.clone()).or_insert(0);
+            *count += 1;
+            let pop_label = if *count == 1 {
+                base_label.clone()
+            } else {
+                format!("{}_{}", base_label, *count)
+            };
+
             log::info!(
-                "Generating {} {} transients...",
+                "Generating {} {} transients (label='{}')...",
                 self.n_transients,
-                pop.transient_type()
+                type_name,
+                pop_label
             );
 
             // Phase 0: Generate population.
-            let instances = pop.generate(self.n_transients, &mut rng);
+            let mut instances = pop.generate(self.n_transients, &mut rng);
+            if pad_days > 0.0
+                && self.trigger_mjd.is_none()
+                && self.survey.mjd_max.is_finite()
+                && self.survey.mjd_min.is_finite()
+            {
+                use rand::Rng;
+                let t_lo = self.survey.mjd_min - pad_days;
+                let t_hi = self.survey.mjd_max;
+                if t_hi > t_lo {
+                    for inst in instances.iter_mut() {
+                        inst.t_exp = t_lo + rng.random::<f64>() * (t_hi - t_lo);
+                    }
+                }
+            }
+            if let Some(ref map) = self.skymap {
+                map.place_instances(&mut instances, &self.cosmology, &mut rng);
+            }
+            if let Some(t_exp) = self.trigger_mjd {
+                for inst in instances.iter_mut() {
+                    inst.t_exp = t_exp;
+                }
+            }
+
             let pop_z_max = pop
                 .z_max()
                 .max(instances.iter().map(|i| i.z).fold(0.0_f64, f64::max));
 
-            if pop_z_max > 0.0 {
-                grid = EfficiencyGrid::new(vec![GridAxis::uniform(
-                    "z",
-                    0.0,
-                    pop_z_max * 1.05,
-                    self.n_z_bins,
-                )]);
-            }
+            let mut grid = EfficiencyGrid::new(vec![GridAxis::uniform(
+                "z",
+                0.0,
+                (pop_z_max * 1.05).max(1e-6),
+                self.n_z_bins,
+            )]);
 
-            // Determine which model to use.
-            let type_name = pop.transient_type().to_string();
-            let model = self.models.get(&type_name);
+            // Determine which model to use: prefer exact population label, fall back to transient type name.
+            let model = self
+                .models
+                .get(&pop_label)
+                .or_else(|| self.models.get(&base_label))
+                .or_else(|| self.models.get(&type_name));
 
             if model.is_none() {
-                log::warn!("No model configured for type '{}', skipping.", type_name);
+                log::warn!(
+                    "No model configured for label '{}' (type '{}'), skipping.",
+                    pop_label,
+                    type_name
+                );
                 continue;
             }
             let model = model.unwrap();
@@ -344,7 +428,9 @@ impl SimulationPipeline {
                 0.0
             };
 
-            let unbinned_vt_opt: Option<f64> = if self.n_transients > 0
+            let unbinned_vt_opt: Option<f64> = if self.skymap.is_some() {
+                Some(0.0)
+            } else if self.n_transients > 0
                 && pop.unbinned_vt_weight(0.0, &self.cosmology).is_some()
             {
                 let sum_v_weights: f64 = detection_results
@@ -354,48 +440,56 @@ impl SimulationPipeline {
                         pop.unbinned_vt_weight(instances[*idx].z, &self.cosmology)
                     })
                     .sum();
-                Some(self.survey.duration_years * sum_v_weights / self.n_transients as f64)
+                Some(injection_duration_years * sum_v_weights / self.n_transients as f64)
             } else {
                 None
             };
 
-            let (rate_per_year, detections_total, recovery) =
-                if let Some(effective_vt) = unbinned_vt_opt {
-                    let det_total = pop.volumetric_rate() * effective_vt;
-                    let det_yr = if self.survey.duration_years > 0.0 {
-                        det_total / self.survey.duration_years
-                    } else {
-                        0.0
-                    };
-                    let rec =
-                        recover_rate_from_vt(effective_vt, det_total, pop.volumetric_rate());
-                    (det_yr, det_total, rec)
+            let (rate_per_year, detections_total, recovery) = if self.skymap.is_some() {
+                (0.0, 0.0, None)
+            } else if let Some(effective_vt) = unbinned_vt_opt {
+                let det_total = pop.volumetric_rate() * effective_vt;
+                let det_yr = if self.survey.duration_years > 0.0 {
+                    det_total / self.survey.duration_years
                 } else {
-                    let unit_rate = compute_rate_with_evolution(
-                        &eff_vs_z,
-                        1.0,
-                        omega_full_sky,
-                        &self.cosmology,
-                        |z| pop.rate_evolution(z),
-                    );
-                    let effective_vt = unit_rate * self.survey.duration_years;
-                    let det_total = pop.volumetric_rate() * effective_vt;
-                    let det_yr = unit_rate * pop.volumetric_rate();
-                    let rec =
-                        recover_rate_from_vt(effective_vt, det_total, pop.volumetric_rate());
-                    (det_yr, det_total, rec)
+                    0.0
                 };
+                let rec =
+                    Some(recover_rate_from_vt(effective_vt, det_total, pop.volumetric_rate()));
+                (det_yr, det_total, rec)
+            } else {
+                let unit_rate = compute_rate_with_evolution(
+                    &eff_vs_z,
+                    1.0,
+                    omega_full_sky,
+                    &self.cosmology,
+                    |z| pop.rate_evolution(z),
+                );
+                let effective_vt = unit_rate * injection_duration_years;
+                let det_total = pop.volumetric_rate() * effective_vt;
+                let det_yr = if self.survey.duration_years > 0.0 {
+                    det_total / self.survey.duration_years
+                } else {
+                    0.0
+                };
+                let rec =
+                    Some(recover_rate_from_vt(effective_vt, det_total, pop.volumetric_rate()));
+                (det_yr, det_total, rec)
+            };
 
             rate_summaries.push(RateSummary {
-                transient_type: type_name,
+                transient_type: pop_label.clone(),
                 volumetric_rate: pop.volumetric_rate(),
                 detections_per_year: rate_per_year,
                 detections_total,
                 overall_efficiency: overall_eff,
                 survey_omega_sr: survey_omega,
                 z_max: pop_z_max,
-                recovery: Some(recovery),
+                recovery,
             });
+
+            last_grid = grid.clone();
+            efficiency_grids.insert(pop_label, grid);
 
             // Collect results.
             for (inst_idx, det) in detection_results {
@@ -414,7 +508,8 @@ impl SimulationPipeline {
 
         SimulationResult {
             rate_summaries,
-            efficiency_grid: grid,
+            efficiency_grid: last_grid,
+            efficiency_grids,
             detection_results: all_detection_results,
             n_simulated,
             n_detected,
