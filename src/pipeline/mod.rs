@@ -112,7 +112,11 @@ impl SimulationPipeline {
     }
 
     pub fn with_pre_survey_padding_days(mut self, padding_days: f64) -> Self {
-        self.pre_survey_padding_days = padding_days.max(0.0);
+        self.pre_survey_padding_days = if padding_days.is_finite() {
+            padding_days.max(0.0)
+        } else {
+            0.0
+        };
         self
     }
 
@@ -159,8 +163,18 @@ impl SimulationPipeline {
             EfficiencyGrid::new(vec![GridAxis::uniform("z", 0.0, 1.0, self.n_z_bins)]);
         let mut efficiency_grids: HashMap<String, EfficiencyGrid> = HashMap::new();
         let mut label_counts: HashMap<String, usize> = HashMap::new();
-        let pad_days = self.pre_survey_padding_days.max(0.0);
-        let injection_duration_years = if self.survey.duration_years > 0.0 || pad_days > 0.0 {
+        let mut used_labels: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let pad_days = if self.pre_survey_padding_days.is_finite() {
+            self.pre_survey_padding_days.max(0.0)
+        } else {
+            0.0
+        };
+        let has_valid_mjd_span = self.survey.mjd_min.is_finite()
+            && self.survey.mjd_max.is_finite()
+            && self.survey.mjd_max >= self.survey.mjd_min;
+        let injection_duration_years = if has_valid_mjd_span
+            && (self.survey.duration_years > 0.0 || pad_days > 0.0)
+        {
             ((self.survey.mjd_max - (self.survey.mjd_min - pad_days)) / 365.25).max(0.0)
         } else {
             0.0
@@ -173,11 +187,16 @@ impl SimulationPipeline {
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| type_name.clone());
             let count = label_counts.entry(base_label.clone()).or_insert(0);
-            *count += 1;
-            let pop_label = if *count == 1 {
-                base_label.clone()
-            } else {
-                format!("{}_{}", base_label, *count)
+            let pop_label = loop {
+                *count += 1;
+                let candidate = if *count == 1 {
+                    base_label.clone()
+                } else {
+                    format!("{}_{}", base_label, *count)
+                };
+                if used_labels.insert(candidate.clone()) {
+                    break candidate;
+                }
             };
 
             log::info!(

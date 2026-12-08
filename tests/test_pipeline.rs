@@ -180,3 +180,77 @@ fn test_labeled_catalog_fallback_preserves_rate_evolution_and_padding() {
     let rs_padded = run_case(3.0, 5.0);
     assert!(rs_padded.detections_total > rs_evol.detections_total);
 }
+
+#[test]
+fn test_unique_label_collision_avoidance_and_empty_or_nonfinite_padding_safety() {
+    let obs = vec![
+        SurveyObservation {
+            obs_id: 0,
+            coord: SkyCoord::new(180.0, 0.0),
+            mjd: 60000.0,
+            band: Band::new("r"),
+            five_sigma_depth: 25.0,
+            seeing_fwhm: 1.0,
+            exposure_time: 30.0,
+            airmass: 1.1,
+            sky_brightness: 21.0,
+            night: 0,
+        },
+        SurveyObservation {
+            obs_id: 1,
+            coord: SkyCoord::new(180.0, 0.0),
+            mjd: 60001.0,
+            band: Band::new("r"),
+            five_sigma_depth: 25.0,
+            seeing_fwhm: 1.0,
+            exposure_time: 30.0,
+            airmass: 1.1,
+            sky_brightness: 21.0,
+            night: 1,
+        },
+    ];
+    let criteria = DetectionCriteria {
+        min_detections: 1,
+        min_bands: 1,
+        min_per_band: 1,
+        noiseless: true,
+        ..Default::default()
+    };
+
+    let store = SurveyStore::new(obs, 4).with_fov_radius(180.0);
+    let mut pipe = SimulationPipeline::new(store, criteria.clone(), 20, 42)
+        .with_pre_survey_padding_days(f64::INFINITY);
+    pipe.add_population(Box::new(KilonovaPopulation::new(50.0, 0.05, -18.0, 60000.0, 60001.0)));
+    pipe.add_labeled_population(
+        "Kilonova_2",
+        Box::new(KilonovaPopulation::new(25.0, 0.05, -18.0, 60000.0, 60001.0)),
+    );
+    pipe.add_population(Box::new(KilonovaPopulation::new(10.0, 0.05, -18.0, 60000.0, 60001.0)));
+    pipe.add_model(
+        "Kilonova",
+        Box::new(ParametricModel::new().with_model(lightcurve_fitting::SviModelName::MetzgerKN)),
+    );
+    pipe.add_model(
+        "Kilonova_2",
+        Box::new(ParametricModel::new().with_model(lightcurve_fitting::SviModelName::MetzgerKN)),
+    );
+
+    let res = pipe.run();
+    let labels: Vec<&str> = res.rate_summaries.iter().map(|r| r.transient_type.as_str()).collect();
+    assert_eq!(labels, vec!["Kilonova", "Kilonova_2", "Kilonova_3"]);
+    assert_eq!(res.efficiency_grids.len(), 3);
+    assert!(res.rate_summaries.iter().all(|r| r.detections_total.is_finite() && r.detections_per_year.is_finite()));
+
+    // Empty SurveyStore + positive padding must remain finite (0.0 rates, no NaN).
+    let empty_store = SurveyStore::new(Vec::new(), 4);
+    let mut empty_pipe =
+        SimulationPipeline::new(empty_store, criteria, 10, 42).with_pre_survey_padding_days(5.0);
+    empty_pipe.add_population(Box::new(KilonovaPopulation::new(50.0, 0.05, -18.0, 60000.0, 60001.0)));
+    empty_pipe.add_model(
+        "Kilonova",
+        Box::new(ParametricModel::new().with_model(lightcurve_fitting::SviModelName::MetzgerKN)),
+    );
+    let empty_res = empty_pipe.run();
+    assert_eq!(empty_res.rate_summaries[0].detections_total, 0.0);
+    assert_eq!(empty_res.rate_summaries[0].detections_per_year, 0.0);
+}

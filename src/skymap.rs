@@ -174,10 +174,32 @@ pub fn bayestar_conditional_cdf(d_max: f64, mu: f64, sigma: f64) -> f64 {
     };
 
     let mu2_sig2 = mu * mu + sigma * sigma;
-    let numer = mu2_sig2 * delta_phi + sigma * (mu * phi0 - (mu + d_max) * phi1);
     let denom = mu2_sig2 * tail0 + mu * sigma * phi0;
+    if denom <= 0.0 || !denom.is_finite() {
+        return 0.0;
+    }
 
-    if denom <= 0.0 || !numer.is_finite() || !denom.is_finite() {
+    // When d_max << sigma, the closed-form antiderivative subtracts two O(d_max / sigma) terms
+    // to recover an O((d_max / sigma)^3) integral; integrate the non-negative density directly.
+    let numer = if d_max < 0.05 * sigma {
+        const N_SMALL: usize = 64;
+        let h = d_max / N_SMALL as f64;
+        let pref = inv_sqrt_2pi / sigma;
+        let f = |r: f64| -> f64 {
+            let u = (r - mu) / sigma;
+            pref * r * r * (-0.5 * u * u).exp()
+        };
+        let mut s = f(0.0) + f(d_max);
+        for k in 1..N_SMALL {
+            let w = if k % 2 == 1 { 4.0 } else { 2.0 };
+            s += w * f(k as f64 * h);
+        }
+        s * (h / 3.0)
+    } else {
+        mu2_sig2 * delta_phi + sigma * (mu * phi0 - (mu + d_max) * phi1)
+    };
+
+    if !numer.is_finite() {
         return 0.0;
     }
     (numer / denom).clamp(0.0, 1.0)
@@ -356,14 +378,43 @@ impl Skymap {
         if !(mu.is_finite() && sigma.is_finite() && sigma > 0.0) {
             return None;
         }
+        // Exact positive mode of d^2 * exp(-(d - mu)^2 / (2 * sigma^2)) on d > 0:
+        // d^2 - mu * d - 2 * sigma^2 = 0.
+        let hypot_term = mu.hypot(2.0 * std::f64::consts::SQRT_2 * sigma);
+        let d_mode = if mu >= 0.0 {
+            0.5 * (mu + hypot_term)
+        } else {
+            (4.0 * sigma * sigma) / (hypot_term - mu)
+        };
+        if !(d_mode.is_finite() && d_mode > 0.0) {
+            return None;
+        }
+
+        let d_lo = (d_mode - 6.0 * sigma).max(0.0);
+        let d_hi = if mu >= 0.0 {
+            d_mode + 6.0 * sigma
+        } else {
+            (d_mode + 6.0 * sigma).min(16.0 * d_mode)
+        };
+        if !(d_hi > d_lo) {
+            return None;
+        }
+
         const N: usize = 512;
-        let step = (mu.max(0.0) + 6.0 * sigma) / N as f64;
+        let step = (d_hi - d_lo) / N as f64;
+        let inv_sig2 = 1.0 / (sigma * sigma);
         let mut cdf = Vec::with_capacity(N);
         let mut total = 0.0;
         for k in 0..N {
-            let d = (k as f64 + 0.5) * step;
-            let x = (d - mu) / sigma;
-            total += d * d * (-0.5 * x * x).exp();
+            let d = d_lo + (k as f64 + 0.5) * step;
+            let ratio = d / d_mode;
+            // Normalized to 1.0 at d = d_mode via difference of squares to prevent exp() underflow
+            // across extreme positive or negative BAYESTAR DISTMU pixels.
+            let delta_exp = -0.5 * (d - d_mode) * (d + d_mode - 2.0 * mu) * inv_sig2;
+            let w = ratio * ratio * delta_exp.exp();
+            if w.is_finite() && w > 0.0 {
+                total += w;
+            }
             cdf.push(total);
         }
         if !(total > 0.0) {
@@ -371,7 +422,7 @@ impl Skymap {
         }
         let u = rng.random::<f64>() * total;
         let k = cdf.partition_point(|c| *c <= u).min(N - 1);
-        Some((k as f64 + rng.random::<f64>()) * step)
+        Some(d_lo + (k as f64 + rng.random::<f64>()) * step)
     }
 
     /// Compute the 90% credible area in square degrees.
@@ -449,6 +500,7 @@ impl Skymap {
             .enumerate()
             .filter(|(_, &c)| c)
             .map(|(i, _)| self.prob[i])
+            .filter(|p| p.is_finite() && *p > 0.0)
             .sum();
 
         let pixel_area_sr = 4.0 * std::f64::consts::PI / (self.npix() as f64);
@@ -487,21 +539,28 @@ impl Skymap {
             None => return 0.0,
         };
 
+        let n = self
+            .npix()
+            .min(covered.len())
+            .min(d_max_per_pixel.len())
+            .min(distmu.len())
+            .min(distsigma.len());
         let mut prob_3d = 0.0;
 
-        for (i, &is_covered) in covered.iter().enumerate() {
-            if !is_covered || self.prob[i] < 1e-12 {
+        for (i, &is_covered) in covered.iter().enumerate().take(n) {
+            let p = self.prob[i];
+            if !is_covered || !p.is_finite() || p < 1e-12 {
                 continue;
             }
             let d_max = d_max_per_pixel[i];
-            if d_max <= 0.0 {
+            if !d_max.is_finite() || d_max <= 0.0 {
                 continue;
             }
 
             let mu = distmu[i];
             let sigma = distsigma[i];
             let cdf = bayestar_conditional_cdf(d_max, mu, sigma);
-            prob_3d += self.prob[i] * cdf;
+            prob_3d += p * cdf;
         }
 
         prob_3d
@@ -570,9 +629,12 @@ impl Skymap {
         }
 
         // 2D statistics
-        let prob_2d: f64 = covered.iter().enumerate()
+        let prob_2d: f64 = covered
+            .iter()
+            .enumerate()
             .filter(|(_, &c)| c)
             .map(|(i, _)| self.prob[i])
+            .filter(|p| p.is_finite() && *p > 0.0)
             .sum();
         let pixel_area_sr = 4.0 * std::f64::consts::PI / (npix as f64);
         let pixel_area_deg2 = pixel_area_sr * (180.0 / std::f64::consts::PI).powi(2);
@@ -614,17 +676,23 @@ impl Skymap {
             None => return 0.0,
         };
 
+        let n = self
+            .npix()
+            .min(covered.len())
+            .min(distmu.len())
+            .min(distsigma.len());
         let mut prob_3d = 0.0;
 
-        for (i, &is_covered) in covered.iter().enumerate() {
-            if !is_covered || self.prob[i] < 1e-12 {
+        for (i, &is_covered) in covered.iter().enumerate().take(n) {
+            let p = self.prob[i];
+            if !is_covered || !p.is_finite() || p < 1e-12 {
                 continue;
             }
 
             let mu = distmu[i];
             let sigma = distsigma[i];
             let cdf = bayestar_conditional_cdf(d_max_mpc, mu, sigma);
-            prob_3d += self.prob[i] * cdf;
+            prob_3d += p * cdf;
         }
 
         prob_3d
@@ -785,5 +853,76 @@ mod tests {
                 );
             }
         }
+
+        // Small d_max << sigma regime must avoid O(d_max / sigma) subtractive cancellation.
+        for &(mu, sigma, d_max) in &[
+            (100.0, 60.0, 0.01),
+            (100.0, 60.0, 0.001),
+            (-249.0, 50.0, 0.01),
+        ] {
+            let analytic = bayestar_conditional_cdf(d_max, mu, sigma);
+            let r_top = mu.max(0.0) + 14.0 * sigma + 4.0 * d_max;
+            let peak = mu.max(0.0);
+            let simpson = |upper: f64| -> f64 {
+                const N_STEPS: usize = 8000;
+                let h = upper / N_STEPS as f64;
+                let u_peak = (peak - mu) / sigma;
+                let f = |r: f64| -> f64 {
+                    let u = (r - mu) / sigma;
+                    r * r * (-0.5 * (u * u - u_peak * u_peak)).exp()
+                };
+                let mut s = f(0.0) + f(upper);
+                for k in 1..N_STEPS {
+                    let w = if k % 2 == 1 { 4.0 } else { 2.0 };
+                    s += w * f(k as f64 * h);
+                }
+                s * (h / 3.0)
+            };
+            let numeric = simpson(d_max) / simpson(r_top);
+            let rel_err = (analytic - numeric).abs() / numeric;
+            assert!(
+                rel_err < 1e-9,
+                "Small-d_max BAYESTAR CDF cancellation for (mu={mu}, sigma={sigma}, d_max={d_max}): analytic={analytic:.6e}, numeric={numeric:.6e}, rel_err={rel_err:.3e}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_place_instances_extreme_negative_distmu_no_underflow() {
+        use rand::SeedableRng;
+        // Steep low-distance BAYESTAR ansatz pixel: mu = -2000 Mpc, sigma = 50 Mpc (mode ~2.5 Mpc, 99.9985% < 20 Mpc).
+        let nside = 1u32;
+        let npix = 12usize;
+        let skymap = Skymap::from_arrays(
+            nside,
+            vec![1.0 / npix as f64; npix],
+            Some(vec![-2000.0; npix]),
+            Some(vec![50.0; npix]),
+            None,
+        )
+        .unwrap();
+
+        let cosmo = Cosmology::default();
+        let mut rng = rand::rngs::SmallRng::seed_from_u64(7);
+        let mut instances: Vec<TransientInstance> = (0..200)
+            .map(|_| TransientInstance {
+                coord: SkyCoord::new(0.0, 0.0),
+                z: 0.45,
+                d_l: 2500.0,
+                t_exp: 60000.0,
+                peak_abs_mag: -16.0,
+                transient_type: crate::types::TransientType::Kilonova,
+                model_params: std::collections::HashMap::new(),
+                mw_extinction_av: 0.0,
+                host_extinction_av: 0.0,
+            })
+            .collect();
+
+        skymap.place_instances(&mut instances, &cosmo, &mut rng);
+        assert!(
+            instances.iter().all(|inst| inst.d_l > 0.0 && inst.d_l < 40.0 && inst.z < 0.01),
+            "Expected all distances placed in steep <40 Mpc posterior, got max d_l = {}",
+            instances.iter().map(|i| i.d_l).fold(0.0, f64::max)
+        );
     }
 }
