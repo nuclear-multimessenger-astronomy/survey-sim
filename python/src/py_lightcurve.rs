@@ -47,13 +47,18 @@ impl PyMetzgerKNModel {
 pub struct PyParametricModel {
     pub(crate) model_override: Option<lightcurve_fitting::SviModelName>,
     pub(crate) max_phase_days: Option<f64>,
+    pub(crate) color_offsets: HashMap<String, f64>,
 }
 
 #[pymethods]
 impl PyParametricModel {
     #[new]
-    #[pyo3(signature = (model_name=None, max_phase_days=None))]
-    fn new(model_name: Option<String>, max_phase_days: Option<f64>) -> PyResult<Self> {
+    #[pyo3(signature = (model_name=None, max_phase_days=None, color_offsets=None))]
+    fn new(
+        model_name: Option<String>,
+        max_phase_days: Option<f64>,
+        color_offsets: Option<HashMap<String, f64>>,
+    ) -> PyResult<Self> {
         let model_override = match model_name {
             Some(ref name) => Some(parse_svi_model_name(name).ok_or_else(|| {
                 pyo3::exceptions::PyValueError::new_err(format!(
@@ -66,6 +71,7 @@ impl PyParametricModel {
         Ok(Self {
             model_override,
             max_phase_days,
+            color_offsets: color_offsets.unwrap_or_default(),
         })
     }
 }
@@ -79,6 +85,9 @@ impl PyParametricModel {
         };
         if let Some(mp) = self.max_phase_days {
             model = model.with_max_phase(mp);
+        }
+        for (band, &offset) in &self.color_offsets {
+            model = model.with_color_offset(band, offset);
         }
         model
     }

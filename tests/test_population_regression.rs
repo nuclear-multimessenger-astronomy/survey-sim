@@ -151,10 +151,10 @@ fn run_parametric_class_regression(
     let instances = pop.generate(n_instances, &mut rng);
     assert_eq!(instances.len(), n_instances, "{}: wrong instance count", spec.name);
 
-    let max_phase = model.max_phase_days_for_type(pop.transient_type());
     let mut distinct_shapes: HashSet<(i64, i64)> = HashSet::new();
 
     for (idx, inst) in instances.iter().enumerate() {
+        let max_phase = model.max_phase_days_for_instance(inst);
         let (rest_times, mags_by_band) =
             evaluate_multiband_grid(&model, inst, max_phase, spec.step_rest_days, BANDS);
 
@@ -289,10 +289,11 @@ fn run_parametric_class_regression(
     inst_hi.z = z_hi;
     inst_hi.d_l = cosmo.luminosity_distance(z_hi);
 
+    let max_phase_z = model.max_phase_days_for_instance(&inst_lo);
     let (rest_lo, mags_lo) =
-        evaluate_multiband_grid(&model, &inst_lo, max_phase, spec.step_rest_days, &["r"]);
+        evaluate_multiband_grid(&model, &inst_lo, max_phase_z, spec.step_rest_days, &["r"]);
     let (rest_hi, mags_hi) =
-        evaluate_multiband_grid(&model, &inst_hi, max_phase, spec.step_rest_days, &["r"]);
+        evaluate_multiband_grid(&model, &inst_hi, max_phase_z, spec.step_rest_days, &["r"]);
 
     let met_lo = measure_curve(&rest_lo, &mags_lo["r"]);
     let met_hi = measure_curve(&rest_hi, &mags_hi["r"]);
@@ -382,16 +383,21 @@ fn regression_sn_ii_villar() {
         &ClassSpec {
             name: "SNII(Villar)",
             model_override: None,
-            step_rest_days: 0.2,
-            // SupernovaIIPopulation draws explicit t0 ~ N(0, 10) clamped [-30, 30].
-            t_pk_bounds: (0.0, 85.0),
+            step_rest_days: 0.1,
+            // SupernovaIIPopulation sets explosion-relative t0 via villar_t0_for_onset (1% onset).
+            t_pk_bounds: (0.05, 85.0),
             t_half_fade_bounds: (5.0, 90.0),
-            min_onset_delta_mag: None,
+            min_onset_delta_mag: Some(4.0),
             exact_peak_normalized: true,
             min_distinct_shapes: 25,
         },
         50,
         103,
+    );
+    // Every SN II must have positive explosion-relative t0 (no pre-exploded t0 <= 0 step-ons).
+    assert!(
+        insts.iter().all(|i| i.model_params["t0"] > 0.0),
+        "All SupernovaIIPopulation draws must have explosion-relative t0 > 0"
     );
     // Instances with positive t0 and moderate tau_rise must rise from a fainter onset.
     let model = default_color_model(None);
@@ -414,7 +420,7 @@ fn regression_sn_ii_villar() {
 #[test]
 fn regression_sn_iib_shock_cooling_bazin() {
     let pop = SupernovaIIbPopulation::new(1200.0, 0.15, -16.5, 60000.0, 60100.0);
-    run_parametric_class_regression(
+    let insts = run_parametric_class_regression(
         &pop,
         &ClassSpec {
             name: "SNIIb(Bazin)",
@@ -429,6 +435,17 @@ fn regression_sn_iib_shock_cooling_bazin() {
         40,
         104,
     );
+    // Verify empirical 56Ni/56Co core diffusion parameters are populated for two-component models.
+    for inst in &insts {
+        let m_ni = 10_f64.powf(inst.model_params["log10_mni"]);
+        let tau_m = inst.model_params["tau_m"];
+        let v_phot = inst.model_params["v_phot"];
+        let t0_gamma = inst.model_params["t_0"];
+        assert!((0.025..=0.22).contains(&m_ni), "SN IIb M_Ni out of bounds: {m_ni}");
+        assert!((9.0..=22.0).contains(&tau_m), "SN IIb tau_m out of bounds: {tau_m}");
+        assert!((0.55..=1.40).contains(&v_phot), "SN IIb v_phot out of bounds: {v_phot}");
+        assert!((20.0..=55.0).contains(&t0_gamma), "SN IIb t_0 out of bounds: {t0_gamma}");
+    }
 }
 
 #[test]
@@ -536,14 +553,14 @@ fn regression_shocked_cocoon_bazin() {
 #[test]
 fn regression_tde_gaussian_and_luminosity_function() {
     let pop_gauss = TdePopulation::new(100.0, 0.5, -19.5, 60000.0, 60100.0);
-    run_parametric_class_regression(
+    let tde_insts = run_parametric_class_regression(
         &pop_gauss,
         &ClassSpec {
             name: "TDE(Gaussian)",
             model_override: None,
             step_rest_days: 0.5,
             t_pk_bounds: (10.0, 290.0),
-            t_half_fade_bounds: (5.0, 355.0),
+            t_half_fade_bounds: (5.0, 600.0),
             min_onset_delta_mag: Some(4.8),
             exact_peak_normalized: true,
             min_distinct_shapes: 20,
@@ -551,6 +568,20 @@ fn regression_tde_gaussian_and_luminosity_function() {
         35,
         110,
     );
+    // Verify slow power-law TDE tails decay by >= 2.0 mag before hitting max_phase_days (no bright cliff).
+    let tde_model = default_color_model(None);
+    for (idx, inst) in tde_insts.iter().enumerate() {
+        let mp = tde_model.max_phase_days_for_instance(inst);
+        let (_, mags) = evaluate_multiband_grid(&tde_model, inst, mp, 1.0, &["r"]);
+        let r = &mags["r"];
+        let m_pk = r.iter().copied().fold(f64::INFINITY, f64::min);
+        let m_end = *r.last().unwrap();
+        assert!(
+            m_end - m_pk >= 2.0,
+            "TDE inst {idx}: truncated at max_phase={mp:.1} d while only {:.2} mag below peak",
+            m_end - m_pk
+        );
+    }
 
     // Also verify Yao+2023 broken power-law LF & Karmen+2026 evolved LF populations.
     let pop_lf = TdePopulation::from_luminosity_function(0.8, 60000.0, 60100.0);
@@ -561,7 +592,7 @@ fn regression_tde_gaussian_and_luminosity_function() {
             model_override: None,
             step_rest_days: 0.5,
             t_pk_bounds: (10.0, 290.0),
-            t_half_fade_bounds: (5.0, 355.0),
+            t_half_fade_bounds: (5.0, 600.0),
             min_onset_delta_mag: Some(4.8),
             exact_peak_normalized: true,
             min_distinct_shapes: 15,
@@ -705,9 +736,9 @@ fn regression_afterglow_and_blastwave_self_contained() {
         &ClassSpec {
             name: "Afterglow(Parametric)",
             model_override: Some(SviModelName::Afterglow),
-            step_rest_days: 0.1,
-            t_pk_bounds: (1.0, 45.0),
-            t_half_fade_bounds: (0.3, 50.0),
+            step_rest_days: 0.01,
+            t_pk_bounds: (0.03, 45.0),
+            t_half_fade_bounds: (0.03, 50.0),
             min_onset_delta_mag: Some(4.8),
             exact_peak_normalized: true,
             min_distinct_shapes: 20,
