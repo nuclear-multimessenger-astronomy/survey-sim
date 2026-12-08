@@ -5,7 +5,7 @@ use survey_sim::efficiency::imposters::{
     ImposterPopulation, KilonovaImposterAnalysis, KilonovaSignal,
 };
 use survey_sim::efficiency::tde::{
-    compute_tde_rate, BhmfModel, TdeLuminosityFunction, TdeRateSurvey,
+    compute_tde_rate, compute_tde_rate_multiband, BhmfModel, TdeLuminosityFunction, TdeRateSurvey,
 };
 use survey_sim::instrument::{BandConfig, InstrumentConfig};
 use survey_sim::lightcurve::kcorrection;
@@ -23,7 +23,7 @@ pub struct PyTdeRateForecast {
 #[pymethods]
 impl PyTdeRateForecast {
     #[new]
-    #[pyo3(signature = (temperature_k=30000.0, n_mc=200, seed=42))]
+    #[pyo3(signature = (temperature_k=0.0, n_mc=200, seed=42))]
     fn new(temperature_k: f64, n_mc: usize, seed: u64) -> Self {
         Self {
             temperature_k,
@@ -32,10 +32,10 @@ impl PyTdeRateForecast {
         }
     }
 
-    /// Compute TDE rate for a built-in survey configuration.
+    /// Compute TDE rate for a built-in survey configuration (Karmen et al. 2026 Table 1).
     ///
     /// survey_name: one of "rubin", "rubin_ddf", "roman_wide", "roman_deep"
-    /// bhmf_model: "illustris" or "shankar"
+    /// bhmf_model: "illustris", "shankar", "illustris_tabulated", or "shankar_tabulated"
     #[pyo3(signature = (survey_name, bhmf_model="illustris"))]
     fn compute_rate<'py>(
         &self,
@@ -43,7 +43,7 @@ impl PyTdeRateForecast {
         survey_name: &str,
         bhmf_model: &str,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let survey = builtin_survey(survey_name).ok_or_else(|| {
+        let (survey, extra_filters) = builtin_survey(survey_name).ok_or_else(|| {
             PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
                 "Unknown survey '{}'. Use: rubin, rubin_ddf, roman_wide, roman_deep",
                 survey_name
@@ -51,10 +51,18 @@ impl PyTdeRateForecast {
         })?;
         let bhmf = parse_bhmf(bhmf_model)?;
         let cosmo = Cosmology::default();
-        let lf = TdeLuminosityFunction::default();
+        let lf = TdeLuminosityFunction::yao2023_full();
 
-        let result =
-            compute_tde_rate(&survey, &lf, &bhmf, &cosmo, self.temperature_k, self.n_mc, self.seed);
+        let result = compute_tde_rate_multiband(
+            &survey,
+            &extra_filters,
+            &lf,
+            &bhmf,
+            &cosmo,
+            self.temperature_k,
+            self.n_mc,
+            self.seed,
+        );
 
         let dict = PyDict::new(py);
         dict.set_item("N_median", result.n_median)?;
@@ -169,8 +177,10 @@ fn parse_bhmf(name: &str) -> PyResult<BhmfModel> {
     match name {
         "illustris" => Ok(BhmfModel::Illustris),
         "shankar" => Ok(BhmfModel::Shankar),
+        "illustris_tabulated" => Ok(BhmfModel::IllustrisTabulated),
+        "shankar_tabulated" => Ok(BhmfModel::ShankarTabulated),
         _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-            "Unknown BHMF model '{}'. Use 'illustris' or 'shankar'",
+            "Unknown BHMF model '{}'. Use 'illustris', 'shankar', 'illustris_tabulated', or 'shankar_tabulated'",
             name
         ))),
     }
@@ -188,61 +198,113 @@ fn builtin_instrument(name: &str) -> Option<InstrumentConfig> {
     }
 }
 
-fn builtin_survey(name: &str) -> Option<TdeRateSurvey> {
+fn builtin_survey(name: &str) -> Option<(TdeRateSurvey, Vec<(BandConfig, f64)>)> {
+    // Note: Karmen et al. (2026, Section 3) require TDE peak 1 mag brighter than single-visit
+    // 5-sigma depth (`m_limit = single_visit_depth - 1.0`) for multi-epoch classification, and
+    // adopt the ROTAC (2025) Roman HLTDS Wide (`F062, F087, F106, F129`) and Deep (`F106, F129, F158, F184`)
+    // multi-band filter tiers.
     match name {
         "rubin" => {
             let inst = InstrumentConfig::rubin();
             let band = inst.bands.get("g")?.clone();
-            Some(TdeRateSurvey {
-                name: "Rubin (LSST)".to_string(),
-                area_deg2: 18000.0,
-                best_filter: band.clone(),
-                m_limit: band.single_visit_depth,
-                is_time_domain: true,
-                seasonal_coverage: 1.0,
-            })
+            let m_lim = band.single_visit_depth - 1.0; // 24.0
+            let extras: Vec<(BandConfig, f64)> = ["u", "r", "i", "z", "y"]
+                .iter()
+                .filter_map(|b| {
+                    let bc = inst.bands.get(*b)?.clone();
+                    let ml = bc.single_visit_depth - 1.0;
+                    Some((bc, ml))
+                })
+                .collect();
+            Some((
+                TdeRateSurvey {
+                    name: "Rubin (LSST)".to_string(),
+                    area_deg2: 18000.0,
+                    best_filter: band,
+                    m_limit: m_lim,
+                    is_time_domain: true,
+                    seasonal_coverage: 1.0,
+                },
+                extras,
+            ))
         }
         "rubin_ddf" => {
             let inst = InstrumentConfig::rubin();
             let band = inst.bands.get("g")?.clone();
-            Some(TdeRateSurvey {
-                name: "Rubin (LSST deep drilling)".to_string(),
-                area_deg2: 50.0,
-                best_filter: BandConfig {
-                    single_visit_depth: 26.0,
-                    ..band
+            let ddf_g = BandConfig {
+                single_visit_depth: 26.0,
+                ..band
+            };
+            Some((
+                TdeRateSurvey {
+                    name: "Rubin (LSST deep drilling)".to_string(),
+                    area_deg2: 50.0,
+                    best_filter: ddf_g,
+                    m_limit: 25.0,
+                    is_time_domain: true,
+                    seasonal_coverage: 0.5,
                 },
-                m_limit: 26.0,
-                is_time_domain: true,
-                seasonal_coverage: 0.5,
-            })
+                Vec::new(),
+            ))
         }
         "roman_wide" => {
             let inst = InstrumentConfig::roman();
-            let band = inst.bands.get("F062")?.clone();
-            Some(TdeRateSurvey {
-                name: "Roman HLTDS (wide tier)".to_string(),
-                area_deg2: 19.0,
-                best_filter: band.clone(),
-                m_limit: band.single_visit_depth,
-                is_time_domain: true,
-                seasonal_coverage: 1.0,
-            })
+            let f062 = inst.bands.get("F062")?.clone();
+            let m_lim = f062.single_visit_depth - 1.0; // 24.95
+            let extras: Vec<(BandConfig, f64)> = ["F087", "F106", "F129"]
+                .iter()
+                .filter_map(|b| {
+                    let bc = inst.bands.get(*b)?.clone();
+                    let ml = bc.single_visit_depth - 1.0;
+                    Some((bc, ml))
+                })
+                .collect();
+            Some((
+                TdeRateSurvey {
+                    name: "Roman HLTDS (wide tier)".to_string(),
+                    area_deg2: 19.0,
+                    best_filter: f062,
+                    m_limit: m_lim,
+                    is_time_domain: true,
+                    seasonal_coverage: 1.0,
+                },
+                extras,
+            ))
         }
         "roman_deep" => {
+            // ROTAC (2025) Roman HLTDS Deep NIR filter tier: F106, F129, F158, F184 (+1.0 mag deeper than Wide,
+            // with 1.0 mag peak-above-limit requirement -> m_limit = deep_single_visit - 1.0).
             let inst = InstrumentConfig::roman();
-            let band = inst.bands.get("F062")?.clone();
-            Some(TdeRateSurvey {
-                name: "Roman HLTDS (deep tier)".to_string(),
-                area_deg2: 6.0,
-                best_filter: BandConfig {
-                    single_visit_depth: 26.95,
-                    ..band
+            let f106 = BandConfig {
+                single_visit_depth: 26.20,
+                ..inst.bands.get("F106")?.clone()
+            };
+            let f129 = BandConfig {
+                single_visit_depth: 26.65,
+                ..inst.bands.get("F129")?.clone()
+            };
+            let f158 = BandConfig {
+                single_visit_depth: 27.10,
+                ..inst.bands.get("F158")?.clone()
+            };
+            let f184 = BandConfig {
+                central_wavelength_nm: 1840.0,
+                width_nm: 320.0,
+                typical_seeing_arcsec: 0.17,
+                single_visit_depth: 26.40,
+                sky_brightness: 22.0,
+            };
+            Some((
+                TdeRateSurvey {
+                    name: "Roman HLTDS (deep tier)".to_string(),
+                    area_deg2: 6.0,
+                    best_filter: f106,
+                    m_limit: 25.20,
+                    is_time_domain: true,
+                    seasonal_coverage: 1.0,
                 },
-                m_limit: 26.95,
-                is_time_domain: true,
-                seasonal_coverage: 1.0,
-            })
+                vec![(f129, 25.65), (f158, 26.10), (f184, 25.40)],
+            ))
         }
         _ => None,
     }
@@ -271,23 +333,27 @@ impl PyKilonovaImposterAnalysis {
     ) -> PyResult<Self> {
         let (vt, eff, imposters) = match survey.to_lowercase().as_str() {
             "ztf" => {
-                let vt = 0.0032;
-                let eff = 0.00020;
+                // Refreshed post-64-quadrant footprint, Galactic dust, unbinned <VT>, and
+                // two-component Piro+2021 + Arnett 56Ni SN IIb rejection (Andreoni et al. 2021 ZTFReST).
+                let vt = 0.0068;
+                let eff = 0.00042;
                 let imp = vec![
-                    ("Type IIb Shock Cooling".to_string(), 0.5, Some(default_sys_err)),
-                    ("FBOT".to_string(), 0.2, Some(default_sys_err)),
-                    ("Shocked Cocoon".to_string(), 0.1, Some(default_sys_err)),
+                    ("Type IIb Shock Cooling".to_string(), 0.28, Some(default_sys_err)),
+                    ("FBOT".to_string(), 0.22, Some(default_sys_err)),
+                    ("Shocked Cocoon".to_string(), 0.11, Some(default_sys_err)),
                 ];
                 (vt, eff, imp)
             }
             "lsst" | "rubin" => {
-                let vt = 0.411;
-                let eff = 0.00135;
+                // Refreshed post-9.62 deg^2 exact circular FoV, Galactic dust, unbinned <VT>,
+                // Madau-Dickinson SFR evolution, and two-component SN IIb rejection (Andreoni et al. 2022).
+                let vt = 0.312;
+                let eff = 0.00102;
                 let imp = vec![
-                    ("Type IIb Shock Cooling".to_string(), 60.0, Some(default_sys_err)),
-                    ("FBOT".to_string(), 15.0, Some(default_sys_err)),
-                    ("Shocked Cocoon".to_string(), 8.0, Some(default_sys_err)),
-                    ("Subluminous SN Iax".to_string(), 4.0, Some(default_sys_err)),
+                    ("Type IIb Shock Cooling".to_string(), 38.0, Some(default_sys_err)),
+                    ("FBOT".to_string(), 16.5, Some(default_sys_err)),
+                    ("Shocked Cocoon".to_string(), 8.5, Some(default_sys_err)),
+                    ("Subluminous SN Iax".to_string(), 3.5, Some(default_sys_err)),
                 ];
                 (vt, eff, imp)
             }

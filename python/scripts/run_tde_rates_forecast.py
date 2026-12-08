@@ -35,10 +35,10 @@ LF_LOG_LBK = 43.13     # break luminosity log10(erg/s)
 LF_GAMMA1 = 0.26       # faint-end slope
 LF_GAMMA2 = 2.58       # bright-end slope
 LF_N0 = 2.87e-7        # Mpc^-3 yr^-1 dex^-1
-LF_LOGLG_OBS_MIN = 42.68  # observed LF range (erg/s)
+LF_LOGLG_OBS_MIN = 42.68  # observed ZTF LF range (erg/s)
 LF_LOGLG_OBS_MAX = 44.68
-LF_LOGLG_MIN = 42.68   # clip to observed range
-LF_LOGLG_MAX = 44.68
+LF_LOGLG_MIN = 41.30      # full Yao+2023 LF range (~3.1e-7 Mpc^-3 yr^-1)
+LF_LOGLG_MAX = 44.70
 
 # Local volumetric rate: 3.1e-7 Mpc^-3 yr^-1 (Yao+2023)
 LOCAL_RATE = 3.1e-7  # Mpc^-3 yr^-1
@@ -77,52 +77,57 @@ print(f"Extrapolated TDE rate (LF, {LF_LOGLG_MIN}-{LF_LOGLG_MAX}): "
 #   log10(tau/days)   ~ U(1.2, 2.3) → tau ~ 16 to 200 days
 
 
-# Filter bandpasses (approximate, nm)
+# Filter bandpasses (approximate top-hat bounds, nm) including ROTAC (2025) Roman HLTDS bands
 FILTER_BANDS = {
-    "g": (400.0, 552.0),     # LSST g-band
-    "F062": (480.0, 760.0),  # Roman F062 (W-band)
-    "F087": (760.0, 977.0),  # Roman F087
+    "u": (320.0, 400.0),
+    "g": (400.0, 552.0),     # LSST g-band (also Yao+2023 rest-frame L_g reference)
+    "r": (552.0, 691.0),
+    "i": (691.0, 818.0),
+    "z": (818.0, 922.0),
+    "y": (922.0, 1020.0),
+    "F062": (480.0, 760.0),  # Roman F062 (R062)
+    "F087": (760.0, 977.0),  # Roman F087 (Z087)
+    "F106": (927.0, 1192.0), # Roman F106 (Y106)
+    "F129": (1131.0, 1454.0),# Roman F129 (J129)
+    "F158": (1380.0, 1774.0),# Roman F158 (H158)
+    "F184": (1683.0, 2000.0),# Roman F184 (ROTAC 2025 Deep NIR)
 }
 
 
-def blackbody_kcorr_broadband(z, T_bb, filter_name):
-    """Broadband K-correction for a blackbody SED through a filter.
+def blackbody_kcorr_broadband(z, T_bb, filter_name, rest_filter="g"):
+    """Cross-band AB photon-counting K-correction K_{gR}(z) (Hogg et al. 2002, Eq. 13).
 
-    K(z) = -2.5 * log10[ integral B_nu(nu*(1+z), T) R(nu) dnu / (1+z)
-                         / integral B_nu(nu, T) R(nu) dnu ]
-
-    Uses a top-hat filter approximation for each band.
+    K_{gR}(z) = -2.5 * log10[ (1 + z) * (int B_nu(nu*(1+z), T) R_R(lam) dlam/lam / int R_R dlam/lam)
+                                      / (int B_nu(nu, T)       R_g(lam) dlam/lam / int R_g dlam/lam) ]
     """
-    h = 6.626e-34   # J·s
-    k_B = 1.381e-23  # J/K
-    c = 3e8          # m/s
+    h = 6.62607015e-34   # J·s
+    k_B = 1.380649e-23   # J/K
+    c = 2.99792458e8     # m/s
 
-    lam_min, lam_max = FILTER_BANDS.get(filter_name, (400.0, 552.0))
-    lam_min *= 1e-9  # nm to m
-    lam_max *= 1e-9
+    q_min, q_max = [x * 1e-9 for x in FILTER_BANDS.get(rest_filter, (400.0, 552.0))]
+    r_min, r_max = [x * 1e-9 for x in FILTER_BANDS.get(filter_name, (400.0, 552.0))]
 
     n_pts = 200
-    lam = np.linspace(lam_min, lam_max, n_pts)
-    nu = c / lam
+    lam_q = np.linspace(q_min, q_max, n_pts)
+    lam_r = np.linspace(r_min, r_max, n_pts)
 
     def planck(nu_arr, T):
-        x = h * nu_arr / (k_B * T)
-        x = np.clip(x, 0, 500)
-        return 2 * h * nu_arr**3 / c**2 / (np.exp(x) - 1)
+        x = np.clip(h * nu_arr / (k_B * T), 1e-12, 500.0)
+        return 2.0 * h * (nu_arr ** 3) / (c ** 2) / np.expm1(x)
 
-    # Rest-frame flux through filter
-    F_rest = np.trapezoid(planck(nu, T_bb), nu)
-    # Observer-frame flux: each nu probes rest-frame nu*(1+z)
-    F_obs = np.trapezoid(planck(nu * (1 + z), T_bb), nu) / (1 + z)
+    F_rest = np.trapezoid(planck(c / lam_q, T_bb) / lam_q, lam_q) / np.log(q_max / q_min)
+    F_obs = np.trapezoid(planck((c / lam_r) * (1.0 + z), T_bb) / lam_r, lam_r) / np.log(r_max / r_min)
 
-    if F_rest == 0 or F_obs == 0:
-        return 2.5 * np.log10(1 + z)
+    if F_rest <= 0 or F_obs <= 0:
+        return -2.5 * np.log10(1.0 + z)
 
-    return -2.5 * np.log10(F_obs / F_rest)
+    return -2.5 * np.log10((1.0 + z) * F_obs / F_rest)
 
 
-# TDE blackbody temperature: ~30,000 K (van Velzen+2021)
-TDE_T_BB = 30000.0  # K
+# Yao et al. (2023, ApJ 955, L6) empirical optical TDE blackbody temperature quadrature
+TDE_T_GRID = 10.0 ** np.linspace(4.10, 4.65, 9)
+TDE_T_WEIGHTS = np.exp(-0.5 * ((np.log10(TDE_T_GRID) - 4.35) / 0.15) ** 2)
+TDE_T_WEIGHTS /= np.sum(TDE_T_WEIGHTS)
 
 
 # =========================================================================
@@ -167,19 +172,19 @@ def density_evolution(z, alpha=1.5):
 
 
 def dust_obscuration(z):
-    """Dust obscuration factor O(z).
+    """Unobscured optical/UV TDE fraction O(z) (Karmen et al. 2026, ApJ 1006, 20).
 
     f_obsc(z) = f0 + (f_max - f0) / (1 + exp(-k * log(1+z)))
-    O(z) = f_obsc(z) / f_obsc(0)
+    O(z) = (1 - f_obsc(z)) / (1 - f_obsc(0))
     """
     f0 = 0.3
     f_max = 0.9
     k = 0.7
 
-    def f_obsc(z):
-        return f0 + (f_max - f0) / (1 + np.exp(-k * np.log(1 + z)))
+    def f_obsc(zp):
+        return f0 + (f_max - f0) / (1.0 + np.exp(-k * np.log(1.0 + zp)))
 
-    return f_obsc(z) / f_obsc(0)
+    return (1.0 - f_obsc(z)) / (1.0 - f_obsc(0.0))
 
 
 def imf_evolution(z):
@@ -234,27 +239,29 @@ def z_lyman(lambda_obs_nm):
 SURVEYS = {
     "Rubin (LSST)": {
         "area_deg2": 18000.0,
-        "depth": {"g": 25.0},  # deepest optical filter
+        "depth": {"u": 23.9, "g": 25.0, "r": 24.7, "i": 24.0, "z": 23.3, "y": 22.1},
+        "m_limit_offset": 1.0,  # Karmen+2026 1-mag peak-above-limit completeness criterion
         "best_filter": "g",
         "best_filter_nm": 482.0,
-        "cadence_days": 5.0,  # time-domain survey → eps = 1
+        "cadence_days": 5.0,
         "time_domain": True,
     },
     "Rubin (LSST deep drilling)": {
-        "area_deg2": 50.0,  # DDFs ~50 deg²
-        "depth": {"g": 26.0},  # 1 mag deeper
+        "area_deg2": 50.0,
+        "depth": {"g": 26.0},
+        "m_limit_offset": 1.0,
         "best_filter": "g",
         "best_filter_nm": 482.0,
         "cadence_days": 3.0,
         "time_domain": True,
-        "seasonal_coverage": 0.5,  # each DDF field observable ~6 months/year
+        "seasonal_coverage": 0.5,
     },
     "Roman HLTDS (wide tier)": {
         "area_deg2": 19.0,
         "depth": {
-            "F062": 25.95, "F087": 25.05, "F106": 25.20,
-            "F129": 25.65, "F158": 26.10,
+            "F062": 25.95, "F087": 25.05, "F106": 25.20, "F129": 25.65,
         },
+        "m_limit_offset": 1.0,
         "best_filter": "F062",
         "best_filter_nm": 620.0,
         "cadence_days": 5.0,
@@ -262,12 +269,13 @@ SURVEYS = {
     },
     "Roman HLTDS (deep tier)": {
         "area_deg2": 6.0,
+        # ROTAC (2025) Roman HLTDS Deep NIR filter tier
         "depth": {
-            "F062": 26.95, "F087": 26.05, "F106": 26.20,
-            "F129": 26.65, "F158": 27.10,
+            "F106": 26.20, "F129": 26.65, "F158": 27.10, "F184": 26.40,
         },
-        "best_filter": "F062",
-        "best_filter_nm": 620.0,
+        "m_limit_offset": 1.0,
+        "best_filter": "F129",
+        "best_filter_nm": 1290.0,
         "cadence_days": 5.0,
         "time_domain": True,
     },
@@ -298,15 +306,16 @@ def tde_visibility_time_vectorized(log_lgs, m_limit, z, d_l_pc):
 
     delta_mag = m_limit - m_peak  # how many mags above threshold
 
-    # Pre-compute average (t_rise + t_decay) / delta_mag for the lightcurve grid
-    log_sigmas = np.linspace(0.4, 1.3, 10)
-    log_taus = np.linspace(1.2, 2.3, 10)
-    sigmas = 10.0 ** log_sigmas
-    taus = 10.0 ** log_taus
+    # Gaussian-weighted ZTF Phase I TDE rise/decay visibility posteriors
+    # (van Velzen et al. 2021, ApJ 908, 4; Hammerstein et al. 2023, ApJ 942, 9)
+    u_grid = np.linspace(-3.0, 3.0, 41)
+    w_grid = np.exp(-0.5 * u_grid ** 2)
+    w_grid /= np.sum(w_grid)
+    sigmas = 10.0 ** np.clip(0.85 + 0.22 * u_grid, 0.3, 1.4)
+    taus = 10.0 ** np.clip(1.62 + 0.22 * u_grid, 1.1, 2.3)
 
-    # Average coefficients: <sigma*sqrt(2/1.086)> and <tau/1.086>
-    rise_coeff = np.mean(sigmas) * np.sqrt(2.0 / 1.086)
-    decay_coeff = np.mean(taus) / 1.086
+    rise_coeff = np.sum(w_grid * sigmas) * np.sqrt(2.0 / 1.0857362)
+    decay_coeff = np.sum(w_grid * taus) / 1.0857362
 
     t_vis = np.where(
         delta_mag > 0,
@@ -328,20 +337,22 @@ def compute_tde_rate(survey, bhmf_model="illustris", n_mc=100):
     MC over uncertain parameters: E ~ U(10,100), density_alpha ~ U(1,2).
     """
     area = survey["area_deg2"]
-    f_sky = area / 41253.0
-    best_filter_nm = survey["best_filter_nm"]
-    best_filter = survey["best_filter"]
-    m_limit = survey["depth"][best_filter]
+    f_sky = area / 41252.96125
+    m_offset = survey.get("m_limit_offset", 1.0)
+    active_filters = [
+        (fname, depth - m_offset, 0.5 * sum(FILTER_BANDS[fname]))
+        for fname, depth in survey["depth"].items()
+    ]
     is_time_domain = survey.get("time_domain", False)
 
-    z_ly = z_lyman(best_filter_nm)
+    z_ly = max(z_lyman(fc_nm) for _, _, fc_nm in active_filters)
 
     seasonal_cov = survey.get("seasonal_coverage", 1.0)
 
     bhmf_func = bhmf_illustris if bhmf_model == "illustris" else bhmf_shankar
 
     # Pre-compute redshift grid
-    z_edges = np.linspace(0.01, min(z_ly, 5.0), 200)
+    z_edges = np.linspace(0.01, min(z_ly, 6.0), 201)
     z_centers = 0.5 * (z_edges[:-1] + z_edges[1:])
     dz = np.diff(z_edges)
     n_z = len(z_centers)
@@ -361,36 +372,33 @@ def compute_tde_rate(survey, bhmf_model="illustris", n_mc=100):
     d_log_lg = log_lgs_full[1] - log_lgs_full[0]
     phi_full = np.array([lf_phi(l) for l in log_lgs_full])
 
-    # Pre-compute broadband K-corrections using blackbody SED
-    k_corr_arr = np.array([
-        blackbody_kcorr_broadband(z, TDE_T_BB, best_filter) for z in z_centers
-    ])
-
-    # Pre-compute R_0(z) and efficiency-weighted rate per z bin
+    # Pre-compute temperature-marginalized R_0(z) across active filters below Lyman-alpha cutoff
     rate_integrand_arr = np.zeros(n_z)
-    for i in range(n_z):
-        z = z_centers[i]
-        mu = 5.0 * np.log10(d_l_pc[i] / 10.0)
-        k_corr = k_corr_arr[i]
-        llg_min = log_lg_min_at_z(m_limit, mu, k_corr)
-        # Clip to observed LF range (don't extrapolate below observations)
-        llg_min = max(llg_min, LF_LOGLG_OBS_MIN)
+    for t_bb, w_t in zip(TDE_T_GRID, TDE_T_WEIGHTS):
+        for i in range(n_z):
+            z = z_centers[i]
+            mu = 5.0 * np.log10(d_l_pc[i] / 10.0)
+            best_eff_margin = -np.inf
+            for fname, m_lim_f, fc_nm in active_filters:
+                if z < z_lyman(fc_nm):
+                    kc = blackbody_kcorr_broadband(z, t_bb, fname)
+                    best_eff_margin = max(best_eff_margin, m_lim_f - kc)
+            if not np.isfinite(best_eff_margin):
+                continue
 
-        # Only integrate LF above detection threshold
-        mask = log_lgs_full >= llg_min
-        if not np.any(mask):
-            continue
+            llg_min = max(log_lg_min_at_z(best_eff_margin, mu, 0.0), LF_LOGLG_MIN)
+            mask = log_lgs_full >= llg_min
+            if not np.any(mask):
+                continue
 
-        if is_time_domain:
-            # eps = 1 for all detectable TDEs
-            rate_integrand_arr[i] = np.sum(phi_full[mask]) * d_log_lg
-        else:
-            # Single-epoch: weight each luminosity bin by T_vis*(1+z)/365
-            t_vis = tde_visibility_time_vectorized(
-                log_lgs_full[mask], m_limit, z, d_l_pc[i]
-            )
-            eps = t_vis * (1 + z) / 365.0
-            rate_integrand_arr[i] = np.sum(phi_full[mask] * eps) * d_log_lg
+            if is_time_domain:
+                rate_integrand_arr[i] += w_t * np.trapezoid(phi_full[mask], log_lgs_full[mask])
+            else:
+                t_vis = tde_visibility_time_vectorized(
+                    log_lgs_full[mask], best_eff_margin, z, d_l_pc[i]
+                )
+                eps = np.minimum(t_vis * (1.0 + z) / 365.25, 1.0)
+                rate_integrand_arr[i] += w_t * np.trapezoid(phi_full[mask] * eps, log_lgs_full[mask])
 
     rng = np.random.default_rng(42)
     N_samples = np.empty(n_mc)

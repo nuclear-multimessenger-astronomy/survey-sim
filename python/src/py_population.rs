@@ -405,17 +405,19 @@ pub struct PyCsmInteractionPopulation {
     pub(crate) rate: f64,
     pub(crate) z_max: f64,
     pub(crate) peak_abs_mag: f64,
+    pub(crate) use_rate_evolution: bool,
 }
 
 #[pymethods]
 impl PyCsmInteractionPopulation {
     #[new]
-    #[pyo3(signature = (rate=250.0, z_max=0.25, peak_abs_mag=-17.5))]
-    fn new(rate: f64, z_max: f64, peak_abs_mag: f64) -> Self {
+    #[pyo3(signature = (rate=250.0, z_max=0.25, peak_abs_mag=-17.5, use_rate_evolution=true))]
+    fn new(rate: f64, z_max: f64, peak_abs_mag: f64, use_rate_evolution: bool) -> Self {
         Self {
             rate,
             z_max,
             peak_abs_mag,
+            use_rate_evolution,
         }
     }
 }
@@ -423,6 +425,7 @@ impl PyCsmInteractionPopulation {
 impl PyCsmInteractionPopulation {
     pub fn to_generator(&self, mjd_min: f64, mjd_max: f64) -> survey_sim::population::generator::CsmInteractionPopulation {
         survey_sim::population::generator::CsmInteractionPopulation::new(self.rate, self.z_max, self.peak_abs_mag, mjd_min, mjd_max)
+            .with_rate_evolution(self.use_rate_evolution)
     }
 }
 

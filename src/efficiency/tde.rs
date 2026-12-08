@@ -9,7 +9,7 @@
 //! obscuration, and ε(z) is the survey efficiency.
 
 use crate::instrument::BandConfig;
-use crate::lightcurve::kcorrection::{BlackbodySed, TopHatFilter, k_correction};
+use crate::lightcurve::kcorrection::{BlackbodySed, TopHatFilter, k_correction_cross_band};
 use crate::types::Cosmology;
 use rand::rngs::StdRng;
 use rand::SeedableRng;
@@ -51,6 +51,16 @@ impl Default for TdeLuminosityFunction {
 }
 
 impl TdeLuminosityFunction {
+    /// Full Yao et al. (2023, ApJ 955, L6) luminosity function spanning `[41.3, 44.7]`
+    /// (`total_rate ≈ 3.1e-7 Mpc^-3 yr^-1`, used in Karmen et al. 2026 Table 1 forecasts).
+    pub fn yao2023_full() -> Self {
+        Self {
+            log_l_min: 41.30,
+            log_l_max: 44.70,
+            ..Self::default()
+        }
+    }
+
     /// Rate density φ(log L_g) in Mpc⁻³ yr⁻¹ dex⁻¹ at a given luminosity.
     pub fn phi(&self, log_lg: f64) -> f64 {
         let x = log_lg - self.log_l_break;
@@ -83,25 +93,52 @@ impl TdeLuminosityFunction {
 /// Black hole mass function evolution model.
 #[derive(Clone, Debug)]
 pub enum BhmfModel {
-    /// Shankar+09 semi-empirical: α = -1.46 (fast decline).
+    /// Shankar, Weinberg & Miralda-Escudé (2009, ApJ 690, 20) semi-empirical evolution (`α = -1.46`).
     Shankar,
-    /// Illustris/TNG hydro simulation: α = -0.82 (slow decline).
+    /// Illustris/TNG cosmological hydro simulation evolution (`α = -0.82`).
     Illustris,
+    /// Tabulated Shankar+2009 TDE-hosting (`10^5-10^8 Msun`) SMBH evolution curve (`Karmen et al. 2026`).
+    ShankarTabulated,
+    /// Tabulated IllustrisTNG (Habouzit et al. 2021, MNRAS 503, 1940) TDE-hosting SMBH evolution curve.
+    IllustrisTabulated,
     /// Custom exponential with given α.
     Custom(f64),
 }
 
 impl BhmfModel {
-    /// N_BH(z) / N_BH(0): SMBH number density evolution.
-    /// Parameterized as exp(α × z).
+    /// `N_BH(z) / N_BH(0)`: SMBH number density evolution normalized to unity at `z = 0`.
     pub fn evolution(&self, z: f64) -> f64 {
-        let alpha = match self {
-            BhmfModel::Shankar => -1.46,
-            BhmfModel::Illustris => -0.82,
-            BhmfModel::Custom(a) => *a,
-        };
-        (alpha * z).exp()
+        let z_clamped = z.max(0.0);
+        match self {
+            BhmfModel::Shankar => (-1.46 * z_clamped).exp(),
+            BhmfModel::Illustris => (-0.82 * z_clamped).exp(),
+            BhmfModel::ShankarTabulated => {
+                const Z_NODES: [f64; 9] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0];
+                const VALS: [f64; 9] = [1.0, 0.47, 0.21, 0.090, 0.036, 0.0055, 0.00080, 0.00012, 0.00002];
+                interp_log_table(&Z_NODES, &VALS, z_clamped)
+            }
+            BhmfModel::IllustrisTabulated => {
+                const Z_NODES: [f64; 9] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0];
+                const VALS: [f64; 9] = [1.0, 0.70, 0.42, 0.22, 0.11, 0.025, 0.0055, 0.0012, 0.00025];
+                interp_log_table(&Z_NODES, &VALS, z_clamped)
+            }
+            BhmfModel::Custom(a) => (a * z_clamped).exp(),
+        }
     }
+}
+
+fn interp_log_table(xs: &[f64], ys: &[f64], x: f64) -> f64 {
+    if x <= xs[0] {
+        return ys[0];
+    }
+    let last = xs.len() - 1;
+    if x >= xs[last] {
+        let slope = (ys[last].ln() - ys[last - 1].ln()) / (xs[last] - xs[last - 1]);
+        return (ys[last].ln() + slope * (x - xs[last])).exp();
+    }
+    let idx = xs.partition_point(|&xi| xi < x).clamp(1, last);
+    let t = (x - xs[idx - 1]) / (xs[idx] - xs[idx - 1]);
+    (ys[idx - 1].ln() + t * (ys[idx].ln() - ys[idx - 1].ln())).exp()
 }
 
 // ============================================================================
@@ -122,16 +159,21 @@ pub fn density_evolution(z: f64, alpha: f64) -> f64 {
     (1.0 + z).powf(0.9 * alpha)
 }
 
-/// Dust obscuration factor O(z).
+/// Unobscured optical/UV TDE fraction `O(z)` relative to `z = 0`
+/// (Karmen et al. 2026, ApJ 1006, 20; arXiv:2602.04947v2):
 ///
-/// f_obsc(z) = f₀ + (f_max - f₀) / (1 + exp(-k × ln(1+z)))
-/// O(z) = f_obsc(z) / f_obsc(0)
+/// `f_obsc(z) = f₀ + (f_max - f₀) / (1 + exp(-k × ln(1+z)))`
+/// `O(z) = (1 - f_obsc(z)) / (1 - f_obsc(0))`
+///
+/// Because `f_obsc(z)` is the dust-*obscured* fraction (increasing with cosmic dust density at
+/// higher redshift), the optically observable fraction scales with `1 - f_obsc(z)` (`O(0) = 1`,
+/// monotonically decreasing for `z > 0`).
 pub fn dust_obscuration(z: f64) -> f64 {
     let f0 = 0.3;
     let f_max = 0.9;
     let k = 0.7;
-    let f_obsc = |z: f64| f0 + (f_max - f0) / (1.0 + (-k * (1.0 + z).ln()).exp());
-    f_obsc(z) / f_obsc(0.0)
+    let f_obsc = |zp: f64| f0 + (f_max - f0) / (1.0 + (-k * (1.0 + zp.max(0.0)).ln()).exp());
+    (1.0 - f_obsc(z)) / (1.0 - f_obsc(0.0))
 }
 
 /// IMF evolution I(z).
@@ -184,34 +226,41 @@ pub fn z_lyman(lambda_obs_nm: f64) -> f64 {
 // TDE Lightcurve Visibility
 // ============================================================================
 
-/// Average visibility coefficients from van Velzen (2021) lightcurve parameters.
+/// Average visibility coefficients from ZTF Phase I optical TDE light-curve posteriors
+/// (van Velzen et al. 2021, ApJ 908, 4; Hammerstein et al. 2023, ApJ 942, 9):
 ///
-/// log₁₀(σ/days) ∈ [0.4, 1.3], log₁₀(τ/days) ∈ [1.2, 2.3]
-/// Rise: t_rise = σ × √(2 × Δm / 1.086)
-/// Decay: t_decay = τ × Δm / 1.086
+/// `log10(sigma / days) ~ N(0.85, 0.22^2)` (`<sigma> ≈ 8.0 d`)
+/// `log10(tau   / days) ~ N(1.62, 0.22^2)` (`<tau>   ≈ 47.4 d`)
+/// Rise: `t_rise = sigma * sqrt(2 * Δm / 1.086)`
+/// Decay: `t_decay = tau * Δm / 1.086`
 struct VisibilityCoeffs {
-    /// ⟨σ⟩ × √(2/1.086)
+    /// `<sigma> * sqrt(2 / 1.086)`
     rise_coeff: f64,
-    /// ⟨τ⟩ / 1.086
+    /// `<tau> / 1.086`
     decay_coeff: f64,
 }
 
 fn visibility_coeffs() -> VisibilityCoeffs {
-    // Average over log-uniform grid of (σ, τ)
-    let n = 10;
+    let n = 41;
+    let mut w_sig = 0.0;
     let mut sigma_sum = 0.0;
+    let mut w_tau = 0.0;
     let mut tau_sum = 0.0;
     for i in 0..n {
-        let ls = 0.4 + (1.3 - 0.4) * i as f64 / (n - 1) as f64;
-        sigma_sum += 10f64.powf(ls);
-        let lt = 1.2 + (2.3 - 1.2) * i as f64 / (n - 1) as f64;
-        tau_sum += 10f64.powf(lt);
+        let u = -3.0 + 6.0 * i as f64 / (n - 1) as f64;
+        let w = (-0.5 * u * u).exp();
+        let ls = (0.85 + 0.22 * u).clamp(0.3, 1.4);
+        let lt = (1.62 + 0.22 * u).clamp(1.1, 2.3);
+        sigma_sum += w * 10f64.powf(ls);
+        w_sig += w;
+        tau_sum += w * 10f64.powf(lt);
+        w_tau += w;
     }
-    let mean_sigma = sigma_sum / n as f64;
-    let mean_tau = tau_sum / n as f64;
+    let mean_sigma = sigma_sum / w_sig;
+    let mean_tau = tau_sum / w_tau;
     VisibilityCoeffs {
-        rise_coeff: mean_sigma * (2.0 / 1.086f64).sqrt(),
-        decay_coeff: mean_tau / 1.086,
+        rise_coeff: mean_sigma * (2.0 / 1.0857362_f64).sqrt(),
+        decay_coeff: mean_tau / 1.0857362,
     }
 }
 
@@ -266,9 +315,14 @@ pub struct TdeRateResult {
 
 /// Compute annual TDE detection rate for a survey configuration.
 ///
-/// Implements Karmen+2026 Eq. 1 with Monte Carlo over uncertain parameters:
-/// - E: merger enhancement factor, U(10, 100)
-/// - density_alpha: density evolution slope, U(1, 2)
+/// Implements Karmen et al. (2026, ApJ 1006, 20; arXiv:2602.04947v2) Eq. 1 with cross-band
+/// Hogg et al. (2002, Eq. 13) K-corrections `K_{gR}(z)` from the Yao et al. (2023) rest-frame
+/// g-band luminosity function into `survey.best_filter` and Monte Carlo sampling over:
+/// - `E`: merger enhancement factor, `U(10, 100)`
+/// - `density_alpha`: nuclear density evolution slope, `U(1, 2)`
+///
+/// Pass `temperature_k <= 0.0` to marginalize over the empirical Yao et al. (2023, ApJ 955, L6)
+/// optical TDE blackbody temperature distribution (`log10(T_bb / K) ~ N(4.35, 0.15^2)`).
 pub fn compute_tde_rate(
     survey: &TdeRateSurvey,
     lf: &TdeLuminosityFunction,
@@ -278,54 +332,129 @@ pub fn compute_tde_rate(
     n_mc: usize,
     seed: u64,
 ) -> TdeRateResult {
-    let f_sky = survey.area_deg2 / 41253.0;
-    let z_ly = z_lyman(survey.best_filter.central_wavelength_nm);
-    let z_max_grid = z_ly.min(5.0);
+    compute_tde_rate_multiband(survey, &[], lf, bhmf, cosmo, temperature_k, n_mc, seed)
+}
+
+/// Like [`compute_tde_rate`], additionally accepting extra `(BandConfig, m_limit)` filter pairs
+/// (such as the ROTAC 2025 Roman HLTDS `F062/F087/F106/F129/F158/F184` filter set) so that at each
+/// redshift `z` and blackbody temperature `T_bb` a TDE is detected if it clears `m_limit` in *any*
+/// active filter below its Lyman-alpha cutoff.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_tde_rate_multiband(
+    survey: &TdeRateSurvey,
+    extra_filters: &[(BandConfig, f64)],
+    lf: &TdeLuminosityFunction,
+    bhmf: &BhmfModel,
+    cosmo: &Cosmology,
+    temperature_k: f64,
+    n_mc: usize,
+    seed: u64,
+) -> TdeRateResult {
+    let f_sky = survey.area_deg2 / 41252.96125;
+
+    let mut all_filters: Vec<(BandConfig, f64)> = Vec::with_capacity(1 + extra_filters.len());
+    all_filters.push((survey.best_filter.clone(), survey.m_limit));
+    all_filters.extend_from_slice(extra_filters);
+
+    let z_ly = all_filters
+        .iter()
+        .map(|(b, _)| z_lyman(b.central_wavelength_nm))
+        .fold(0.02_f64, f64::max);
+    let z_max_grid = z_ly.min(6.0);
 
     // Redshift grid
     let n_z = 200;
-    let z_edges: Vec<f64> = (0..=n_z).map(|i| 0.01 + (z_max_grid - 0.01) * i as f64 / n_z as f64).collect();
-    let z_centers: Vec<f64> = (0..n_z).map(|i| 0.5 * (z_edges[i] + z_edges[i + 1])).collect();
+    let z_edges: Vec<f64> = (0..=n_z)
+        .map(|i| 0.01 + (z_max_grid - 0.01) * i as f64 / n_z as f64)
+        .collect();
+    let z_centers: Vec<f64> = (0..n_z)
+        .map(|i| 0.5 * (z_edges[i] + z_edges[i + 1]))
+        .collect();
     let dz: Vec<f64> = (0..n_z).map(|i| z_edges[i + 1] - z_edges[i]).collect();
 
-    // Pre-compute cosmology (the expensive part)
+    // Pre-compute cosmology
     let dv_dz_sky: Vec<f64> = z_centers
         .iter()
-        .map(|&z| cosmo.dv_dz(z) * 1e9 * 4.0 * std::f64::consts::PI * f_sky) // Gpc³→Mpc³
+        .map(|&z| cosmo.dv_dz(z) * 1e9 * 4.0 * std::f64::consts::PI * f_sky)
         .collect();
     let d_l_pc: Vec<f64> = z_centers
         .iter()
-        .map(|&z| cosmo.luminosity_distance(z) * 1e6) // Mpc→pc
+        .map(|&z| cosmo.luminosity_distance(z) * 1e6)
         .collect();
 
-    // Pre-compute BHMF and obscuration
+    // Pre-compute BHMF and unobscured fraction O(z)
     let nbh: Vec<f64> = z_centers.iter().map(|&z| bhmf.evolution(z)).collect();
     let oz: Vec<f64> = z_centers.iter().map(|&z| dust_obscuration(z)).collect();
 
-    // Pre-compute K-corrections
-    let sed = BlackbodySed { temperature_k };
-    let filter = TopHatFilter::from_band_config(&survey.best_filter);
-    let k_corr: Vec<f64> = z_centers
+    // Temperature quadrature nodes: single temperature if temperature_k > 0, else 9-node
+    // Gauss-weighted Yao et al. (2023, ApJ 955, L6) log-normal distribution.
+    let temp_weights: Vec<(f64, f64)> = if temperature_k > 0.0 {
+        vec![(temperature_k, 1.0)]
+    } else {
+        let mut tw = Vec::with_capacity(9);
+        let mut w_sum = 0.0;
+        for k in 0..9 {
+            let log_t = 4.10 + (4.65 - 4.10) * k as f64 / 8.0;
+            let w = (-0.5 * ((log_t - 4.35) / 0.15).powi(2)).exp();
+            w_sum += w;
+            tw.push((10f64.powf(log_t), w));
+        }
+        for entry in &mut tw {
+            entry.1 /= w_sum;
+        }
+        tw
+    };
+
+    // Rest-frame g-band bandpass (400-552 nm) matching Yao et al. (2023) L_g definition
+    let g_rest_filter = TopHatFilter::from_nm(400.0, 552.0);
+    let obs_filters: Vec<(TopHatFilter, f64, f64)> = all_filters
         .iter()
-        .map(|&z| k_correction(&sed, &filter, z, 200))
+        .map(|(b, m_lim)| {
+            (
+                TopHatFilter::from_band_config(b),
+                *m_lim,
+                z_lyman(b.central_wavelength_nm),
+            )
+        })
         .collect();
 
     // Luminosity grid
     let n_lg = 200;
     let d_log_lg = (lf.log_l_max - lf.log_l_min) / n_lg as f64;
-    let log_lgs: Vec<f64> = (0..=n_lg).map(|i| lf.log_l_min + i as f64 * d_log_lg).collect();
+    let log_lgs: Vec<f64> = (0..=n_lg)
+        .map(|i| lf.log_l_min + i as f64 * d_log_lg)
+        .collect();
     let phi: Vec<f64> = log_lgs.iter().map(|&ll| lf.phi(ll)).collect();
 
-    // Pre-compute visibility coefficients
     let vc = visibility_coeffs();
 
-    // Pre-compute rate integrand per z bin (independent of MC params)
-    let rate_integrand: Vec<f64> = (0..n_z)
-        .map(|i| {
+    // Pre-compute temperature-marginalized rate integrand per z bin
+    let mut rate_integrand = vec![0.0_f64; n_z];
+    for &(t_bb, w_t) in &temp_weights {
+        let sed = BlackbodySed {
+            temperature_k: t_bb,
+        };
+        for i in 0..n_z {
             let z = z_centers[i];
             let mu = 5.0 * (d_l_pc[i] / 10.0).log10();
-            let llg_min = log_lg_min(survey.m_limit, mu, k_corr[i]).max(lf.log_l_min);
 
+            // Select the most sensitive active filter (minimum detectable log10 L_g, equivalently
+            // largest m_limit - K_{gR}(z)) below its Lyman-alpha absorption cutoff.
+            let mut best_eff_margin = f64::NEG_INFINITY;
+            for (obs_f, m_lim, z_ly_f) in &obs_filters {
+                if z < *z_ly_f {
+                    let kc = k_correction_cross_band(&sed, &g_rest_filter, obs_f, z, 120);
+                    let eff_margin = *m_lim - kc;
+                    if eff_margin > best_eff_margin {
+                        best_eff_margin = eff_margin;
+                    }
+                }
+            }
+            if !best_eff_margin.is_finite() {
+                continue;
+            }
+
+            let llg_min = log_lg_min(best_eff_margin, mu, 0.0).max(lf.log_l_min);
             let mut sum = 0.0;
             for j in 0..=n_lg {
                 if log_lgs[j] < llg_min {
@@ -334,23 +463,20 @@ pub fn compute_tde_rate(
                 let eps = if survey.is_time_domain {
                     1.0
                 } else {
-                    // Visibility time for this luminosity at this z
-                    let m_peak = -2.5 * log_lgs[j] + 88.6 + mu + k_corr[i];
-                    let delta_mag = survey.m_limit - m_peak;
+                    let delta_mag = best_eff_margin - (-2.5 * log_lgs[j] + 88.6 + mu);
                     if delta_mag <= 0.0 {
                         0.0
                     } else {
-                        let t_vis = vc.rise_coeff * delta_mag.sqrt()
-                            + vc.decay_coeff * delta_mag;
-                        (t_vis * (1.0 + z) / 365.0).min(1.0)
+                        let t_vis = vc.rise_coeff * delta_mag.sqrt() + vc.decay_coeff * delta_mag;
+                        (t_vis * (1.0 + z) / 365.25).min(1.0)
                     }
                 };
                 let w = if j == 0 || j == n_lg { 0.5 } else { 1.0 };
                 sum += w * phi[j] * eps;
             }
-            sum * d_log_lg
-        })
-        .collect();
+            rate_integrand[i] += w_t * sum * d_log_lg;
+        }
+    }
 
     // Monte Carlo over uncertain parameters
     let mut rng = StdRng::seed_from_u64(seed);
@@ -510,6 +636,8 @@ mod tests {
     #[test]
     fn test_dust_obscuration_z0() {
         assert!((dust_obscuration(0.0) - 1.0).abs() < 1e-10);
+        // Unobscured optical fraction O(z) = (1 - f_obsc(z)) / (1 - f_obsc(0)) must decrease with z.
+        assert!(dust_obscuration(1.0) < 1.0 && dust_obscuration(2.0) < dust_obscuration(1.0));
     }
 
     #[test]
@@ -520,7 +648,7 @@ mod tests {
     #[test]
     fn test_compute_tde_rate_rubin_illustris() {
         let cosmo = Cosmology::default();
-        let lf = TdeLuminosityFunction::default();
+        let lf = TdeLuminosityFunction::yao2023_full();
         let survey = TdeRateSurvey {
             name: "Rubin (LSST)".to_string(),
             area_deg2: 18000.0,
@@ -531,16 +659,17 @@ mod tests {
                 single_visit_depth: 25.0,
                 sky_brightness: 22.24,
             },
-            m_limit: 25.0,
+            // Karmen et al. (2026, Section 3) 1-mag peak-above-single-visit completeness cut (25.0 - 1.0 = 24.0)
+            m_limit: 24.0,
             is_time_domain: true,
             seasonal_coverage: 1.0,
         };
-        let result = compute_tde_rate(&survey, &lf, &BhmfModel::Illustris, &cosmo, 30000.0, 100, 42);
+        let result = compute_tde_rate(&survey, &lf, &BhmfModel::Illustris, &cosmo, 0.0, 100, 42);
 
-        // Paper: 26,873. Our Python gives ~20,811. Should be in the right ballpark.
+        // Karmen et al. (2026) Table 1: 26,873/yr for Rubin WFD Illustris.
         assert!(
-            result.n_median > 10000.0 && result.n_median < 50000.0,
-            "Rubin Illustris N = {:.0}, expected ~20000-30000",
+            result.n_median > 20000.0 && result.n_median < 35000.0,
+            "Rubin Illustris N = {:.0}, expected ~26,873",
             result.n_median
         );
     }

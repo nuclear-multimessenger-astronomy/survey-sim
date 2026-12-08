@@ -9,7 +9,7 @@ use crate::detection::{
     is_potentially_detectable_with_model, DetectionCriteria, DetectionResult,
 };
 use crate::efficiency::rates::{
-    compute_rate, estimate_survey_omega, recover_rate, recover_rate_from_vt, RateSummary,
+    compute_rate_with_evolution, estimate_survey_omega, recover_rate_from_vt, RateSummary,
 };
 use crate::efficiency::{EfficiencyGrid, GridAxis};
 use crate::lightcurve::{LightcurveEvaluation, LightcurveModel};
@@ -371,21 +371,18 @@ impl SimulationPipeline {
                         recover_rate_from_vt(effective_vt, det_total, pop.volumetric_rate());
                     (det_yr, det_total, rec)
                 } else {
-                    let det_yr = compute_rate(
+                    let unit_rate = compute_rate_with_evolution(
                         &eff_vs_z,
-                        pop.volumetric_rate(),
+                        1.0,
                         omega_full_sky,
                         &self.cosmology,
+                        |z| pop.rate_evolution(z),
                     );
-                    let det_total = det_yr * self.survey.duration_years;
-                    let rec = recover_rate(
-                        &eff_vs_z,
-                        det_total,
-                        self.survey.duration_years,
-                        omega_full_sky,
-                        pop.volumetric_rate(),
-                        &self.cosmology,
-                    );
+                    let effective_vt = unit_rate * self.survey.duration_years;
+                    let det_total = pop.volumetric_rate() * effective_vt;
+                    let det_yr = unit_rate * pop.volumetric_rate();
+                    let rec =
+                        recover_rate_from_vt(effective_vt, det_total, pop.volumetric_rate());
                     (det_yr, det_total, rec)
                 };
 

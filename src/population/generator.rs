@@ -1121,6 +1121,19 @@ impl PopulationGenerator for TdePopulation {
         self.z_max
     }
 
+    fn rate_evolution(&self, z: f64) -> f64 {
+        if !self.use_rate_evolution {
+            1.0
+        } else {
+            crate::efficiency::tde::galaxy_effects(
+                z,
+                self.evolution_e_factor,
+                self.evolution_density_alpha,
+            ) * self.bhmf_model.evolution(z)
+                * crate::efficiency::tde::dust_obscuration(z)
+        }
+    }
+
     fn unbinned_vt_weight(&self, z: f64, cosmo: &Cosmology) -> Option<f64> {
         if !self.use_rate_evolution {
             return Some(cosmo.comoving_volume(self.z_max) / (1.0 + z.max(0.0)));
@@ -1544,6 +1557,9 @@ pub struct CsmInteractionPopulation {
     pub mjd_max: f64,
     /// Cosmology.
     pub cosmology: Cosmology,
+    /// Whether to scale volumetric rate weights by cosmic SFR evolution `R(z)/R(0)`
+    /// (Madau & Dickinson 2014, Eq. 15). Defaults to `true`.
+    pub use_rate_evolution: bool,
 }
 
 impl CsmInteractionPopulation {
@@ -1555,7 +1571,14 @@ impl CsmInteractionPopulation {
             mjd_min,
             mjd_max,
             cosmology: Cosmology::default(),
+            use_rate_evolution: true,
         }
+    }
+
+    /// Enable or disable Madau & Dickinson (2014) cosmic SFR evolution `R(z)/R(0)`.
+    pub fn with_rate_evolution(mut self, enabled: bool) -> Self {
+        self.use_rate_evolution = enabled;
+        self
     }
 }
 
@@ -1621,5 +1644,13 @@ impl PopulationGenerator for CsmInteractionPopulation {
 
     fn z_max(&self) -> f64 {
         self.z_max
+    }
+
+    fn rate_evolution(&self, z: f64) -> f64 {
+        if self.use_rate_evolution {
+            crate::efficiency::rates::madau_dickinson_sfr_evolution(z)
+        } else {
+            1.0
+        }
     }
 }

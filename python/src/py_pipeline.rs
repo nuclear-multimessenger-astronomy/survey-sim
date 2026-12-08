@@ -6,7 +6,7 @@ use pyo3::types::PyDict;
 use survey_sim::detection::DetectionCriteria;
 use survey_sim::lightcurve::LightcurveModel;
 use survey_sim::efficiency::{
-    rates::{compute_rate, estimate_survey_omega},
+    rates::{compute_rate_with_evolution, estimate_survey_omega},
     EfficiencyGrid, GridAxis,
 };
 use survey_sim::types::Cosmology;
@@ -531,7 +531,9 @@ fn run_pipeline_borrowed(
             survey.duration_years * sum_v_weights / n_transients as f64
         } else {
             let eff_vs_z = grid.marginalize_over("z").unwrap_or_default();
-            compute_rate(&eff_vs_z, 1.0, omega_full_sky, &cosmo) * survey.duration_years
+            compute_rate_with_evolution(&eff_vs_z, 1.0, omega_full_sky, &cosmo, |z| {
+                pop.rate_evolution(z)
+            }) * survey.duration_years
         };
         let detections_total = pop.volumetric_rate() * effective_vt_gpc3_yr;
         let detections_per_year = if survey.duration_years > 0.0 {
