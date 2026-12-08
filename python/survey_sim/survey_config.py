@@ -86,11 +86,14 @@ def resolve_band_map(
 
     if survey is not None:
         key = str(survey).lower().strip()
-        if key in SURVEY_BAND_MAPS:
-            return dict(SURVEY_BAND_MAPS[key])
-        raise ValueError(
-            f"Unknown survey '{survey}'. Available presets: {list(SURVEY_BAND_MAPS.keys())}"
-        )
+        if key not in SURVEY_BAND_MAPS:
+            raise ValueError(
+                f"Unknown survey '{survey}'. Available presets: {list(SURVEY_BAND_MAPS.keys())}"
+            )
+        base_map = dict(SURVEY_BAND_MAPS[key])
+    else:
+        key = default_survey.lower().strip()
+        base_map = dict(SURVEY_BAND_MAPS.get(key, ZTF_BAND_MAP))
 
     if filters is not None and isinstance(filters, (list, tuple)):
         mapping = {}
@@ -100,10 +103,12 @@ def resolve_band_map(
                 mapping[f_str[3:]] = f_str
             elif f_str.startswith("lsst") and len(f_str) > 4:
                 mapping[f_str[4:]] = f_str
+            elif f_str.startswith("sdss") and len(f_str) > 4:
+                mapping[f_str[4:]] = f_str
+            elif f_str in base_map:
+                mapping[f_str] = base_map[f_str]
             else:
                 mapping[f_str] = f_str
         return mapping
 
-    # Default fallback
-    key = default_survey.lower().strip()
-    return dict(SURVEY_BAND_MAPS.get(key, ZTF_BAND_MAP))
+    return base_map

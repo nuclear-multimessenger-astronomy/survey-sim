@@ -37,7 +37,9 @@ class FiestaKNModel:
         Custom mapping from survey short band names to fiesta filter names.
     """
 
-    def __init__(self, name="Bu2026_MLP", survey="ztf", filters=None, band_map=None, max_phase_days=25.0):
+    apply_host_extinction = True
+
+    def __init__(self, name="Bu2026_MLP", survey=None, filters=None, band_map=None, max_phase_days=25.0):
         self.band_map = resolve_band_map(
             survey=survey, band_map=band_map, filters=filters, default_survey="ztf"
         )
@@ -71,9 +73,9 @@ class FiestaKNModel:
         t_exp = float(params["_t_exp"])
         redshift = float(params["redshift"])
 
-        # Rest-frame time grid from fiesta (days since explosion).
-        # Observations in rest frame: (t_obs - t_exp) / (1 + z).
-        obs_rest_days = (obs_times_mjd - t_exp) / (1.0 + redshift)
+        # FluxModel.predict returns observer-frame model_times (already multiplied by 1 + z
+        # alongside exact 2D spectral K-corrections inside fiestaEM).
+        obs_elapsed_days = obs_times_mjd - t_exp
 
         # Build fiesta input dict (jax scalars).
         fiesta_params = {}
@@ -86,17 +88,16 @@ class FiestaKNModel:
         model_times, model_mags = self.model.predict(fiesta_params)
         model_times = np.asarray(model_times, dtype=np.float64)
 
-        # Interpolate fiesta grid to each observation time, per band.
-        # Extrapolate outside fiesta range by holding the boundary values.
-        t_upper = min(self.max_phase_days, float(model_times[-1]))
+        # Interpolate fiesta observer-frame grid directly at observer elapsed times.
+        t_upper = min(self.max_phase_days * (1.0 + redshift), float(model_times[-1]))
         t_lower = max(0.0, float(model_times[0]))
-        out_of_bounds = (obs_rest_days < t_lower) | (obs_rest_days > t_upper)
+        out_of_bounds = (obs_elapsed_days < t_lower) | (obs_elapsed_days > t_upper)
         result_mags = {}
         for fiesta_filt, short_band in self.reverse_map.items():
             if fiesta_filt not in model_mags:
                 continue
             grid_mags = np.asarray(model_mags[fiesta_filt], dtype=np.float64)
-            interp_all = np.interp(obs_rest_days, model_times, grid_mags, left=99.0, right=99.0)
+            interp_all = np.interp(obs_elapsed_days, model_times, grid_mags, left=99.0, right=99.0)
             interp_all = np.where(out_of_bounds, 99.0, interp_all)
             result_mags[short_band] = interp_all.tolist()
 
@@ -164,37 +165,35 @@ class FiestaKNModel:
         redshifts = np.array([float(p["redshift"]) for p in params_list])
         obs_bands_list = [list(p["_obs_bands"]) for p in params_list]
 
-        # Pre-compute rest-frame observation times for each transient
-        obs_rest_list = [
-            (obs_times_list[i] - t_exps[i]) / (1.0 + redshifts[i]) for i in range(N)
-        ]
+        # Pre-compute observer-frame elapsed times (FluxModel.vpredict returns observer-frame times)
+        obs_elapsed_list = [obs_times_list[i] - t_exps[i] for i in range(N)]
 
         # Vectorized interpolation: for each band, interpolate all transients at once.
         # Since each transient has a different number of obs times, we pad to a uniform
         # length, do vectorized interp, then slice back.
-        n_obs = np.array([len(t) for t in obs_rest_list])
+        n_obs = np.array([len(t) for t in obs_elapsed_list])
         max_obs = int(n_obs.max()) if N > 0 else 0
 
-        # Pad obs rest-frame times to (N, max_obs)
-        obs_rest_padded = np.full((N, max_obs), np.nan, dtype=np.float64)
+        # Pad obs elapsed times to (N, max_obs)
+        obs_elapsed_padded = np.full((N, max_obs), np.nan, dtype=np.float64)
         for i in range(N):
-            obs_rest_padded[i, : n_obs[i]] = obs_rest_list[i]
+            obs_elapsed_padded[i, : n_obs[i]] = obs_elapsed_list[i]
 
         # Vectorized interp: for each filter, compute interpolated mags for all (N, max_obs)
-        # model_times_batch is (N, T) — each row is a sorted time grid
+        # model_times_batch is (N, T) — each row is a sorted observer-frame time grid
         T = model_times_batch.shape[1]
 
         # Clamp obs times to grid range for interpolation, but mask out-of-bounds to 99.0
         t_min = model_times_batch[:, 0:1]   # (N, 1)
         t_max = model_times_batch[:, -1:]   # (N, 1)
-        t_upper = np.minimum(t_max, self.max_phase_days)
+        t_upper = np.minimum(t_max, self.max_phase_days * (1.0 + redshifts[:, None]))
         t_lower = np.maximum(0.0, t_min)
         out_of_bounds = (
-            np.isnan(obs_rest_padded)
-            | (obs_rest_padded < t_lower)
-            | (obs_rest_padded > t_upper)
+            np.isnan(obs_elapsed_padded)
+            | (obs_elapsed_padded < t_lower)
+            | (obs_elapsed_padded > t_upper)
         )
-        obs_clamped = np.clip(obs_rest_padded, t_min, t_max)
+        obs_clamped = np.clip(obs_elapsed_padded, t_min, t_max)
 
         # Vectorized per-row searchsorted: flatten rows, offset by row index, searchsorted once.
         # Each row's grid is offset by row_idx * T in a flattened 1D array.
@@ -309,14 +308,14 @@ class FiestaKNModel:
         trans_idx = np.repeat(np.arange(N), obs_counts)
         z_per_obs = redshifts[trans_idx]
         texp_per_obs = t_exps[trans_idx]
-        obs_rest_flat = (obs_times_flat - texp_per_obs) / (1.0 + z_per_obs)
+        obs_elapsed_flat = obs_times_flat - texp_per_obs
 
         t_min_per_obs = model_times_batch[trans_idx, 0]
         t_max_per_obs = model_times_batch[trans_idx, -1]
-        t_upper_per_obs = np.minimum(t_max_per_obs, self.max_phase_days)
+        t_upper_per_obs = np.minimum(t_max_per_obs, self.max_phase_days * (1.0 + z_per_obs))
         t_lower_per_obs = np.maximum(0.0, t_min_per_obs)
-        out_of_bounds_flat = (obs_rest_flat < t_lower_per_obs) | (obs_rest_flat > t_upper_per_obs)
-        obs_clamped = np.clip(obs_rest_flat, t_min_per_obs, t_max_per_obs)
+        out_of_bounds_flat = (obs_elapsed_flat < t_lower_per_obs) | (obs_elapsed_flat > t_upper_per_obs)
+        obs_clamped = np.clip(obs_elapsed_flat, t_min_per_obs, t_max_per_obs)
         del t_min_per_obs, t_max_per_obs, t_upper_per_obs, t_lower_per_obs
 
         idx = np.empty(total_obs, dtype=np.int64)
@@ -345,5 +344,9 @@ class FiestaKNModel:
             interp_vals = m0 + w * (m1 - m0)
             interp_vals = np.where(out_of_bounds_flat, 99.0, interp_vals)
             result_mags[short_band] = interp_vals.tolist()
+
+        for band in set(obs_bands_flat):
+            if band not in result_mags:
+                result_mags[band] = [99.0] * total_obs
 
         return (obs_times_flat.tolist(), result_mags, obs_counts.tolist())

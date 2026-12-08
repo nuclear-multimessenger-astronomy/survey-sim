@@ -7,7 +7,9 @@ use rand::SeedableRng;
 
 use survey_sim::efficiency::tde::BhmfModel;
 use survey_sim::lightcurve::blastwave_model::BlastwaveModel;
-use survey_sim::lightcurve::cosmology::{extinction_in_band, k_correction_bolometric};
+use survey_sim::lightcurve::cosmology::{
+    extinction_in_band, host_extinction_in_band, k_correction_bolometric,
+};
 use survey_sim::lightcurve::parametric::ParametricModel;
 use survey_sim::lightcurve::LightcurveModel;
 use survey_sim::population::generator::{
@@ -103,7 +105,7 @@ fn expected_peak_mag(model: &ParametricModel, inst: &TransientInstance, band: &s
     };
     let k_corr = k_correction_bolometric(inst.z);
     let mw_ext = extinction_in_band(inst.mw_extinction_av, band);
-    let host_ext = extinction_in_band(inst.host_extinction_av, band);
+    let host_ext = host_extinction_in_band(inst.host_extinction_av, band, inst.z);
     let color = model.color_offsets.get(band).copied().unwrap_or(0.0);
     inst.peak_abs_mag + mu + k_corr + mw_ext + host_ext + color
 }
@@ -213,8 +215,8 @@ fn run_parametric_class_regression(
             let expected_color_diff = (model.color_offsets[band] - model.color_offsets["r"])
                 + (extinction_in_band(inst.mw_extinction_av, band)
                     - extinction_in_band(inst.mw_extinction_av, "r"))
-                + (extinction_in_band(inst.host_extinction_av, band)
-                    - extinction_in_band(inst.host_extinction_av, "r"));
+                + (host_extinction_in_band(inst.host_extinction_av, band, inst.z)
+                    - host_extinction_in_band(inst.host_extinction_av, "r", inst.z));
             let actual_color_diff = mags[r_metrics.k_pk] - r_mags[r_metrics.k_pk];
             assert!(
                 (actual_color_diff - expected_color_diff).abs() < 1e-9,
@@ -642,10 +644,15 @@ fn regression_kilonova_metzger_ensemble_and_fixed() {
             // Active grid points (0.05 .. 15 d) must stay bright/valid without NaN or premature cliff.
             let active_slice = &mags[1..];
             let met = measure_curve(&rest_times[1..], active_slice);
+            let m_pk_unext = met.m_pk
+                - extinction_in_band(inst.mw_extinction_av, band)
+                - host_extinction_in_band(inst.host_extinction_av, band, inst.z);
             assert!(
-                met.m_pk < 32.0 && met.m_pk > 10.0,
-                "KN [{band}] inst {idx}: unphysical peak mag {:.2} at z={:.3}",
+                m_pk_unext < 32.0 && m_pk_unext > 10.0,
+                "KN [{band}] inst {idx}: unphysical unextinguished peak mag {:.2} (obs {:.2}, A_V_mw={:.2}) at z={:.3}",
+                m_pk_unext,
                 met.m_pk,
+                inst.mw_extinction_av,
                 inst.z
             );
             assert_no_nan_inf_or_bright_cliff("Kilonova", band, active_slice, met.m_pk);

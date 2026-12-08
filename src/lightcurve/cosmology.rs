@@ -83,6 +83,140 @@ impl Cosmology {
     }
 }
 
+/// Embedded ICRS NESTED HEALPix NSIDE=64 (`49,152` pixels) Planck HFI R1.20 thermal dust
+/// `E(B-V)` lookup table calibrated to Schlegel, Finkbeiner & Davis (1998, ApJ 500, 525;
+/// Planck Collaboration XI 2014, A&A 571, A11), area-averaged over 256 NSIDE=1024 sub-pixels
+/// per NSIDE=64 cell and log-quantized (`u16` little-endian, `E0 = 0.05` mag, `Emax = 100.0` mag).
+const PLANCK_EBV_NSIDE64_ICRS: &[u8; 12 * 64 * 64 * 2] =
+    include_bytes!("../../python/survey_sim/data/planck_ebv_nside64_icrs.bin");
+const PLANCK_EBV_E0: f64 = 0.05;
+const PLANCK_EBV_EMAX: f64 = 100.0;
+
+/// Schlafly & Finkbeiner (2011, ApJ 737, 103, Table 6) Landolt V-band conversion
+/// `A_V / E(B-V)_SFD = 2.742` for `R_V = 3.1`.
+pub const SF11_AV_PER_SFD_EBV: f64 = 2.742;
+
+/// Look up SFD-calibrated Galactic color excess `E(B - V)` (mag) at ICRS `(ra_deg, dec_deg)`
+/// from the embedded Planck thermal dust map (`NSIDE = 64` nested HEALPix).
+pub fn planck_sfd_ebv(ra_deg: f64, dec_deg: f64) -> f64 {
+    let lon_rad = ra_deg
+        .rem_euclid(360.0)
+        .to_radians()
+        .clamp(0.0, std::f64::consts::TAU - 1e-15);
+    let lat_rad = dec_deg
+        .to_radians()
+        .clamp(-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2);
+    let ipix = cdshealpix::nested::hash(6, lon_rad, lat_rad) as usize;
+    let q = u16::from_le_bytes([
+        PLANCK_EBV_NSIDE64_ICRS[2 * ipix],
+        PLANCK_EBV_NSIDE64_ICRS[2 * ipix + 1],
+    ]) as f64;
+    let log_scale = (1.0 + PLANCK_EBV_EMAX / PLANCK_EBV_E0).ln() / 65535.0;
+    PLANCK_EBV_E0 * (q * log_scale).exp_m1()
+}
+
+/// Sky-dependent Milky Way V-band extinction `A_V` (mag) at ICRS `(ra_deg, dec_deg)`
+/// using the Planck/SFD98 dust map with Schlafly & Finkbeiner (2011, Table 6) recalibration.
+pub fn mw_extinction_av(ra_deg: f64, dec_deg: f64) -> f64 {
+    SF11_AV_PER_SFD_EBV * planck_sfd_ebv(ra_deg, dec_deg)
+}
+
+/// Effective central wavelength (Angstroms) for common UV/optical/NIR survey passbands.
+pub fn band_effective_wavelength_angstrom(band: &str) -> Option<f64> {
+    match band {
+        "FUV" | "galex_fuv" => Some(1539.0),
+        "NUV" | "ultrasat" | "galex_nuv" => Some(2500.0),
+        "u" | "U" | "lsstu" | "sdssu" | "bessellux" => Some(3671.0),
+        "B" | "bessellb" => Some(4361.0),
+        "g" | "ztfg" | "lsstg" | "sdssg" => Some(4770.0),
+        "V" | "bessellv" => Some(5495.0),
+        "F062" | "R062" => Some(6200.0),
+        "r" | "ztfr" | "lsstr" | "sdssr" => Some(6231.0),
+        "R" | "bessellr" => Some(6407.0),
+        "i" | "ztfi" | "lssti" | "sdssi" => Some(7625.0),
+        "I" | "besselli" => Some(7980.0),
+        "z" | "lsstz" | "sdssz" => Some(8691.0),
+        "F087" | "Z087" => Some(8700.0),
+        "y" | "Y" | "lssty" => Some(9712.0),
+        "F106" | "Y106" => Some(10600.0),
+        "J" | "2massj" => Some(12350.0),
+        "F129" | "J129" => Some(12900.0),
+        "F146" | "W146" => Some(14600.0),
+        "F158" | "H158" => Some(15800.0),
+        "H" | "2massh" => Some(16620.0),
+        "F184" => Some(18400.0),
+        "F213" | "K213" => Some(21300.0),
+        "K" | "Ks" | "2massks" => Some(21590.0),
+        _ => None,
+    }
+}
+
+/// Cardelli, Clayton & Mathis (1989, ApJ 345, 245, Eqs. 1-4) analytical dust extinction ratio
+/// `A(lambda) / A_V = a(x) + b(x) / R_V` as a function of rest-frame wavelength in Angstroms.
+pub fn ccm89_a_over_av(wavelength_angstrom: f64, rv: f64) -> f64 {
+    if !(wavelength_angstrom > 0.0 && wavelength_angstrom.is_finite()) {
+        return 1.0;
+    }
+    // Inverse wavelength x = 1 / lambda_um in [0.3, 10.0] um^-1.
+    let x = (1.0e4 / wavelength_angstrom).clamp(0.3, 10.0);
+    let (a, b) = if x < 1.1 {
+        let xp = x.powf(1.61);
+        (0.574 * xp, -0.527 * xp)
+    } else if x <= 3.3 {
+        let y = x - 1.82;
+        let y2 = y * y;
+        let y3 = y2 * y;
+        let y4 = y2 * y2;
+        let y5 = y4 * y;
+        let y6 = y3 * y3;
+        let y7 = y6 * y;
+        let a = 1.0 + 0.17699 * y - 0.50447 * y2 - 0.02427 * y3 + 0.72085 * y4 + 0.01979 * y5
+            - 0.77530 * y6
+            + 0.32999 * y7;
+        let b = 1.41338 * y + 2.28305 * y2 + 1.07233 * y3 - 5.38434 * y4 - 0.62251 * y5
+            + 5.30260 * y6
+            - 2.09002 * y7;
+        (a, b)
+    } else if x <= 8.0 {
+        let (fa, fb) = if x >= 5.9 {
+            let dx = x - 5.9;
+            let dx2 = dx * dx;
+            let dx3 = dx2 * dx;
+            (
+                -0.04473 * dx2 - 0.009779 * dx3,
+                0.2130 * dx2 + 0.1207 * dx3,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        let da = x - 4.67;
+        let db = x - 4.62;
+        let a = 1.752 - 0.316 * x - 0.104 / (da * da + 0.341) + fa;
+        let b = -3.090 + 1.825 * x + 1.206 / (db * db + 0.263) + fb;
+        (a, b)
+    } else {
+        let dx = x - 8.0;
+        let dx2 = dx * dx;
+        let dx3 = dx2 * dx;
+        let a = -1.073 - 0.628 * dx + 0.137 * dx2 - 0.070 * dx3;
+        let b = 13.670 + 4.257 * dx - 0.420 * dx2 + 0.374 * dx3;
+        (a, b)
+    };
+    (a + b / rv.max(0.5)).max(0.0)
+}
+
+/// Host-galaxy dust extinction `A_host(band, z)` in an observer-frame passband `band`
+/// for a source at redshift `z`, evaluating Cardelli, Clayton & Mathis (1989; `R_V = 3.1`)
+/// at the rest-frame wavelength `lambda_rest = lambda_obs / (1 + z)`.
+pub fn host_extinction_in_band(a_v: f64, band: &str, z: f64) -> f64 {
+    if a_v == 0.0 {
+        return 0.0;
+    }
+    let lambda_obs = band_effective_wavelength_angstrom(band).unwrap_or(5495.0);
+    let lambda_rest = lambda_obs / (1.0 + z.max(0.0));
+    a_v * ccm89_a_over_av(lambda_rest, 3.1)
+}
+
 /// Bolometric K-correction approximation: -2.5 * log10(1+z).
 pub fn k_correction_bolometric(z: f64) -> f64 {
     -2.5 * (1.0 + z).log10()
@@ -109,16 +243,18 @@ pub fn extinction_in_band_with_instrument(
         "FUV" => 8.4,
         "NUV" => 8.0,
         // Optical/NIR
-        "u" | "U" => 1.56,
-        "g" | "B" | "bessellb" => 1.31,
-        "r" | "V" | "bessellv" => 1.0,
-        "i" | "R" | "bessellr" => 0.75,
-        "z" => 0.55,
-        "y" | "Y" => 0.47,
-        "J" => 0.29,
-        "H" => 0.18,
-        "K" | "Ks" => 0.11,
-        _ => 1.0, // default to V-band ratio
+        "u" | "U" | "lsstu" | "sdssu" => 1.56,
+        "g" | "B" | "bessellb" | "ztfg" | "lsstg" | "sdssg" => 1.31,
+        "r" | "V" | "bessellv" | "ztfr" | "lsstr" | "sdssr" => 1.0,
+        "i" | "R" | "bessellr" | "ztfi" | "lssti" | "sdssi" => 0.75,
+        "z" | "lsstz" | "sdssz" => 0.55,
+        "y" | "Y" | "lssty" => 0.47,
+        "J" | "2massj" => 0.29,
+        "H" | "2massh" => 0.18,
+        "K" | "Ks" | "2massks" => 0.11,
+        _ => band_effective_wavelength_angstrom(band)
+            .map(|lam| ccm89_a_over_av(lam, 3.1))
+            .unwrap_or(1.0),
     };
     a_v * ratio
 }
@@ -194,6 +330,63 @@ mod tests {
             rel_err < 0.01,
             "dV/dz integral ({:.4}) vs comoving_volume ({:.4}): {:.2}% error",
             v_integrated, v_analytic, rel_err * 100.0
+        );
+    }
+
+    #[test]
+    fn test_planck_mw_extinction_poles_vs_galactic_plane() {
+        // North & South Galactic Poles should have very low reddening (E(B-V) ~ 0.01-0.025 mag).
+        let ebv_ngp = planck_sfd_ebv(192.85948, 27.12825);
+        let ebv_sgp = planck_sfd_ebv(12.85948, -27.12825);
+        assert!(
+            ebv_ngp > 0.003 && ebv_ngp < 0.04,
+            "NGP E(B-V)={ebv_ngp} outside expected low-dust range"
+        );
+        assert!(
+            ebv_sgp > 0.003 && ebv_sgp < 0.04,
+            "SGP E(B-V)={ebv_sgp} outside expected low-dust range"
+        );
+        assert!((mw_extinction_av(192.85948, 27.12825) - 2.742 * ebv_ngp).abs() < 1e-12);
+
+        // Galactic Center & inner plane must show strong dust extinction (A_V >> 3 mag).
+        let av_gc = mw_extinction_av(266.40500, -28.93617);
+        let av_anticenter = mw_extinction_av(86.40500, 28.93617);
+        assert!(av_gc > 5.0, "Galactic Center A_V={av_gc} should exceed 5 mag");
+        assert!(
+            av_anticenter > 1.0,
+            "Galactic Anticenter A_V={av_anticenter} should exceed 1 mag"
+        );
+
+        // RA wraparound symmetry: -15 deg == 345 deg.
+        assert!((mw_extinction_av(-15.0, 12.0) - mw_extinction_av(345.0, 12.0)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_ccm89_rest_frame_host_extinction() {
+        // V-band (5495 A -> x = 1.82 um^-1) has exact CCM89 normalization A(V)/A_V = 1.0.
+        let v_ratio = ccm89_a_over_av(1.0e4 / 1.82, 3.1);
+        assert!((v_ratio - 1.0).abs() < 1e-6, "CCM89 V ratio = {v_ratio}");
+
+        // Wavelength monotonicity across u > g > r > i > z > y > J > H > K.
+        let bands = ["u", "g", "r", "i", "z", "y", "J", "H", "K"];
+        for pair in bands.windows(2) {
+            let a0 = host_extinction_in_band(1.0, pair[0], 0.0);
+            let a1 = host_extinction_in_band(1.0, pair[1], 0.0);
+            assert!(
+                a0 > a1,
+                "Expected A({})={a0:.4} > A({})={a1:.4}",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        // At z = 0.5, observer g-band (4770 A) probes rest-frame 3180 A (near-UV),
+        // producing substantially stronger host dust attenuation than at z = 0.
+        let a_g_z0 = host_extinction_in_band(0.5, "g", 0.0);
+        let a_g_z05 = host_extinction_in_band(0.5, "g", 0.5);
+        assert!(
+            a_g_z05 > a_g_z0 + 0.15,
+            "Expected rest-frame UV boost at z=0.5: A_g(z=0.5)={a_g_z05:.4} vs A_g(z=0)={a_g_z0:.4}"
         );
     }
 }

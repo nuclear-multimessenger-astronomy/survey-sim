@@ -5,6 +5,7 @@ use crate::types::{Cosmology, SkyCoord, TransientInstance, TransientType};
 
 use super::distributions::{self, *};
 use super::PopulationGenerator;
+use crate::lightcurve::cosmology::mw_extinction_av;
 use crate::lightcurve::parametric::{
     bazin_taus_from_half_times, piro2021_diffusion_time_days, piro2021_r_band_half_times,
     villar_beta_capped, villar_t0_for_onset, villar_tau_rise_for_peak_time, VILLAR_ONSET_FRACTION,
@@ -80,6 +81,10 @@ pub struct KilonovaPopulation {
     pub mjd_max: f64,
     /// Cosmology.
     pub cosmology: Cosmology,
+    /// Truncated-Gaussian BNS/sGRB host-galaxy dust prior `A_V` (Fong et al. 2015, 2022; Nugent et al. 2022).
+    pub host_av_mean: f64,
+    pub host_av_std: f64,
+    pub host_av_max: f64,
 }
 
 impl KilonovaPopulation {
@@ -91,7 +96,17 @@ impl KilonovaPopulation {
             mjd_min,
             mjd_max,
             cosmology: Cosmology::default(),
+            host_av_mean: 0.05,
+            host_av_std: 0.15,
+            host_av_max: 1.5,
         }
+    }
+
+    pub fn with_host_extinction(mut self, mean_av: f64, std_av: f64, max_av: f64) -> Self {
+        self.host_av_mean = mean_av;
+        self.host_av_std = std_av;
+        self.host_av_max = max_av;
+        self
     }
 }
 
@@ -125,8 +140,18 @@ impl PopulationGenerator for KilonovaPopulation {
                 ),
                 transient_type: TransientType::Kilonova,
                 model_params: params,
-                mw_extinction_av: 0.02, // high galactic latitude assumption
-                host_extinction_av: sample_gaussian_clamped(0.1, 0.2, 0.0, 3.0, rng),
+                mw_extinction_av: mw_extinction_av(ra, dec),
+                host_extinction_av: if self.host_av_max <= 0.0 {
+                    0.0
+                } else {
+                    sample_gaussian_clamped(
+                        self.host_av_mean,
+                        self.host_av_std,
+                        0.0,
+                        self.host_av_max,
+                        rng,
+                    )
+                },
             });
         }
         instances
@@ -154,6 +179,9 @@ pub struct FixedMetzgerKilonovaPopulation {
     pub mej: f64,
     pub vej: f64,
     pub kappa: f64,
+    pub host_av_mean: f64,
+    pub host_av_std: f64,
+    pub host_av_max: f64,
 }
 
 impl FixedMetzgerKilonovaPopulation {
@@ -165,7 +193,17 @@ impl FixedMetzgerKilonovaPopulation {
             rate, z_max, mjd_min, mjd_max,
             cosmology: Cosmology::default(),
             mej, vej, kappa,
+            host_av_mean: 0.05,
+            host_av_std: 0.15,
+            host_av_max: 1.5,
         }
+    }
+
+    pub fn with_host_extinction(mut self, mean_av: f64, std_av: f64, max_av: f64) -> Self {
+        self.host_av_mean = mean_av;
+        self.host_av_std = std_av;
+        self.host_av_max = max_av;
+        self
     }
 }
 
@@ -192,8 +230,18 @@ impl PopulationGenerator for FixedMetzgerKilonovaPopulation {
                 peak_abs_mag: 0.0, // Not used — Metzger computes physical magnitudes.
                 transient_type: TransientType::Kilonova,
                 model_params: params,
-                mw_extinction_av: 0.02, // high galactic latitude assumption
-                host_extinction_av: sample_gaussian_clamped(0.1, 0.2, 0.0, 3.0, rng),
+                mw_extinction_av: mw_extinction_av(ra, dec),
+                host_extinction_av: if self.host_av_max <= 0.0 {
+                    0.0
+                } else {
+                    sample_gaussian_clamped(
+                        self.host_av_mean,
+                        self.host_av_std,
+                        0.0,
+                        self.host_av_max,
+                        rng,
+                    )
+                },
             });
         }
         instances
@@ -219,6 +267,10 @@ pub struct Bu2026KilonovaPopulation {
     pub mjd_max: f64,
     /// Cosmology.
     pub cosmology: Cosmology,
+    /// Truncated-Gaussian BNS/sGRB host-galaxy dust prior `A_V` (Fong et al. 2015, 2022; Nugent et al. 2022).
+    pub host_av_mean: f64,
+    pub host_av_std: f64,
+    pub host_av_max: f64,
 }
 
 impl Bu2026KilonovaPopulation {
@@ -229,7 +281,17 @@ impl Bu2026KilonovaPopulation {
             mjd_min,
             mjd_max,
             cosmology: Cosmology::default(),
+            host_av_mean: 0.05,
+            host_av_std: 0.15,
+            host_av_max: 1.5,
         }
+    }
+
+    pub fn with_host_extinction(mut self, mean_av: f64, std_av: f64, max_av: f64) -> Self {
+        self.host_av_mean = mean_av;
+        self.host_av_std = std_av;
+        self.host_av_max = max_av;
+        self
     }
 }
 
@@ -268,8 +330,18 @@ impl PopulationGenerator for Bu2026KilonovaPopulation {
                 peak_abs_mag: 0.0,
                 transient_type: TransientType::Kilonova,
                 model_params: params,
-                mw_extinction_av: 0.02, // high galactic latitude assumption
-                host_extinction_av: sample_gaussian_clamped(0.1, 0.2, 0.0, 3.0, rng),
+                mw_extinction_av: mw_extinction_av(ra, dec),
+                host_extinction_av: if self.host_av_max <= 0.0 {
+                    0.0
+                } else {
+                    sample_gaussian_clamped(
+                        self.host_av_mean,
+                        self.host_av_std,
+                        0.0,
+                        self.host_av_max,
+                        rng,
+                    )
+                },
             });
         }
         instances
@@ -304,6 +376,9 @@ pub struct FixedBu2026KilonovaPopulation {
     pub ye_wind: f64,
     pub inclination_em: f64,
     pub vary_inclination: bool,
+    pub host_av_mean: f64,
+    pub host_av_std: f64,
+    pub host_av_max: f64,
 }
 
 impl FixedBu2026KilonovaPopulation {
@@ -321,7 +396,17 @@ impl FixedBu2026KilonovaPopulation {
             log10_mej_wind, v_ej_wind, ye_wind,
             inclination_em,
             vary_inclination: false,
+            host_av_mean: 0.05,
+            host_av_std: 0.15,
+            host_av_max: 1.5,
         }
+    }
+
+    pub fn with_host_extinction(mut self, mean_av: f64, std_av: f64, max_av: f64) -> Self {
+        self.host_av_mean = mean_av;
+        self.host_av_std = std_av;
+        self.host_av_max = max_av;
+        self
     }
 }
 
@@ -361,8 +446,18 @@ impl PopulationGenerator for FixedBu2026KilonovaPopulation {
                 peak_abs_mag: 0.0,
                 transient_type: TransientType::Kilonova,
                 model_params: params,
-                mw_extinction_av: 0.02, // high galactic latitude assumption
-                host_extinction_av: sample_gaussian_clamped(0.1, 0.2, 0.0, 3.0, rng),
+                mw_extinction_av: mw_extinction_av(ra, dec),
+                host_extinction_av: if self.host_av_max <= 0.0 {
+                    0.0
+                } else {
+                    sample_gaussian_clamped(
+                        self.host_av_mean,
+                        self.host_av_std,
+                        0.0,
+                        self.host_av_max,
+                        rng,
+                    )
+                },
             });
         }
         instances
@@ -441,7 +536,7 @@ impl PopulationGenerator for SupernovaIaPopulation {
                 ),
                 transient_type: TransientType::SupernovaIa,
                 model_params: params,
-                mw_extinction_av: 0.02, // high galactic latitude assumption
+                mw_extinction_av: mw_extinction_av(ra, dec),
                 host_extinction_av: sample_gaussian_clamped(0.2, 0.3, 0.0, 3.0, rng),
             });
         }
@@ -520,7 +615,7 @@ impl PopulationGenerator for SupernovaIIPopulation {
                 ),
                 transient_type: TransientType::SupernovaII,
                 model_params: params,
-                mw_extinction_av: 0.02, // high galactic latitude assumption
+                mw_extinction_av: mw_extinction_av(ra, dec),
                 host_extinction_av: sample_gaussian_clamped(0.3, 0.5, 0.0, 5.0, rng),
             });
         }
@@ -593,7 +688,7 @@ impl PopulationGenerator for SupernovaIbcPopulation {
                 ),
                 transient_type: TransientType::SupernovaIbc,
                 model_params: params,
-                mw_extinction_av: 0.02, // high galactic latitude assumption
+                mw_extinction_av: mw_extinction_av(ra, dec),
                 host_extinction_av: sample_gaussian_clamped(0.2, 0.3, 0.0, 3.0, rng),
             });
         }
@@ -716,7 +811,7 @@ impl PopulationGenerator for SupernovaIIbPopulation {
                 peak_abs_mag,
                 transient_type: TransientType::SupernovaIIb,
                 model_params: params,
-                mw_extinction_av: 0.02,
+                mw_extinction_av: mw_extinction_av(ra, dec),
                 host_extinction_av,
             });
         }
@@ -975,7 +1070,7 @@ impl PopulationGenerator for TdePopulation {
                 peak_abs_mag: peak_mag,
                 transient_type: TransientType::Tde,
                 model_params: params,
-                mw_extinction_av: 0.02, // high galactic latitude assumption
+                mw_extinction_av: mw_extinction_av(ra, dec),
                 host_extinction_av: sample_gaussian_clamped(0.1, 0.1, 0.0, 1.0, rng),
             });
         }
@@ -1061,7 +1156,7 @@ impl PopulationGenerator for FbotPopulation {
                 ),
                 transient_type: TransientType::Fbot,
                 model_params: params,
-                mw_extinction_av: 0.02,
+                mw_extinction_av: mw_extinction_av(ra, dec),
                 host_extinction_av: sample_gaussian_clamped(0.2, 0.2, 0.0, 1.5, rng),
             });
         }
@@ -1147,7 +1242,7 @@ impl PopulationGenerator for AfterglowPopulation {
                 ),
                 transient_type: TransientType::Afterglow,
                 model_params: params,
-                mw_extinction_av: 0.02, // high galactic latitude assumption
+                mw_extinction_av: mw_extinction_av(ra, dec),
                 host_extinction_av: sample_gaussian_clamped(0.1, 0.2, 0.0, 2.0, rng),
             });
         }
@@ -1244,7 +1339,7 @@ impl PopulationGenerator for ShockedCocoonPopulation {
                 ),
                 transient_type: TransientType::ShockedCocoon,
                 model_params: params,
-                mw_extinction_av: 0.02,
+                mw_extinction_av: mw_extinction_av(ra, dec),
                 host_extinction_av: sample_gaussian_clamped(0.15, 0.2, 0.0, 2.0, rng),
             });
         }
@@ -1338,7 +1433,7 @@ impl PopulationGenerator for SupernovaIaxPopulation {
                 ),
                 transient_type: TransientType::SupernovaIax,
                 model_params: params,
-                mw_extinction_av: 0.02,
+                mw_extinction_av: mw_extinction_av(ra, dec),
                 host_extinction_av: sample_gaussian_clamped(0.15, 0.25, 0.0, 2.5, rng),
             });
         }
@@ -1432,7 +1527,7 @@ impl PopulationGenerator for CsmInteractionPopulation {
                 ),
                 transient_type: TransientType::CsmInteraction,
                 model_params: params,
-                mw_extinction_av: 0.02,
+                mw_extinction_av: mw_extinction_av(ra, dec),
                 host_extinction_av: sample_gaussian_clamped(0.15, 0.25, 0.0, 2.5, rng),
             });
         }

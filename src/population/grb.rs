@@ -4,6 +4,7 @@ use std::sync::Arc;
 use rand::Rng;
 use serde::{Deserialize, Deserializer};
 
+use crate::lightcurve::cosmology::mw_extinction_av;
 use crate::types::{Cosmology, SkyCoord, TransientInstance, TransientType};
 
 use super::distributions::{self, sample_explosion_time, sample_isotropic_sky, sample_redshift_volumetric};
@@ -173,7 +174,7 @@ impl PopulationGenerator for GrbPopulation {
                 peak_abs_mag: row.peak_mag, // informational; blastwave computes mags from physics
                 transient_type: TransientType::Afterglow,
                 model_params: params,
-                mw_extinction_av: 0.02, // high galactic latitude assumption
+                mw_extinction_av: mw_extinction_av(ra, dec),
                 host_extinction_av: row.av,
             });
         }
@@ -308,7 +309,7 @@ impl PopulationGenerator for OnAxisGrbPopulation {
                 peak_abs_mag: row.peak_mag,
                 transient_type: TransientType::Afterglow,
                 model_params: params,
-                mw_extinction_av: 0.02,
+                mw_extinction_av: mw_extinction_av(ra, dec),
                 host_extinction_av: row.av,
             });
         }
@@ -416,7 +417,7 @@ impl PopulationGenerator for OffAxisGrbPopulation {
                 peak_abs_mag: -99.0, // not meaningful for off-axis; computed by blastwave
                 transient_type: TransientType::Afterglow,
                 model_params: params,
-                mw_extinction_av: 0.02,
+                mw_extinction_av: mw_extinction_av(ra, dec),
                 host_extinction_av: row.av,
             });
         }

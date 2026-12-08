@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use pyo3::prelude::*;
 
 use survey_sim::lightcurve::blastwave_model::BlastwaveModel;
+use survey_sim::lightcurve::cosmology::{extinction_in_band, host_extinction_in_band};
 use survey_sim::lightcurve::python_model::python_result_to_evaluation;
 use survey_sim::lightcurve::{LightcurveEvaluation, LightcurveModel, LightcurveError};
 use survey_sim::lightcurve::parametric::{parse_svi_model_name, ParametricModel};
@@ -103,24 +104,59 @@ pub struct PythonCallbackModel {
     has_batch: bool,
     has_columnar: bool,
     max_phase_days: f64,
+    apply_host_extinction: bool,
 }
 
 impl PythonCallbackModel {
     pub fn new(callback: PyObject) -> Self {
-        let (has_batch, has_columnar, max_phase_days) = Python::with_gil(|py| {
-            let batch = callback.getattr(py, "batch_predict").is_ok();
-            let columnar = callback.getattr(py, "batch_evaluate_arrays").is_ok();
-            let max_phase = callback
-                .getattr(py, "max_phase_days")
-                .and_then(|v| v.extract::<f64>(py))
-                .unwrap_or(30.0);
-            (batch, columnar, max_phase)
-        });
+        let (has_batch, has_columnar, max_phase_days, apply_host_extinction) =
+            Python::with_gil(|py| {
+                let batch = callback.getattr(py, "batch_predict").is_ok();
+                let columnar = callback.getattr(py, "batch_evaluate_arrays").is_ok();
+                let max_phase = callback
+                    .getattr(py, "max_phase_days")
+                    .and_then(|v| v.extract::<f64>(py))
+                    .unwrap_or(30.0);
+                let apply_host = callback
+                    .getattr(py, "apply_host_extinction")
+                    .and_then(|v| v.extract::<bool>(py))
+                    .unwrap_or(true);
+                (batch, columnar, max_phase, apply_host)
+            });
         Self {
             callback,
             has_batch,
             has_columnar,
             max_phase_days,
+            apply_host_extinction,
+        }
+    }
+
+    fn apply_extinction(
+        &self,
+        instance: &TransientInstance,
+        mags_per_band: &mut HashMap<String, Vec<f64>>,
+    ) {
+        if instance.mw_extinction_av == 0.0
+            && (!self.apply_host_extinction || instance.host_extinction_av == 0.0)
+        {
+            return;
+        }
+        for (band_name, mags) in mags_per_band.iter_mut() {
+            let mw_ext = extinction_in_band(instance.mw_extinction_av, band_name);
+            let host_ext = if self.apply_host_extinction {
+                host_extinction_in_band(instance.host_extinction_av, band_name, instance.z)
+            } else {
+                0.0
+            };
+            let total_ext = mw_ext + host_ext;
+            if total_ext != 0.0 {
+                for m in mags.iter_mut() {
+                    if m.is_finite() && *m < 90.0 {
+                        *m += total_ext;
+                    }
+                }
+            }
         }
     }
 }
@@ -200,6 +236,7 @@ impl LightcurveModel for PythonCallbackModel {
                 mags_per_band.insert(band_name, mags);
             }
 
+            self.apply_extinction(instance, &mut mags_per_band);
             Ok(python_result_to_evaluation(py_times, mags_per_band))
         })
     }
@@ -373,6 +410,7 @@ impl PythonCallbackModel {
                     for (band, flat) in &flat_mags {
                         mags_per_band.insert(band.clone(), flat[offset..offset + count].to_vec());
                     }
+                    self.apply_extinction(instances[i], &mut mags_per_band);
                     offset += count;
                     Ok(python_result_to_evaluation(times_slice, mags_per_band))
                 })
@@ -430,7 +468,8 @@ impl PythonCallbackModel {
 
             py_list
                 .iter()
-                .map(|item| {
+                .enumerate()
+                .map(|(idx, item)| {
                     let tuple = item
                         .downcast::<pyo3::types::PyTuple>()
                         .map_err(|e| LightcurveError::PythonError(format!("Expected tuple: {}", e)))?;
@@ -457,6 +496,7 @@ impl PythonCallbackModel {
                         mags_per_band.insert(band_name, mags);
                     }
 
+                    self.apply_extinction(instances[idx], &mut mags_per_band);
                     Ok(python_result_to_evaluation(py_times, mags_per_band))
                 })
                 .collect()

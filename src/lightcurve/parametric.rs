@@ -4,7 +4,7 @@ use lightcurve_fitting::SviModelName;
 
 use crate::types::{Band, TransientInstance, TransientType};
 
-use super::cosmology::{extinction_in_band, k_correction_bolometric};
+use super::cosmology::{extinction_in_band, host_extinction_in_band, k_correction_bolometric};
 use super::{LightcurveEvaluation, LightcurveModel, Result};
 
 /// Speed of light in cm/s (for wavelength → frequency conversion).
@@ -858,7 +858,8 @@ impl LightcurveModel for ParametricModel {
         let mut apparent_mags = HashMap::with_capacity(unique_bands.len());
         for band_name in unique_bands {
             let mw_ext = extinction_in_band(instance.mw_extinction_av, band_name);
-            let host_ext = extinction_in_band(instance.host_extinction_av, band_name);
+            let host_ext =
+                host_extinction_in_band(instance.host_extinction_av, band_name, instance.z);
             let color_offset = self.color_offsets.get(band_name).copied().unwrap_or(0.0);
 
             let mags: Vec<f64> = norm_flux
@@ -938,7 +939,8 @@ impl ParametricModel {
         for band_name in &unique_bands {
             if let Some(raw_mags) = mag_map.get(band_name) {
                 let mw_ext = extinction_in_band(instance.mw_extinction_av, band_name);
-                let host_ext = extinction_in_band(instance.host_extinction_av, band_name);
+                let host_ext =
+                    host_extinction_in_band(instance.host_extinction_av, band_name, instance.z);
                 let mags: Vec<f64> = raw_mags
                     .iter()
                     .zip(rest_times.iter())
@@ -1260,7 +1262,7 @@ mod bazin_tests {
         let mu = 5.0 * (inst.d_l * 1e6 / 10.0).log10();
         let expected = inst.peak_abs_mag + mu + k_correction_bolometric(inst.z)
             + extinction_in_band(inst.mw_extinction_av, "r")
-            + extinction_in_band(inst.host_extinction_av, "r");
+            + host_extinction_in_band(inst.host_extinction_av, "r", inst.z);
         (rest, ev.apparent_mags["r"].clone(), expected)
     }
 

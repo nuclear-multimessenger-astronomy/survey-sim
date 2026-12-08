@@ -38,15 +38,16 @@ class FiestaSALT3Model:
         Rest-frame time grid in days since peak. Default: -20 to +50, 200 points.
     """
 
-    def __init__(self, survey="ztf", filters=None, band_map=None, times_grid=None, max_phase_days=70.0):
+    # SALT3's color parameter `c` (beta * c) already empirically incorporates host-galaxy
+    # reddening + intrinsic color variation; PythonCallbackModel applies Milky Way dust only.
+    apply_host_extinction = False
+
+    def __init__(self, survey=None, filters=None, band_map=None, times_grid=None, max_phase_days=70.0):
         from survey_sim.survey_config import resolve_band_map
         band_map = resolve_band_map(survey=survey, band_map=band_map, filters=filters, default_survey="ztf")
-        if filters is None:
-            filters = list(band_map.keys())
         self.band_map = band_map
-        self.survey_filters = filters
-        self.salt3_filters = [band_map[f] for f in filters]
-        self.max_phase_days = float(max_phase_days)
+        self.survey_filters = list(band_map.keys())
+        self.salt3_filters = list(band_map.values())
         self.max_phase_days = float(max_phase_days)
 
         # Register any missing bandpasses from sncosmo
@@ -67,7 +68,7 @@ class FiestaSALT3Model:
             from fiesta.inference.analytical_models.salt3_models import SALT3Model
             self._models[z_key] = SALT3Model(
                 filters=self.salt3_filters,
-                times=self.times_grid,
+                times=self.times_grid * (1.0 + z_key),
                 redshift=z_key,
             )
         return self._models[z_key]
@@ -112,11 +113,11 @@ class FiestaSALT3Model:
 
     @staticmethod
     def _compute_log10_x0(params, d_l_mpc, x1, c,
-                           M_B=-19.3, alpha=-0.14, beta=3.15):
-        """Compute log10(x0) from the Tripp standardization relation.
+                           M_B=-19.3, alpha=0.14, beta=3.15):
+        """Compute log10(x0) from the Tripp (1998) / Kenworthy et al. (2021) standardization relation.
 
-        m_B = M_B + mu - alpha*x1 + beta*c
-        m_B = -2.5 * log10(x0) + 10.682  (SALT2/3 convention)
+        m_B = M_B + mu - alpha*x1 + beta*c  (alpha = +0.14 > 0: broader x1 > 0 is brighter)
+        m_B = -2.5 * log10(x0) + 10.682     (SALT2/3 convention)
         => log10(x0) = -(m_B - 10.682) / 2.5
         """
         # Use per-instance peak_abs_mag if available, else default M_B
@@ -162,6 +163,7 @@ class FiestaSALT3Model:
         obs_rest_days = (obs_times_mjd - t_exp) / (1.0 + redshift) - t0_offset
 
         model = self._get_model(redshift)
+        z_key = round(float(redshift), 2)
         salt3_params = {
             "log10_x0": log10_x0,
             "x1": x1,
@@ -169,21 +171,29 @@ class FiestaSALT3Model:
             "t0": 0.0,  # grid is centered on peak
         }
 
-        # Call fiesta SALT3 — returns (times, {salt3_filter: mags_array})
+        # Call fiesta SALT3 — returns observer-frame times = self.times_grid * (1 + z_key)
         model_times, model_mags = model.predict(salt3_params)
-        model_times = np.asarray(model_times, dtype=np.float64)
+        grid_rest = np.asarray(model_times, dtype=np.float64) / (1.0 + z_key)
+        T = len(grid_rest)
+        t_max_rel = min(float(grid_rest[-1]), self.max_phase_days - t0_offset)
+        out_of_bounds = (obs_rest_days < float(grid_rest[0])) | (obs_rest_days > t_max_rel)
+        obs_clamped = np.clip(obs_rest_days, grid_rest[0], grid_rest[-1])
+        idx = np.clip(np.searchsorted(grid_rest, obs_clamped) - 1, 0, T - 2)
+        idx1 = np.minimum(idx + 1, T - 1)
+        dt = np.where((grid_rest[idx1] - grid_rest[idx]) == 0, 1.0, grid_rest[idx1] - grid_rest[idx])
+        w = (obs_clamped - grid_rest[idx]) / dt
 
-        # Interpolate to observation times per band
+        # Interpolate to observation times per band, masking SALT3 zero-flux floor (>= 70 mag) to 99.0
         result_mags = {}
         for salt3_filt, survey_band in zip(self.salt3_filters, self.survey_filters):
             if salt3_filt not in model_mags:
                 continue
-            t_max_rel = min(float(model_times[-1]), self.max_phase_days - t0_offset)
-            out_of_bounds = (obs_rest_days < float(model_times[0])) | (obs_rest_days > t_max_rel)
             grid_mags = np.asarray(model_mags[salt3_filt], dtype=np.float64)
-            interp_mags = np.interp(obs_rest_days, model_times, grid_mags,
-                                     left=99.0, right=99.0)
-            interp_mags = np.where(out_of_bounds, 99.0, interp_mags)
+            m0 = grid_mags[idx]
+            m1 = grid_mags[idx1]
+            interp_mags = m0 + w * (m1 - m0)
+            uv_floor = (m0 >= 70.0) | (m1 >= 70.0) | (interp_mags >= 70.0)
+            interp_mags = np.where(out_of_bounds | uv_floor, 99.0, interp_mags)
             result_mags[survey_band] = interp_mags.tolist()
 
         # Fill missing bands with 99
@@ -233,9 +243,9 @@ class FiestaSALT3Model:
         x1s = params.get("x1", np.zeros(N))
         cs = params.get("c", np.zeros(N))
 
-        # Compute log10_x0 vectorized
+        # Compute log10_x0 vectorized (Tripp 1998: alpha = +0.14)
         mus = 5.0 * np.log10(d_ls * 1e6 / 10.0)
-        m_Bs = peak_mags + mus - (-0.14) * x1s + 3.15 * cs
+        m_Bs = peak_mags + mus - 0.14 * x1s + 3.15 * cs
         log10_x0s = -(m_Bs - 10.682) / 2.5
 
         # Pre-compute offsets into flat obs arrays
@@ -281,7 +291,7 @@ class FiestaSALT3Model:
                 }
 
                 model_times_batch, model_mags_batch = vpredict(batched_params)
-                grid_t = np.asarray(model_times_batch[0], dtype=np.float64)
+                grid_t = np.asarray(model_times_batch[0], dtype=np.float64) / (1.0 + float(z_bin))
                 T = len(grid_t)
                 model_mags_np = {k: np.asarray(v[:n_chunk], dtype=np.float64)
                                  for k, v in model_mags_batch.items()}
@@ -289,6 +299,8 @@ class FiestaSALT3Model:
                 # Flat vectorized interpolation — no per-transient Python loop
                 n_obs_chunk = obs_counts[chunk_indices]
                 total_obs = int(n_obs_chunk.sum())
+                if total_obs == 0:
+                    continue
 
                 # Build flat obs times for this chunk
                 chunk_obs_slices = [slice(offsets[gi], offsets[gi] + obs_counts[gi])
@@ -304,11 +316,12 @@ class FiestaSALT3Model:
                 t_max_rel = min(float(grid_t[-1]), self.max_phase_days - 17.0)
                 out_of_range = (rest_flat < float(grid_t[0])) | (rest_flat > t_max_rel)
 
-                # Clamp and interpolate on flat arrays, masking out-of-range phases to 99.0
+                # Clamp and interpolate on flat arrays, masking out-of-range & UV-floor phases to 99.0
                 rest_clamped = np.clip(rest_flat, grid_t[0], grid_t[-1])
                 grid_idx = np.clip(np.searchsorted(grid_t, rest_clamped) - 1, 0, T - 2)
+                grid_idx1 = np.minimum(grid_idx + 1, T - 1)
                 t0v = grid_t[grid_idx]
-                t1v = grid_t[np.minimum(grid_idx + 1, T - 1)]
+                t1v = grid_t[grid_idx1]
                 dt = np.where((t1v - t0v) == 0, 1.0, t1v - t0v)
                 w = (rest_clamped - t0v) / dt
 
@@ -318,8 +331,10 @@ class FiestaSALT3Model:
                         continue
                     gm = model_mags_np[salt3_filt]  # (n_chunk, T)
                     m0 = gm[local_trans_idx, grid_idx]
-                    m1 = gm[local_trans_idx, np.minimum(grid_idx + 1, T - 1)]
-                    mags = np.where(out_of_range, 99.0, m0 + w * (m1 - m0))
+                    m1 = gm[local_trans_idx, grid_idx1]
+                    raw_interp = m0 + w * (m1 - m0)
+                    uv_floor = (m0 >= 70.0) | (m1 >= 70.0) | (raw_interp >= 70.0)
+                    mags = np.where(out_of_range | uv_floor, 99.0, raw_interp)
                     interp_flat[survey_band] = mags
 
                 # Scatter flat results into global flat arrays
@@ -331,9 +346,13 @@ class FiestaSALT3Model:
                 for band, mags in interp_flat.items():
                     all_mags_flat[band][chunk_global_slices] = mags
 
+        for band in set(obs_bands_flat):
+            if band not in all_mags_flat:
+                all_mags_flat[band] = np.full(total_obs_all, 99.0, dtype=np.float64)
+
         # Return flat arrays: (obs_times_flat, {band: flat_mags_array}, obs_counts)
         # The Rust side splits using obs_counts.
-        return (obs_times_flat, all_mags_flat, obs_counts)
+        return (obs_times_flat.tolist(), {k: v.tolist() for k, v in all_mags_flat.items()}, obs_counts.tolist())
 
     def batch_predict(self, params_list, chunk_size=4096):
         """Batch evaluate multiple SNe Ia using vectorized JAX evaluation.
@@ -357,10 +376,10 @@ class FiestaSALT3Model:
         obs_times_list = [np.asarray(p["_obs_times_mjd"], dtype=np.float64) for p in params_list]
         obs_bands_list = [list(p["_obs_bands"]) for p in params_list]
 
-        # Compute log10_x0 for all transients (vectorized numpy)
+        # Compute log10_x0 for all transients (Tripp 1998: alpha = +0.14)
         peak_mags = np.array([float(p.get("peak_abs_mag", -19.3)) for p in params_list])
         mus = 5.0 * np.log10(d_ls * 1e6 / 10.0)
-        m_Bs = peak_mags + mus - (-0.14) * x1s + 3.15 * cs
+        m_Bs = peak_mags + mus - 0.14 * x1s + 3.15 * cs
         log10_x0s = -(m_Bs - 10.682) / 2.5
 
         # Group by redshift bin
@@ -404,7 +423,7 @@ class FiestaSALT3Model:
 
                 model_times_batch, model_mags_batch = vpredict(batched_params)
 
-                grid_t = np.asarray(model_times_batch[0], dtype=np.float64)
+                grid_t = np.asarray(model_times_batch[0], dtype=np.float64) / (1.0 + float(z_bin))
                 T = len(grid_t)
 
                 model_mags_np = {k: np.asarray(v[:n_chunk], dtype=np.float64)
@@ -443,7 +462,8 @@ class FiestaSALT3Model:
                     m0 = np.take_along_axis(grid_mags, idx, axis=1)
                     m1 = np.take_along_axis(grid_mags, np.minimum(idx + 1, T - 1), axis=1)
                     interp_m = m0 + w * (m1 - m0)
-                    interp_m[out_of_range] = 99.0
+                    uv_floor = (m0 >= 70.0) | (m1 >= 70.0) | (interp_m >= 70.0)
+                    interp_m = np.where(out_of_range | uv_floor, 99.0, interp_m)
                     interp_results[survey_band] = interp_m
 
                 for local_idx, global_idx in enumerate(chunk_indices):
