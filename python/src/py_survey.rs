@@ -21,9 +21,9 @@ pub struct PySurveyStore {
 impl PySurveyStore {
     /// Load a Rubin OpSim SQLite database.
     #[staticmethod]
-    #[pyo3(signature = (db_path, nside=64))]
-    fn from_rubin(db_path: &str, nside: u32) -> PyResult<Self> {
-        let loader = RubinLoader::new(db_path);
+    #[pyo3(signature = (db_path, nside=64, exclude_too=false))]
+    fn from_rubin(db_path: &str, nside: u32, exclude_too: bool) -> PyResult<Self> {
+        let loader = RubinLoader::new(db_path).with_exclude_too(exclude_too);
         let instrument = loader.instrument();
         let obs = loader
             .load()
@@ -53,15 +53,22 @@ impl PySurveyStore {
 
     /// Load ZTF observations from IRSA HDF5 files.
     #[staticmethod]
-    #[pyo3(signature = (h5_paths, nside=64))]
-    fn from_ztf_hdf5(h5_paths: Vec<String>, nside: u32) -> PyResult<Self> {
+    #[pyo3(signature = (h5_paths, nside=64, program_ids=None))]
+    fn from_ztf_hdf5(
+        h5_paths: Vec<String>,
+        nside: u32,
+        program_ids: Option<Vec<i8>>,
+    ) -> PyResult<Self> {
         let path_refs: Vec<&str> = h5_paths.iter().map(|s| s.as_str()).collect();
-        let loader = ZtfHdf5Loader::new(&path_refs);
+        let mut loader = ZtfHdf5Loader::new(&path_refs);
+        if let Some(pids) = program_ids {
+            loader = loader.with_program_ids(pids);
+        }
         let instrument = loader.instrument();
-        let obs = loader
-            .load()
+        let (obs, quadrants) = loader
+            .load_with_quadrants()
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyIOError, _>(e.to_string()))?;
-        let mut store = SurveyStore::new(obs, nside);
+        let mut store = SurveyStore::new(obs, nside).with_quadrant_depths(quadrants);
         if let Some(inst) = instrument {
             store = store.with_instrument(inst);
         }
@@ -70,15 +77,22 @@ impl PySurveyStore {
 
     /// Load ZTF observations from boom-pipeline monthly HDF5 files.
     #[staticmethod]
-    #[pyo3(signature = (h5_paths, nside=64))]
-    fn from_ztf_boom(h5_paths: Vec<String>, nside: u32) -> PyResult<Self> {
+    #[pyo3(signature = (h5_paths, nside=64, program_ids=None))]
+    fn from_ztf_boom(
+        h5_paths: Vec<String>,
+        nside: u32,
+        program_ids: Option<Vec<i8>>,
+    ) -> PyResult<Self> {
         let path_refs: Vec<&str> = h5_paths.iter().map(|s| s.as_str()).collect();
-        let loader = ZtfBoomLoader::new(&path_refs);
+        let mut loader = ZtfBoomLoader::new(&path_refs);
+        if let Some(pids) = program_ids {
+            loader = loader.with_program_ids(pids);
+        }
         let instrument = loader.instrument();
-        let obs = loader
-            .load()
+        let (obs, quadrants) = loader
+            .load_with_quadrants()
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyIOError, _>(e.to_string()))?;
-        let mut store = SurveyStore::new(obs, nside);
+        let mut store = SurveyStore::new(obs, nside).with_quadrant_depths(quadrants);
         if let Some(inst) = instrument {
             store = store.with_instrument(inst);
         }
@@ -305,6 +319,25 @@ impl PySurveyStore {
             .instrument
             .as_ref()
             .map(|i| PyInstrument { inner: i.clone() })
+    }
+
+    /// Query matching observation indices at `(ra_deg, dec_deg)` within `[mjd_min, mjd_max]`.
+    fn query(&self, ra_deg: f64, dec_deg: f64, mjd_min: f64, mjd_max: f64) -> Vec<usize> {
+        self.inner
+            .query(&SkyCoord::new(ra_deg, dec_deg), mjd_min, mjd_max)
+    }
+
+    /// Effective 5-sigma limiting magnitude of observation `obs_idx` at `(ra_deg, dec_deg)`.
+    fn depth_at(&self, obs_idx: usize, ra_deg: f64, dec_deg: f64) -> PyResult<f64> {
+        if obs_idx >= self.inner.len() {
+            return Err(pyo3::exceptions::PyIndexError::new_err(format!(
+                "Observation index {obs_idx} out of range (len={})",
+                self.inner.len()
+            )));
+        }
+        Ok(self
+            .inner
+            .depth_at(obs_idx, &SkyCoord::new(ra_deg, dec_deg)))
     }
 
     /// Add ToO follow-up observations for a trigger event.

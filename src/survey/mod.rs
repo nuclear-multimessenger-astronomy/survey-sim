@@ -5,9 +5,19 @@ pub mod too;
 pub mod ztf;
 
 use crate::instrument::InstrumentConfig;
-use crate::spatial::SpatialIndex;
+use crate::spatial::{ztf_rcid_at, SpatialIndex, ZTF_CIRCUMSCRIBED_RADIUS_DEG};
 use crate::types::{Band, SkyCoord};
 use thiserror::Error;
+
+/// Focal-plane containment geometry applied after coarse HEALPix candidate lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocalPlaneFootprint {
+    /// Great-circle cone of radius `SurveyStore::fov_radius_deg`.
+    Circular,
+    /// ZTF 16-CCD / 64-readout-channel (`rcid = 0..63`) gnomonic tangent-plane active silicon
+    /// (~47 deg^2; Bellm et al. 2019, Table 1; Masci et al. 2019, Fig. 1).
+    Ztf64Quadrants,
+}
 
 #[derive(Error, Debug)]
 pub enum SurveyError {
@@ -79,6 +89,10 @@ pub struct SurveyStore {
     /// Field-of-view radius in degrees for cone queries.
     /// Derived from instrument config or set manually.
     pub fov_radius_deg: f64,
+    /// Exact focal-plane footprint geometry enforced inside `query`.
+    pub footprint: FocalPlaneFootprint,
+    /// Optional per-exposure 64-quadrant 5-sigma depth lookup (`0.0` = missing/unsearched `rcid`).
+    quadrant_depths: Option<Vec<[f32; 64]>>,
 }
 
 impl SurveyStore {
@@ -110,6 +124,16 @@ impl SurveyStore {
             .collect();
         let spatial_index = SpatialIndex::new(&coords, nside);
 
+        // Default to Rubin-like 1.75 deg FoV on standard pointing grids (nside >= 8);
+        // for ultra-coarse synthetic HEALPix mocks (nside < 8 without an explicit instrument/FoV),
+        // scale the default radius to the HEALPix neighbor tile scale.
+        let default_fov_deg = if nside >= 8 {
+            1.75
+        } else {
+            let pix_sr = 4.0 * std::f64::consts::PI / (12.0 * (nside as f64).powi(2));
+            3.0 * (pix_sr / std::f64::consts::PI).sqrt().to_degrees()
+        };
+
         Self {
             observations,
             spatial_index,
@@ -118,48 +142,115 @@ impl SurveyStore {
             duration_years,
             bands,
             instrument: None,
-            fov_radius_deg: 1.75, // default: Rubin-like FoV
+            fov_radius_deg: default_fov_deg,
+            footprint: FocalPlaneFootprint::Circular,
+            quadrant_depths: None,
         }
     }
 
     /// Attach an instrument configuration to this store.
-    /// Automatically sets the FoV radius from the instrument's field of view.
+    /// Automatically configures the FoV radius and detector focal-plane geometry.
     pub fn with_instrument(mut self, instrument: InstrumentConfig) -> Self {
-        // Derive FoV radius from instrument's fov_deg2.
         let fov_deg2 = instrument.detector.fov_deg2;
         if fov_deg2 > 0.0 {
-            // Circular approximation: A = pi * r^2.
             self.fov_radius_deg = (fov_deg2 / std::f64::consts::PI).sqrt();
+        }
+        if instrument.name.to_ascii_uppercase().starts_with("ZTF") {
+            self.footprint = FocalPlaneFootprint::Ztf64Quadrants;
+        } else {
+            self.footprint = FocalPlaneFootprint::Circular;
         }
         self.instrument = Some(instrument);
         self
     }
 
-    /// Set the field-of-view radius for spatial cone queries.
+    /// Set an explicit circular field-of-view radius for spatial cone queries.
     pub fn with_fov_radius(mut self, radius_deg: f64) -> Self {
         self.fov_radius_deg = radius_deg;
+        self.footprint = FocalPlaneFootprint::Circular;
         self
+    }
+
+    /// Attach a compact per-exposure 64-quadrant (`rcid = 0..63`) limiting-magnitude table.
+    /// Entries with `<= 0.0` mark quadrants absent from the exposure / selected survey programs.
+    pub fn with_quadrant_depths(mut self, depths: Vec<[f32; 64]>) -> Self {
+        assert_eq!(
+            depths.len(),
+            self.observations.len(),
+            "quadrant_depths length ({}) must match observations length ({})",
+            depths.len(),
+            self.observations.len()
+        );
+        self.quadrant_depths = Some(depths);
+        self
+    }
+
+    /// Look up the effective 5-sigma limiting magnitude of observation `idx` at `coord`.
+    /// For ZTF 64-quadrant stores, returns the exact populated quadrant depth (or `0.0` on
+    /// inter-CCD gaps and missing/unsearched quadrants); otherwise returns `observations[idx].five_sigma_depth`.
+    pub fn depth_at(&self, idx: usize, coord: &SkyCoord) -> f64 {
+        let obs = &self.observations[idx];
+        if self.footprint == FocalPlaneFootprint::Ztf64Quadrants {
+            let Some(rcid) = ztf_rcid_at(&obs.coord, coord) else {
+                return 0.0;
+            };
+            if let Some(ref q_table) = self.quadrant_depths {
+                let d = q_table[idx][rcid];
+                return if d.is_finite() && d > 0.0 { d as f64 } else { 0.0 };
+            }
+            return obs.five_sigma_depth;
+        }
+        if let Some(ref q_table) = self.quadrant_depths {
+            if let Some(rcid) = ztf_rcid_at(&obs.coord, coord) {
+                let d = q_table[idx][rcid];
+                return if d.is_finite() && d > 0.0 { d as f64 } else { 0.0 };
+            }
+            return 0.0;
+        }
+        obs.five_sigma_depth
     }
 
     /// Query observations overlapping a sky position within an MJD range.
     ///
-    /// Uses MOC cone coverage (`cdshealpix::cone_coverage_approx`) to find
-    /// all observation pointing centers within the survey FoV radius of the
-    /// given position. This correctly handles arbitrary FoV sizes at any NSIDE.
+    /// Uses MOC cone coverage (`cdshealpix::cone_coverage_approx`) as a fast coarse spatial filter,
+    /// followed by exact focal-plane containment (`coord.separation <= fov_radius_deg` for circular
+    /// FoVs, or 16-CCD / 64-quadrant active-silicon + populated-quadrant containment for ZTF).
     ///
     /// Returns indices into the observations vector.
     pub fn query(&self, coord: &SkyCoord, mjd_min: f64, mjd_max: f64) -> Vec<usize> {
-        // Use cone query with FoV radius for proper spatial coverage.
+        let search_radius_deg = match self.footprint {
+            FocalPlaneFootprint::Circular => self.fov_radius_deg,
+            FocalPlaneFootprint::Ztf64Quadrants => {
+                self.fov_radius_deg.max(ZTF_CIRCUMSCRIBED_RADIUS_DEG)
+            }
+        };
         let candidates =
             self.spatial_index
-                .query_cone(coord.ra, coord.dec, self.fov_radius_deg);
+                .query_cone(coord.ra, coord.dec, search_radius_deg);
 
-        // Filter by MJD range.
         candidates
             .into_iter()
             .filter(|&idx| {
                 let obs = &self.observations[idx];
-                obs.mjd >= mjd_min && obs.mjd <= mjd_max
+                if obs.mjd < mjd_min || obs.mjd > mjd_max {
+                    return false;
+                }
+                match self.footprint {
+                    FocalPlaneFootprint::Circular => {
+                        coord.separation(&obs.coord) <= self.fov_radius_deg
+                    }
+                    FocalPlaneFootprint::Ztf64Quadrants => {
+                        let Some(rcid) = ztf_rcid_at(&obs.coord, coord) else {
+                            return false;
+                        };
+                        if let Some(ref q_table) = self.quadrant_depths {
+                            let d = q_table[idx][rcid];
+                            d.is_finite() && d > 0.0
+                        } else {
+                            true
+                        }
+                    }
+                }
             })
             .collect()
     }
@@ -224,6 +315,11 @@ impl SurveyStore {
         if new_obs.is_empty() {
             return;
         }
+        if let Some(ref mut q_table) = self.quadrant_depths {
+            for o in &new_obs {
+                q_table.push([o.five_sigma_depth as f32; 64]);
+            }
+        }
         let nside = self.spatial_index.nside();
         self.observations.extend(new_obs);
 
@@ -261,5 +357,102 @@ impl SurveyStore {
         instrument: InstrumentConfig,
     ) -> Self {
         Self::new(observations, nside).with_instrument(instrument)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::rngs::SmallRng;
+    use rand::{Rng, SeedableRng};
+
+    fn single_obs(ra: f64, dec: f64, depth: f64) -> SurveyObservation {
+        SurveyObservation {
+            obs_id: 0,
+            coord: SkyCoord::new(ra, dec),
+            mjd: 60000.0,
+            band: Band::new("r"),
+            five_sigma_depth: depth,
+            seeing_fwhm: 1.0,
+            exposure_time: 30.0,
+            airmass: 1.0,
+            sky_brightness: 21.0,
+            night: 0,
+        }
+    }
+
+    #[test]
+    fn test_rubin_circular_footprint_exact_solid_angle() {
+        // Pointing near RA = 0/360 wraparound; Rubin FoV = 9.6 deg^2 (r ≈ 1.7481 deg).
+        let rubin = InstrumentConfig::rubin();
+        let expected_deg2 = rubin.detector.fov_deg2;
+        let store = SurveyStore::new(vec![single_obs(0.4, -15.0, 24.5)], 64).with_instrument(rubin);
+
+        // Sample uniformly inside a local cap [-4 deg, +4 deg] x [sin(-19 deg), sin(-11 deg)]
+        // whose exact spherical area is dRA_deg * (sin(dec_hi) - sin(dec_lo)) * (180 / pi).
+        let mut rng = SmallRng::seed_from_u64(20261208);
+        let sin_lo = (-19.0_f64).to_radians().sin();
+        let sin_hi = (-11.0_f64).to_radians().sin();
+        let box_area_deg2 = 8.0 * (sin_hi - sin_lo) * (180.0 / std::f64::consts::PI);
+        let n_mc = 80_000;
+        let mut hits = 0usize;
+        for _ in 0..n_mc {
+            let ra = (0.4 + rng.random_range(-4.0..4.0_f64)).rem_euclid(360.0);
+            let sin_dec = rng.random_range(sin_lo..sin_hi);
+            let dec = sin_dec.asin().to_degrees();
+            if !store.query(&SkyCoord::new(ra, dec), 59999.0, 60001.0).is_empty() {
+                hits += 1;
+            }
+        }
+        let measured_deg2 = box_area_deg2 * (hits as f64 / n_mc as f64);
+        assert!(
+            (measured_deg2 - expected_deg2).abs() < 0.15,
+            "Rubin single-visit area {measured_deg2:.3} deg^2 != expected {expected_deg2:.3} deg^2"
+        );
+    }
+
+    #[test]
+    fn test_ztf_64_quadrant_footprint_solid_angle_and_missing_rcid_masking() {
+        let store_full = SurveyStore::new(vec![single_obs(359.7, 12.0, 20.6)], 64)
+            .with_instrument(InstrumentConfig::ztf());
+
+        let mut rng = SmallRng::seed_from_u64(20261209);
+        let sin_lo = 6.0_f64.to_radians().sin();
+        let sin_hi = 18.0_f64.to_radians().sin();
+        let box_area_deg2 = 12.0 * (sin_hi - sin_lo) * (180.0 / std::f64::consts::PI);
+        let n_mc = 100_000;
+        let mut hits_full = 0usize;
+        for _ in 0..n_mc {
+            let ra = (359.7 + rng.random_range(-6.0..6.0_f64)).rem_euclid(360.0);
+            let dec = rng.random_range(sin_lo..sin_hi).asin().to_degrees();
+            if !store_full.query(&SkyCoord::new(ra, dec), 59999.0, 60001.0).is_empty() {
+                hits_full += 1;
+            }
+        }
+        let area_full = box_area_deg2 * (hits_full as f64 / n_mc as f64);
+        assert!(
+            (46.2..=47.5).contains(&area_full),
+            "ZTF 64-quadrant active area {area_full:.3} deg^2 outside Bellm+2019 ~46.85 deg^2 band"
+        );
+
+        // Partial exposure with only 16 of 64 quadrants populated must cut accepted area by ~4x
+        // and return per-quadrant depth via depth_at.
+        let mut q_depths = [0.0_f32; 64];
+        for rcid in 0..16 {
+            q_depths[rcid] = 20.0 + 0.05 * (rcid as f32);
+        }
+        let store_partial = SurveyStore::new(vec![single_obs(0.2, 0.0, 20.6)], 64)
+            .with_instrument(InstrumentConfig::ztf())
+            .with_quadrant_depths(vec![q_depths]);
+
+        // rcid = 0 (SE CCD, NE quadrant) is populated with depth 20.0; rcid = 60 (NW CCD) is 0.0 (rejected).
+        let c_rc0 = SkyCoord::new(3.42, -2.44);
+        let c_rc60 = SkyCoord::new(357.84, 3.30);
+        assert_eq!(store_partial.query(&c_rc0, 59999.0, 60001.0), vec![0]);
+        assert!((store_partial.depth_at(0, &c_rc0) - 20.0).abs() < 1e-5);
+        assert!(store_partial.query(&c_rc60, 59999.0, 60001.0).is_empty());
+        assert_eq!(store_partial.depth_at(0, &c_rc60), 0.0);
+        // Central inter-CCD chip gap at (0.2, 0.0) also has zero effective depth.
+        assert_eq!(store_partial.depth_at(0, &SkyCoord::new(0.2, 0.0)), 0.0);
     }
 }

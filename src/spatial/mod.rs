@@ -1,5 +1,101 @@
 use std::collections::HashMap;
 
+use crate::types::SkyCoord;
+
+/// Circumscribed great-circle search radius (deg) enclosing all 16 CCD / 64 readout-channel
+/// corners of the ZTF camera (`max sqrt(xi^2 + eta^2) ≈ 5.23 deg`; Bellm et al. 2019, Table 1).
+pub const ZTF_CIRCUMSCRIBED_RADIUS_DEG: f64 = 5.40;
+
+/// ZTF 4x4 CCD pitch and active quadrant dimensions in tangent-plane degrees
+/// (Bellm et al. 2019, PASP 131, 018002, Table 1; Masci et al. 2019, PASP 131, 018003, Fig. 1:
+/// 16 e2v CCD231-C6 6144x6160 detectors at 1.012"/pix, ~47 deg^2 active area across 64 quadrants).
+pub const ZTF_CCD_PITCH_XI_DEG: f64 = 1.860;
+pub const ZTF_CCD_PITCH_ETA_DEG: f64 = 1.916;
+pub const ZTF_QUAD_WIDTH_XI_DEG: f64 = 0.856;
+pub const ZTF_QUAD_HEIGHT_ETA_DEG: f64 = 0.858;
+
+/// Map a sky position `target` onto the ZTF 16-CCD / 64-readout-channel (`rcid = 0..63`)
+/// focal plane centered at `pointing` via gnomonic tangent-plane projection.
+///
+/// Returns `Some(rcid)` if `target` falls on active silicon (excluding inter-CCD gaps),
+/// or `None` if `target` lies outside the camera footprint or inside an inter-CCD gap.
+///
+/// Quadrant numbering follows Masci et al. (2019, Fig. 1):
+/// - `ccd = row * 4 + col` with `row in 0..4` (South -> North) and `col in 0..4` (East -> West).
+/// - `q = rcid % 4` counter-clockwise per CCD: `0` (NE), `1` (NW), `2` (SW), `3` (SE).
+pub fn ztf_rcid_at(pointing: &SkyCoord, target: &SkyCoord) -> Option<usize> {
+    let ra0 = pointing.ra.to_radians();
+    let dec0 = pointing.dec.to_radians();
+    let ra = target.ra.to_radians();
+    let dec = target.dec.to_radians();
+
+    let (sin_d0, cos_d0) = dec0.sin_cos();
+    let (sin_d, cos_d) = dec.sin_cos();
+    let (sin_dra, cos_dra) = (ra - ra0).sin_cos();
+
+    let cos_c = sin_d0 * sin_d + cos_d0 * cos_d * cos_dra;
+    if cos_c <= 0.0 {
+        return None;
+    }
+
+    // Gnomonic tangent-plane coordinates in degrees: xi (+East), eta (+North).
+    let xi = (cos_d * sin_dra / cos_c).to_degrees();
+    let eta = ((cos_d0 * sin_d - sin_d0 * cos_d * cos_dra) / cos_c).to_degrees();
+
+    // Locate CCD column (East -> West: xi_ccd = (1.5 - col) * pitch_xi).
+    let col_f = (1.5 - xi / ZTF_CCD_PITCH_XI_DEG).round();
+    if !(0.0..=3.0).contains(&col_f) {
+        return None;
+    }
+    let col = col_f as usize;
+    let xi_ccd = (1.5 - col as f64) * ZTF_CCD_PITCH_XI_DEG;
+    let dx = xi - xi_ccd;
+    if dx.abs() > ZTF_QUAD_WIDTH_XI_DEG {
+        return None;
+    }
+
+    // Locate CCD row (South -> North: eta_ccd = (row - 1.5) * pitch_eta).
+    let row_f = (eta / ZTF_CCD_PITCH_ETA_DEG + 1.5).round();
+    if !(0.0..=3.0).contains(&row_f) {
+        return None;
+    }
+    let row = row_f as usize;
+    let eta_ccd = (row as f64 - 1.5) * ZTF_CCD_PITCH_ETA_DEG;
+    let dy = eta - eta_ccd;
+    if dy.abs() > ZTF_QUAD_HEIGHT_ETA_DEG {
+        return None;
+    }
+
+    let q = match (dx >= 0.0, dy >= 0.0) {
+        (true, true) => 0,  // NE
+        (false, true) => 1, // NW
+        (false, false) => 2, // SW
+        (true, false) => 3, // SE
+    };
+    Some((row * 4 + col) * 4 + q)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CoarsePixelBound {
+    pixel: u64,
+    center_xyz: [f64; 3],
+    cos_r_pix: f64,
+    sin_r_pix: f64,
+    r_pix_rad: f64,
+}
+
+fn lonlat_to_xyz(ra_deg: f64, dec_deg: f64) -> [f64; 3] {
+    let ra = ra_deg.to_radians();
+    let dec = dec_deg.to_radians();
+    let (sin_d, cos_d) = dec.sin_cos();
+    let (sin_a, cos_a) = ra.sin_cos();
+    [cos_d * cos_a, cos_d * sin_a, sin_d]
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
 /// HEALPix-based spatial index for fast sky-position lookups.
 ///
 /// Maps each HEALPix pixel (at the configured NSIDE) to the list of
@@ -9,6 +105,8 @@ pub struct SpatialIndex {
     depth: u8,
     /// Map from HEALPix pixel hash to list of observation indices.
     pixel_map: HashMap<u64, Vec<usize>>,
+    /// Exact per-pixel bounding spheres for low-depth (`depth < 3`) cone queries.
+    coarse_bounds: Vec<CoarsePixelBound>,
 }
 
 impl SpatialIndex {
@@ -24,6 +122,31 @@ impl SpatialIndex {
             pixel_map.entry(pixel).or_default().push(idx);
         }
 
+        let mut coarse_bounds = Vec::new();
+        if depth < 3 {
+            coarse_bounds.reserve(pixel_map.len());
+            for (&pixel, indices) in &pixel_map {
+                let first = coords[indices[0]];
+                let center_xyz = lonlat_to_xyz(first.0, first.1);
+                let max_angle = indices
+                    .iter()
+                    .map(|&idx| {
+                        let p = lonlat_to_xyz(coords[idx].0, coords[idx].1);
+                        dot3(center_xyz, p).clamp(-1.0, 1.0).acos()
+                    })
+                    .fold(0.0_f64, f64::max)
+                    + 1e-7;
+                let (sin_r_pix, cos_r_pix) = max_angle.sin_cos();
+                coarse_bounds.push(CoarsePixelBound {
+                    pixel,
+                    center_xyz,
+                    cos_r_pix,
+                    sin_r_pix,
+                    r_pix_rad: max_angle,
+                });
+            }
+        }
+
         log::debug!(
             "Built HEALPix spatial index: nside={}, depth={}, {} pixels populated",
             nside,
@@ -35,6 +158,7 @@ impl SpatialIndex {
             nside,
             depth,
             pixel_map,
+            coarse_bounds,
         }
     }
 
@@ -71,21 +195,39 @@ impl SpatialIndex {
     /// Falls back to neighbor queries at very low depth (< 3) where the
     /// cone coverage algorithm has numerical issues.
     pub fn query_cone(&self, ra_deg: f64, dec_deg: f64, radius_deg: f64) -> Vec<usize> {
-        // At very low depth, cone_coverage_approx can panic on boundary cases.
-        // Fall back to neighbor queries (sufficient when pixels are large).
         if self.depth < 3 {
-            return self.query_with_neighbors(ra_deg, dec_deg);
+            // At low HEALPix depth (<= 192 pixels), prune populated pixels against their
+            // exact bounding spheres on S^2 (zero false negatives for any FoV radius).
+            let r_rad = radius_deg.clamp(0.0, 180.0).to_radians();
+            let (sin_r, cos_r) = r_rad.sin_cos();
+            let q_xyz = lonlat_to_xyz(ra_deg, dec_deg);
+            let mut result = Vec::new();
+            for bound in &self.coarse_bounds {
+                let sum_r = r_rad + bound.r_pix_rad;
+                let overlaps = if sum_r >= std::f64::consts::PI {
+                    true
+                } else {
+                    let cos_thresh = cos_r * bound.cos_r_pix - sin_r * bound.sin_r_pix;
+                    dot3(q_xyz, bound.center_xyz) >= cos_thresh - 1e-12
+                };
+                if overlaps {
+                    if let Some(indices) = self.pixel_map.get(&bound.pixel) {
+                        result.extend(indices);
+                    }
+                }
+            }
+            return result;
         }
 
         use cdshealpix::nested::cone_coverage_approx;
 
-        let lon_rad = ra_deg.to_radians();
+        let lon_rad = normalize_lon_rad(ra_deg);
         // Clamp latitude to avoid edge cases at exact poles.
         let lat_rad = dec_deg.to_radians().clamp(
             -std::f64::consts::FRAC_PI_2 + 1e-10,
             std::f64::consts::FRAC_PI_2 - 1e-10,
         );
-        let radius_rad = radius_deg.to_radians();
+        let radius_rad = radius_deg.clamp(0.0, 180.0).to_radians();
 
         let cone_bmoc = cone_coverage_approx(self.depth, lon_rad, lat_rad, radius_rad);
 
@@ -115,13 +257,20 @@ fn nside_to_depth(nside: u32) -> u8 {
     nside.trailing_zeros() as u8
 }
 
+fn normalize_lon_rad(ra_deg: f64) -> f64 {
+    let wrapped = ra_deg.rem_euclid(360.0).to_radians();
+    wrapped.min(std::f64::consts::TAU - 1e-15).max(0.0)
+}
+
 /// Convert (lon_deg, lat_deg) to a HEALPix nested pixel hash.
 ///
 /// Uses the cdshealpix crate for the actual computation.
 fn lonlat_to_hash(ra_deg: f64, dec_deg: f64, depth: u8) -> u64 {
     use cdshealpix::nested;
-    let ra_rad = ra_deg.to_radians();
-    let dec_rad = dec_deg.to_radians();
+    let ra_rad = normalize_lon_rad(ra_deg);
+    let dec_rad = dec_deg
+        .to_radians()
+        .clamp(-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2);
     nested::hash(depth, ra_rad, dec_rad)
 }
 
@@ -205,5 +354,25 @@ mod tests {
         let results = index.query(45.0, 30.0);
         assert!(results.contains(&0));
         assert!(results.contains(&1));
+    }
+
+    #[test]
+    fn test_ztf_rcid_at_quadrants_and_chip_gaps() {
+        let center = SkyCoord::new(0.2, 0.0);
+        // Bore-sight center sits precisely inside the central inter-CCD cross gap (between cols 1/2, rows 1/2).
+        assert_eq!(ztf_rcid_at(&center, &center), None);
+
+        // CCD 0 (SE corner, row=0, col=0): xi_ccd = +2.790, eta_ccd = -2.874 -> NE q0 at (+3.22, -2.44)
+        //Note across RA = 0/360 wraparound: +3.22 deg East from RA=0.2 is RA=3.42 deg!
+        assert_eq!(ztf_rcid_at(&center, &SkyCoord::new(3.42, -2.44)), Some(0));
+        assert_eq!(ztf_rcid_at(&center, &SkyCoord::new(2.36, -2.44)), Some(1));
+        assert_eq!(ztf_rcid_at(&center, &SkyCoord::new(2.36, -3.30)), Some(2));
+        assert_eq!(ztf_rcid_at(&center, &SkyCoord::new(3.42, -3.30)), Some(3));
+
+        // CCD 15 (NW corner, row=3, col=3): xi_ccd = -2.790 (wraps across RA=0 to ~357.4 deg!), eta_ccd = +2.874
+        assert_eq!(ztf_rcid_at(&center, &SkyCoord::new(357.84, 3.30)), Some(60));
+        assert_eq!(ztf_rcid_at(&center, &SkyCoord::new(356.98, 3.30)), Some(61));
+        assert_eq!(ztf_rcid_at(&center, &SkyCoord::new(356.98, 2.44)), Some(62));
+        assert_eq!(ztf_rcid_at(&center, &SkyCoord::new(357.84, 2.44)), Some(63));
     }
 }
