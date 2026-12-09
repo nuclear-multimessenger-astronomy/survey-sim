@@ -96,6 +96,20 @@ impl EfficiencyGrid {
         }
     }
 
+    /// Record a transient on a 1D efficiency grid without allocating a `HashMap`.
+    pub fn record_1d(&mut self, value: f64, detected: bool) {
+        if let Some(axis) = self.axes.first() {
+            if let Some(idx) = axis.bin_index(value) {
+                if idx < self.n_bins {
+                    self.data[idx].1 += 1;
+                    if detected {
+                        self.data[idx].0 += 1;
+                    }
+                }
+            }
+        }
+    }
+
     /// Compute the flat index from axis values.
     fn flat_index(&self, values: &HashMap<String, f64>) -> Option<usize> {
         let mut idx = 0;

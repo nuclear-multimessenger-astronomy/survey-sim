@@ -719,6 +719,8 @@ pub struct ParametricModel {
     pub color_offsets: HashMap<String, f64>,
     /// Optional override for maximum rest-frame phase (days) before clamping to 99.0 mag.
     pub max_phase_days: Option<f64>,
+    /// Cached analytical Wien-peak absolute AB magnitude lower bounds per MetzgerKN parameters.
+    metzger_bound_cache: std::sync::RwLock<HashMap<[u64; 4], f64>>,
 }
 
 impl ParametricModel {
@@ -727,6 +729,7 @@ impl ParametricModel {
             model_override: None,
             color_offsets: HashMap::new(),
             max_phase_days: None,
+            metzger_bound_cache: std::sync::RwLock::new(HashMap::new()),
         }
     }
 
@@ -921,9 +924,66 @@ impl LightcurveModel for ParametricModel {
             instance.peak_abs_mag + k_corr + min_color - 0.35
         }
     }
+
+    fn strict_abs_mag_lower_bound(&self, instance: &TransientInstance) -> Option<f64> {
+        let model = self
+            .model_override
+            .unwrap_or_else(|| default_model_for_type(instance.transient_type));
+        if model == SviModelName::MetzgerKN {
+            let params = extract_model_params(instance, model);
+            let max_phase = self.max_phase_days_for_instance(instance);
+            Some(self.metzger_wien_min_abs_mag(&params, max_phase) + k_correction_bolometric(instance.z.max(0.0)))
+        } else {
+            Some(self.peak_abs_mag_bound(instance))
+        }
+    }
 }
 
 impl ParametricModel {
+    /// Compute (with caching) the analytical all-frequency Wien-peak absolute AB magnitude
+    /// lower bound across the 300-shell ODE photosphere evolution for `(mej, vej, kappa)`.
+    fn metzger_wien_min_abs_mag(&self, params: &[f64], max_phase: f64) -> f64 {
+        const H_PLANCK: f64 = 6.62607015e-27;
+        const K_BOLTZMANN: f64 = 1.380649e-16;
+        let key = [
+            params[0].to_bits(),
+            params[1].to_bits(),
+            params[2].to_bits(),
+            max_phase.to_bits(),
+        ];
+        if let Ok(cache) = self.metzger_bound_cache.read() {
+            if let Some(&cached) = cache.get(&key) {
+                return cached;
+            }
+        }
+        let d_10pc_cm = 10.0 * 1e-6 * MPC_CM;
+        let mut f_max = 0.0_f64;
+        for probe_max in [1.0_f64, max_phase.max(25.0)] {
+            let (_, grid_temp, grid_r) = metzger_photosphere_grid(params, probe_max);
+            for (&temp, &r_ph) in grid_temp.iter().zip(grid_r.iter()) {
+                if temp > 0.0 && r_ph > 0.0 {
+                    let f_nu = 1.4214355
+                        * 2.0
+                        * std::f64::consts::PI
+                        * (K_BOLTZMANN * temp).powi(3)
+                        / (H_PLANCK * H_PLANCK * C_CMS * C_CMS)
+                        * (r_ph / d_10pc_cm).powi(2);
+                    if f_nu.is_finite() && f_nu > f_max {
+                        f_max = f_nu;
+                    }
+                }
+            }
+        }
+        let bound = if f_max > 0.0 {
+            -2.5 * f_max.log10() - 48.6 - 0.50
+        } else {
+            99.0
+        };
+        if let Ok(mut cache) = self.metzger_bound_cache.write() {
+            cache.insert(key, bound);
+        }
+        bound
+    }
     /// MetzgerKN path: computes per-band apparent AB magnitudes via blackbody.
     fn evaluate_metzger(
         &self,
@@ -991,19 +1051,13 @@ impl ParametricModel {
     }
 }
 
-/// Evaluate the velocity-stratified 300-shell Metzger (2017, Living Rev. Relativ. 20, 3) /
-/// NMMA `eff_metzger_lc` kilonova model with `E_th(0) = 0`, receding `tau = 1` photosphere,
-/// and hemispherical Lambertian blackbody flux `F_nu = pi * B_nu(T_eff) * (R_ph / d_L)^2`.
-fn metzger_kn_mags_multishell(
+/// Shared 300-shell, 200-step backward-Euler photosphere grid `(grid_t_day, grid_temp, grid_r)`.
+fn metzger_photosphere_grid(
     params: &[f64],
-    obs_times: &[f64],
-    band_frequencies_hz: &[(&str, f64)],
-    d_l_cm: f64,
-) -> HashMap<String, Vec<f64>> {
+    phase_max: f64,
+) -> ([f64; 200], [f64; 200], [f64; 200]) {
     const MSUN_CGS: f64 = 1.98847e33;
     const SECS_PER_DAY: f64 = 86400.0;
-    const H_PLANCK: f64 = 6.62607015e-27;
-    const K_BOLTZMANN: f64 = 1.380649e-16;
     const SIGMA_SB: f64 = 5.670374419e-5;
     const BETA_VEL: f64 = 3.0;
     const T_MIN_DAY: f64 = 0.005;
@@ -1014,19 +1068,6 @@ fn metzger_kn_mags_multishell(
     let m_tot_msun = 10f64.powf(params[0]).clamp(1e-7, 10.0);
     let v0 = (10f64.powf(params[1]) * C_CMS).clamp(1e-4 * C_CMS, 0.99 * C_CMS);
     let kappa_r = 10f64.powf(params[2]).max(1e-4);
-    let t0 = params[3];
-
-    let phases: Vec<f64> = obs_times.iter().map(|&t| t - t0).collect();
-    let phase_max = phases.iter().copied().fold(T_MIN_DAY, f64::max);
-
-    let faint = 99.0;
-    if phase_max <= T_MIN_DAY || d_l_cm <= 0.0 || !d_l_cm.is_finite() {
-        let mut out = HashMap::new();
-        for &(name, _) in band_frequencies_hz {
-            out.insert(name.to_string(), vec![faint; obs_times.len()]);
-        }
-        return out;
-    }
 
     let log_t_min = T_MIN_DAY.ln();
     let log_t_max = (phase_max * 1.05).max(T_MIN_DAY * 2.0).ln();
@@ -1148,6 +1189,38 @@ fn metzger_kn_mags_multishell(
         grid_temp[i] = t_eff;
         grid_r[i] = r_ph;
     }
+
+    (grid_t_day, grid_temp, grid_r)
+}
+
+/// Evaluate the velocity-stratified 300-shell Metzger (2017, Living Rev. Relativ. 20, 3) /
+/// NMMA `eff_metzger_lc` kilonova model with `E_th(0) = 0`, receding `tau = 1` photosphere,
+/// and hemispherical Lambertian blackbody flux `F_nu = pi * B_nu(T_eff) * (R_ph / d_L)^2`.
+fn metzger_kn_mags_multishell(
+    params: &[f64],
+    obs_times: &[f64],
+    band_frequencies_hz: &[(&str, f64)],
+    d_l_cm: f64,
+) -> HashMap<String, Vec<f64>> {
+    const H_PLANCK: f64 = 6.62607015e-27;
+    const K_BOLTZMANN: f64 = 1.380649e-16;
+    const T_MIN_DAY: f64 = 0.005;
+    const N_GRID: usize = 200;
+
+    let t0 = params[3];
+    let phases: Vec<f64> = obs_times.iter().map(|&t| t - t0).collect();
+    let phase_max = phases.iter().copied().fold(T_MIN_DAY, f64::max);
+
+    let faint = 99.0;
+    if phase_max <= T_MIN_DAY || d_l_cm <= 0.0 || !d_l_cm.is_finite() {
+        let mut out = HashMap::new();
+        for &(name, _) in band_frequencies_hz {
+            out.insert(name.to_string(), vec![faint; obs_times.len()]);
+        }
+        return out;
+    }
+
+    let (grid_t_day, grid_temp, grid_r) = metzger_photosphere_grid(params, phase_max);
 
     let dist_sq = d_l_cm * d_l_cm;
     let mut result = HashMap::new();

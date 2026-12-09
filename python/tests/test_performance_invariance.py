@@ -276,3 +276,137 @@ def test_fiesta_sliced_padded_chunk_matches_predict_and_handles_zero_obs():
             np.empty(0), ["g", "i"], np.zeros(2, dtype=np.int64), t_exps[:2],
         )
         assert len(ot0) == 0 and len(m0["g"]) == 0 and m0["i"] == [] and list(oc0) == [0, 0]
+
+
+class _Fixed7DMockFluxModel(_VectorizedMockFluxModel):
+    parameter_names = [
+        "log10_mej_dyn", "v_ej_dyn", "Ye_dyn",
+        "log10_mej_wind", "v_ej_wind", "Ye_wind", "inclination_EM",
+    ]
+
+
+def _assert_sources_hex_equal(a, b):
+    assert len(a) == len(b)
+    for sa, sb in zip(a, b):
+        assert sa.z.hex() == sb.z.hex()
+        assert sa.ra.hex() == sb.ra.hex() and sa.dec.hex() == sb.dec.hex()
+        assert [float(m).hex() for m in sa.model_mags] == [float(m).hex() for m in sb.model_mags]
+        assert sa.photometry()[1] == sb.photometry()[1]
+
+
+def test_fixed_bu2026_spectrum_reuse_and_filter2_zero_ulp():
+    """Fixed-7D spectrum reuse + min_abs_mag_table Filter 2 match unpruned XLA at 0-ULP."""
+    from survey_sim import FixedBu2026KilonovaPopulation
+
+    rng = np.random.default_rng(314)
+    n_vis = 90
+    survey = SurveyStore.from_arrays(
+        np.sort(rng.uniform(60000.0, 60030.0, size=n_vis)),
+        rng.choice([192.0, 210.0], size=n_vis),
+        rng.choice([28.0, 35.0], size=n_vis),
+        np.full(n_vis, 21.5),
+        ["g" if i % 2 == 0 else "r" for i in range(n_vis)],
+        16,
+        35.0,
+    )
+    pop = FixedBu2026KilonovaPopulation(-1.7, 0.2, 0.15, -1.1, 0.1, 0.35, 0.45, rate=500.0, z_max=0.15)
+    det = DetectionCriteria(
+        snr_threshold=5.0, snr_threshold_secondary=3.0, min_detections=2,
+        min_detections_primary=1, max_timespan_days=14.0, min_galactic_lat=15.0,
+    )
+
+    with patch("survey_sim.fiesta_model.FluxModel", _Fixed7DMockFluxModel):
+        kn_opt = FiestaKNModel(filters=["ztfg", "ztfr"])
+        kn_ref = FiestaKNModel(filters=["ztfg", "ztfr"])
+        orig_jit = kn_ref._jit_vpredict_sliced
+        # Wrapping _jit_vpredict_sliced disables fixed-7D dedup and min_abs_mag_table Filter 2
+        # while executing the exact same XLA GEMM kernels on buckets >= 256.
+        kn_ref._jit_vpredict_sliced = lambda X, z, d: orig_jit(X, z, d)
+
+        r_opt = SimulationPipeline(survey, [pop], {"Kilonova": kn_opt}, det, n_transients=400, seed=42).run()
+        r_ref = SimulationPipeline(survey, [pop], {"Kilonova": kn_ref}, det, n_transients=400, seed=42).run()
+
+    assert r_opt.n_detected == r_ref.n_detected
+    assert r_opt.rate_summaries[0].effective_vt_gpc3_yr.hex() == r_ref.rate_summaries[0].effective_vt_gpc3_yr.hex()
+    _assert_sources_hex_equal(r_opt.sources(), r_ref.sources())
+
+
+def test_metzger_wien_filter2_zero_ulp_low_and_fiducial_snr():
+    """MetzgerKN Wien-peak Filter 2 matches unpruned include_undetected=True at 0-ULP."""
+    n_vis = 60
+    rng = np.random.default_rng(2718)
+    survey = SurveyStore.from_arrays(
+        np.sort(rng.uniform(60000.0, 60025.0, size=n_vis)),
+        np.full(n_vis, 195.0),
+        np.full(n_vis, 30.0),
+        np.full(n_vis, 20.6),
+        ["g" if i % 2 == 0 else "r" for i in range(n_vis)],
+        16,
+        30.0,
+    )
+    pop = FixedMetzgerKilonovaPopulation(0.005, 0.25, 10.0, rate=1000.0, z_max=0.15)
+    model = MetzgerKNModel(max_phase_days=15.0)
+    for snr, min_det in ((3.0, 1), (5.0, 2)):
+        det = DetectionCriteria(
+            snr_threshold=snr, snr_threshold_secondary=snr - 1.0,
+            min_detections=min_det, min_detections_primary=1, max_timespan_days=14.0,
+        )
+        r_opt = SimulationPipeline(survey, [pop], {"Kilonova": model}, det, n_transients=600, seed=11).run(include_undetected=False)
+        r_ref = SimulationPipeline(survey, [pop], {"Kilonova": model}, det, n_transients=600, seed=11).run(include_undetected=True)
+        assert r_opt.n_detected == r_ref.n_detected
+        assert r_opt.rate_summaries[0].effective_vt_gpc3_yr.hex() == r_ref.rate_summaries[0].effective_vt_gpc3_yr.hex()
+        _assert_sources_hex_equal(r_opt.sources(), r_ref.sources())
+
+
+def test_outer_chunking_and_run_multi_zero_ulp():
+    """Outer chunking (>73,728) + run_multi (dict and list, mixed regimes) match run() at 0-ULP."""
+    rng = np.random.default_rng(999)
+    n_vis = 40
+    survey = SurveyStore.from_arrays(
+        np.sort(rng.uniform(60000.0, 60060.0, size=n_vis)),
+        rng.choice([192.0, 240.0], size=n_vis),
+        rng.choice([25.0, -35.0], size=n_vis),
+        np.full(n_vis, 20.8),
+        ["g" if i % 2 == 0 else "r" for i in range(n_vis)],
+        8,
+        25.0,
+    )
+    p1 = FixedMetzgerKilonovaPopulation(0.015, 0.25, 1.0, rate=1000.0, z_max=0.12)
+    p2 = KilonovaPopulation(rate=500.0, z_max=0.12)
+    m_kn = MetzgerKNModel(max_phase_days=14.0)
+    regimes = {
+        "loose": DetectionCriteria(snr_threshold=3.0, snr_threshold_secondary=2.0, min_detections=1, min_detections_primary=1, max_timespan_days=20.0),
+        "strict": DetectionCriteria(snr_threshold=5.0, snr_threshold_secondary=3.0, min_detections=2, min_detections_primary=1, max_timespan_days=10.0, min_galactic_lat=15.0),
+    }
+
+    # 1. Outer-chunked (>73,728) multi-population run_multi vs separate run() calls
+    multi_dict = SimulationPipeline(
+        survey, [("PopA", p1), ("PopB", p2)], {"PopA": m_kn, "PopB": m_kn}, regimes["strict"], n_transients=80_000, seed=77
+    ).run_multi(regimes)
+    multi_list = SimulationPipeline(
+        survey, [("PopA", p1), ("PopB", p2)], {"PopA": m_kn, "PopB": m_kn}, regimes["strict"], n_transients=80_000, seed=77
+    ).run_multi([regimes["loose"], regimes["strict"]])
+    for idx_k, name_k in enumerate(("loose", "strict")):
+        ref = SimulationPipeline(
+            survey, [("PopA", p1), ("PopB", p2)], {"PopA": m_kn, "PopB": m_kn}, regimes[name_k], n_transients=80_000, seed=77
+        ).run()
+        for got in (multi_dict[name_k], multi_list[idx_k]):
+            assert got.n_detected == ref.n_detected
+            assert [s.effective_vt_gpc3_yr.hex() for s in got.rate_summaries] == [s.effective_vt_gpc3_yr.hex() for s in ref.rate_summaries]
+            _assert_sources_hex_equal(got.sources(), ref.sources())
+
+    # 2. Small-N <=64 vs >=256 XLA bucket guard on run_multi with FiestaKNModel
+    from survey_sim import FixedBu2026KilonovaPopulation
+
+    with patch("survey_sim.fiesta_model.FluxModel", _Fixed7DMockFluxModel):
+        kn = FiestaKNModel(filters=["ztfg", "ztfr"])
+        bu = FixedBu2026KilonovaPopulation(-1.7, 0.2, 0.15, -1.1, 0.1, 0.35, 0.45, rate=1000.0, z_max=0.10)
+        small_regs = {
+            "gal0": DetectionCriteria(snr_threshold=4.0, snr_threshold_secondary=3.0, min_detections=1, min_detections_primary=1, max_timespan_days=14.0, min_galactic_lat=0.0),
+            "gal20": DetectionCriteria(snr_threshold=4.0, snr_threshold_secondary=3.0, min_detections=1, min_detections_primary=1, max_timespan_days=14.0, min_galactic_lat=20.0),
+        }
+        m_small = SimulationPipeline(survey, [bu], {"Kilonova": kn}, small_regs["gal0"], n_transients=45, seed=19).run_multi(small_regs)
+        for name_k, crit in small_regs.items():
+            ref = SimulationPipeline(survey, [bu], {"Kilonova": kn}, crit, n_transients=45, seed=19).run()
+            assert m_small[name_k].n_detected == ref.n_detected
+            _assert_sources_hex_equal(m_small[name_k].sources(), ref.sources())

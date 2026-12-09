@@ -99,10 +99,29 @@ pub struct SurveyStore {
     pixel_time_blocks: std::collections::HashMap<u64, Vec<(f64, f64)>>,
     /// Precomputed conservative nominal depth for pre-evaluation detectability gating.
     nominal_depth: f64,
+    /// Minimum Milky Way `A_band / A_V` extinction factor across survey bands.
+    min_mw_av_factor: f64,
 }
 
 impl SurveyStore {
     const MJD_BLOCK_SIZE: usize = 32;
+
+    fn compute_min_mw_av_factor(bands: &[Band], instrument: Option<&InstrumentConfig>) -> f64 {
+        if bands.is_empty() {
+            return 0.0;
+        }
+        bands
+            .iter()
+            .map(|b| {
+                crate::lightcurve::cosmology::extinction_in_band(1.0, &b.0).min(
+                    crate::lightcurve::cosmology::extinction_in_band_with_instrument(
+                        1.0, &b.0, instrument,
+                    ),
+                )
+            })
+            .fold(f64::INFINITY, f64::min)
+            .max(0.0)
+    }
 
     fn compute_nominal_depth(bands: &[Band], instrument: Option<&InstrumentConfig>) -> f64 {
         let is_lsst = if let Some(inst) = instrument {
@@ -211,6 +230,7 @@ impl SurveyStore {
         let spatial_index = SpatialIndex::new(&coords, nside);
         let pixel_time_blocks = Self::build_pixel_time_blocks(&spatial_index, &obs_mjds);
         let nominal_depth = Self::compute_nominal_depth(&bands, None);
+        let min_mw_av_factor = Self::compute_min_mw_av_factor(&bands, None);
 
         // Default to Rubin-like 1.75 deg FoV on standard pointing grids (nside >= 8);
         // for ultra-coarse synthetic HEALPix mocks (nside < 8 without an explicit instrument/FoV),
@@ -236,6 +256,7 @@ impl SurveyStore {
             obs_mjds,
             pixel_time_blocks,
             nominal_depth,
+            min_mw_av_factor,
         }
     }
 
@@ -255,6 +276,7 @@ impl SurveyStore {
         }
         self.footprint = footprint;
         self.nominal_depth = Self::compute_nominal_depth(&self.bands, Some(&instrument));
+        self.min_mw_av_factor = Self::compute_min_mw_av_factor(&self.bands, Some(&instrument));
         self.instrument = Some(instrument);
         self
     }
@@ -262,6 +284,11 @@ impl SurveyStore {
     /// Precomputed conservative nominal 5-sigma depth for detectability pre-filtering.
     pub fn nominal_depth(&self) -> f64 {
         self.nominal_depth
+    }
+
+    /// Minimum Milky Way `A_band / A_V` extinction factor across survey bands.
+    pub fn min_mw_av_factor(&self) -> f64 {
+        self.min_mw_av_factor
     }
 
     /// Set an explicit circular field-of-view radius for spatial cone queries.
@@ -467,6 +494,8 @@ impl SurveyStore {
         }
         self.bands = band_set.into_iter().map(Band).collect();
         self.nominal_depth = Self::compute_nominal_depth(&self.bands, self.instrument.as_ref());
+        self.min_mw_av_factor =
+            Self::compute_min_mw_av_factor(&self.bands, self.instrument.as_ref());
     }
 
     /// Create a SurveyStore from ToO observations only (no base survey).

@@ -47,15 +47,20 @@ impl Cosmology {
         5.0 * (d_l_pc / 10.0).log10()
     }
 
-    /// Differential comoving volume element dV/dz in Gpc^3/sr.
-    pub fn dv_dz(&self, z: f64) -> f64 {
+    /// Differential comoving volume element dV/dz and comoving distance `(dv_dz, d_c)`.
+    pub fn dv_dz_with_dc(&self, z: f64) -> (f64, f64) {
         let d_c = self.comoving_distance(z); // Mpc
         let h_z = self.hubble(z); // km/s/Mpc
         let d_c_gpc = d_c / 1000.0;
         // dV/dz/dOmega = (c/H(z)) * d_c^2
         // c/H(z) is in Mpc, so convert to Gpc by dividing by 1000.
         let c_over_h_gpc = C_KMS / h_z / 1000.0;
-        c_over_h_gpc * d_c_gpc * d_c_gpc
+        (c_over_h_gpc * d_c_gpc * d_c_gpc, d_c)
+    }
+
+    /// Differential comoving volume element dV/dz in Gpc^3/sr.
+    pub fn dv_dz(&self, z: f64) -> f64 {
+        self.dv_dz_with_dc(z).0
     }
 
     /// Invert luminosity_distance to find redshift from distance (bisection).

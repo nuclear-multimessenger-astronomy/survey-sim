@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use rand::Rng;
 
 
 use crate::types::{Cosmology, SkyCoord, TransientInstance, TransientType};
@@ -56,16 +56,177 @@ const IBC_V19_VILLAR: [[f64; 5]; 3] = [
     [0.02334, 34.38, 9.195, 2.449, 57.27],
 ];
 
-/// Stores the Villar keys `tau_rise`, `tau_fall`, `gamma`, `beta` for a population that quotes
-/// a rise time to peak (`t_rise`, explosion to peak), an exponential decline time (`t_fall`), a
-/// plateau duration and a plateau slope. The slope is capped as in `villar_beta_capped` and the
-/// sigmoid e-folding time is solved so the light curve peaks `t_rise` days after explosion.
-fn insert_villar_from_rise_time(params: &mut HashMap<String, f64>, t_rise: f64, t_fall: f64, gamma: f64, beta: f64) {
+/// Computes `villar_beta_capped` and `villar_tau_rise_for_peak_time` for insert-into-map params.
+fn villar_params_from_rise_time(t_rise: f64, t_fall: f64, gamma: f64, beta: f64) -> (f64, f64) {
     let beta = villar_beta_capped(beta, gamma);
-    params.insert("tau_rise".to_string(), villar_tau_rise_for_peak_time(t_rise, beta, gamma, t_fall));
-    params.insert("tau_fall".to_string(), t_fall);
-    params.insert("gamma".to_string(), gamma);
-    params.insert("beta".to_string(), beta);
+    (villar_tau_rise_for_peak_time(t_rise, beta, gamma, t_fall), beta)
+}
+
+macro_rules! impl_std_pop_new {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl $ty {
+                pub fn new(rate: f64, z_max: f64, peak_abs_mag: f64, mjd_min: f64, mjd_max: f64) -> Self {
+                    Self {
+                        rate,
+                        z_max,
+                        peak_abs_mag,
+                        mjd_min,
+                        mjd_max,
+                        cosmology: Cosmology::default(),
+                    }
+                }
+            }
+        )+
+    };
+}
+
+macro_rules! pop_meta_methods {
+    ($tt:expr) => {
+        fn volumetric_rate(&self) -> f64 {
+            self.rate
+        }
+
+        fn transient_type(&self) -> TransientType {
+            $tt
+        }
+
+        fn z_max(&self) -> f64 {
+            self.z_max
+        }
+    };
+}
+
+/// Sequential scalar RNG draw pass followed by Rayon-parallel cosmology/dust/param construction.
+fn generate_two_pass<R: Send>(
+    n: usize,
+    mut draw: impl FnMut(usize) -> R,
+    build: impl Fn(R) -> TransientInstance + Send + Sync,
+) -> Vec<TransientInstance> {
+    use rayon::prelude::*;
+    let raw: Vec<R> = (0..n).map(&mut draw).collect();
+    raw.into_par_iter().map(build).collect()
+}
+
+/// Draw `(z, d_c, ra_u, sin_dec_u, t_exp_u)` + common isotropic sky/time prefix.
+#[inline]
+fn draw_base_scalars(
+    z_max: f64,
+    cosmo: &Cosmology,
+    envelope: f64,
+    rng: &mut dyn rand::RngCore,
+) -> (f64, f64, f64, f64, f64) {
+    let (z, d_c) = sample_redshift_volumetric_dc(z_max, cosmo, envelope, rng);
+    let ra_u: f64 = rng.random();
+    let sin_dec_u: f64 = rng.random();
+    let t_exp_u: f64 = rng.random();
+    (z, d_c, ra_u, sin_dec_u, t_exp_u)
+}
+
+#[inline]
+fn build_instance<const K: usize>(
+    d_c: f64,
+    z: f64,
+    ra_u: f64,
+    sin_dec_u: f64,
+    t_exp_u: f64,
+    mjd_min: f64,
+    mjd_max: f64,
+    peak_abs_mag: f64,
+    host_extinction_av: f64,
+    transient_type: TransientType,
+    pairs: [(&'static str, f64); K],
+) -> TransientInstance {
+    let ra = ra_u * 360.0;
+    let dec = (sin_dec_u * 2.0 - 1.0).asin().to_degrees();
+    let model_params = pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    TransientInstance {
+        coord: SkyCoord::new(ra, dec),
+        z,
+        d_l: d_c * (1.0 + z),
+        t_exp: mjd_min + t_exp_u * (mjd_max - mjd_min),
+        peak_abs_mag,
+        transient_type,
+        model_params,
+        mw_extinction_av: mw_extinction_av(ra, dec),
+        host_extinction_av,
+    }
+}
+
+/// Block-parallel volumetric sampler for uniform-only generators (`host_av_max <= 0`).
+/// Preserves the exact sequential `rng` draw stream (`0` skipped draws, `0` over-draws)
+/// by drawing only `(2 + extra) * remaining.min(4096)` scalars per block and parallelizing
+/// `dv_dz_with_dc`, `asin`, `mw_extinction_av`, and `HashMap` construction across Rayon.
+fn generate_volumetric_uniform_parallel(
+    n: usize,
+    z_max: f64,
+    cosmo: &Cosmology,
+    envelope: f64,
+    extra: usize,
+    rng: &mut dyn rand::RngCore,
+    build: impl Fn(f64, f64, &[f64]) -> TransientInstance + Send + Sync,
+) -> Vec<TransientInstance> {
+    use rayon::prelude::*;
+    let mut accepted: Vec<(f64, f64, [f64; 4])> = Vec::with_capacity(n);
+    let mut leftover: Vec<f64> = Vec::new();
+
+    while accepted.len() < n {
+        let remaining = n - accepted.len();
+        let block_items = remaining.min(4096);
+        let target_len = (2 + extra) * block_items;
+        let mut buf = Vec::with_capacity(target_len);
+        buf.append(&mut leftover);
+        while buf.len() < target_len {
+            buf.push(rng.random::<f64>());
+        }
+
+        let dv_dc: Vec<(f64, f64)> = buf
+            .par_iter()
+            .map(|&u| cosmo.dv_dz_with_dc(u * z_max))
+            .collect();
+
+        let mut pos = 0usize;
+        while accepted.len() < n {
+            let mut z_acc = 0.0;
+            let mut dc_acc = 0.0;
+            let mut did_accept = false;
+            while pos + 2 <= buf.len() {
+                let z = buf[pos] * z_max;
+                let (dvdz, d_c) = dv_dc[pos];
+                let accept_u = buf[pos + 1];
+                pos += 2;
+                if accept_u < dvdz / envelope {
+                    z_acc = z;
+                    dc_acc = d_c;
+                    did_accept = true;
+                    break;
+                }
+            }
+            if !did_accept {
+                leftover.extend_from_slice(&buf[pos..]);
+                break;
+            }
+            let mut params = [0.0; 4];
+            if pos + extra <= buf.len() {
+                params[..extra].copy_from_slice(&buf[pos..pos + extra]);
+                pos += extra;
+                accepted.push((z_acc, dc_acc, params));
+            } else {
+                let have = buf.len() - pos;
+                params[..have].copy_from_slice(&buf[pos..]);
+                for k in have..extra {
+                    params[k] = rng.random::<f64>();
+                }
+                accepted.push((z_acc, dc_acc, params));
+                break;
+            }
+        }
+    }
+
+    accepted
+        .into_par_iter()
+        .map(|(z, d_c, params)| build(z, d_c, &params[..extra]))
+        .collect()
 }
 
 /// Kilonova population generator.
@@ -113,61 +274,35 @@ impl KilonovaPopulation {
 impl PopulationGenerator for KilonovaPopulation {
     fn generate(&self, n: usize, rng: &mut dyn rand::RngCore) -> Vec<TransientInstance> {
         let envelope = distributions::max_dvdz(self.z_max, &self.cosmology);
-        let mut instances = Vec::with_capacity(n);
-        for _ in 0..n {
-            let z = sample_redshift_volumetric(self.z_max, &self.cosmology, envelope, rng);
-            let d_l = self.cosmology.luminosity_distance(z);
-            let (ra, dec) = sample_isotropic_sky(rng);
-            let t_exp = sample_explosion_time(self.mjd_min, self.mjd_max, rng);
-
-            // Metzger KN model parameters: ejecta mass, velocity, opacity.
-            let mut params = HashMap::new();
-            params.insert("mej".to_string(), sample_log_uniform(0.001, 0.1, rng));
-            params.insert("vej".to_string(), sample_gaussian_clamped(0.2, 0.05, 0.05, 0.5, rng));
-            params.insert("kappa".to_string(), sample_log_uniform(0.5, 30.0, rng));
-
-            instances.push(TransientInstance {
-                coord: SkyCoord::new(ra, dec),
-                z,
-                d_l,
-                t_exp,
-                peak_abs_mag: sample_gaussian_clamped(
-                    self.peak_abs_mag,
-                    1.0,
-                    self.peak_abs_mag - 3.0,
-                    self.peak_abs_mag + 3.0,
-                    rng,
-                ),
-                transient_type: TransientType::Kilonova,
-                model_params: params,
-                mw_extinction_av: mw_extinction_av(ra, dec),
-                host_extinction_av: if self.host_av_max <= 0.0 {
+        generate_two_pass(
+            n,
+            |_| {
+                let (z, d_c, ra_u, sin_dec_u, t_exp_u) =
+                    draw_base_scalars(self.z_max, &self.cosmology, envelope, rng);
+                let mej = sample_log_uniform(0.001, 0.1, rng);
+                let vej = sample_gaussian_clamped(0.2, 0.05, 0.05, 0.5, rng);
+                let kappa = sample_log_uniform(0.5, 30.0, rng);
+                let peak = sample_gaussian_clamped(
+                    self.peak_abs_mag, 1.0, self.peak_abs_mag - 3.0, self.peak_abs_mag + 3.0, rng,
+                );
+                let host_av = if self.host_av_max <= 0.0 {
                     0.0
                 } else {
-                    sample_gaussian_clamped(
-                        self.host_av_mean,
-                        self.host_av_std,
-                        0.0,
-                        self.host_av_max,
-                        rng,
-                    )
-                },
-            });
-        }
-        instances
+                    sample_gaussian_clamped(self.host_av_mean, self.host_av_std, 0.0, self.host_av_max, rng)
+                };
+                (z, d_c, ra_u, sin_dec_u, t_exp_u, mej, vej, kappa, peak, host_av)
+            },
+            |(z, d_c, ra_u, sin_dec_u, t_exp_u, mej, vej, kappa, peak, host_av)| {
+                build_instance(
+                    d_c, z, ra_u, sin_dec_u, t_exp_u, self.mjd_min, self.mjd_max,
+                    peak, host_av, TransientType::Kilonova,
+                    [("mej", mej), ("vej", vej), ("kappa", kappa)],
+                )
+            },
+        )
     }
 
-    fn volumetric_rate(&self) -> f64 {
-        self.rate
-    }
-
-    fn transient_type(&self) -> TransientType {
-        TransientType::Kilonova
-    }
-
-    fn z_max(&self) -> f64 {
-        self.z_max
-    }
+    pop_meta_methods!(TransientType::Kilonova);
 }
 
 /// Metzger 1-zone kilonova population with fixed physical parameters.
@@ -214,54 +349,38 @@ impl FixedMetzgerKilonovaPopulation {
 impl PopulationGenerator for FixedMetzgerKilonovaPopulation {
     fn generate(&self, n: usize, rng: &mut dyn rand::RngCore) -> Vec<TransientInstance> {
         let envelope = distributions::max_dvdz(self.z_max, &self.cosmology);
-        let mut instances = Vec::with_capacity(n);
-        for _ in 0..n {
-            let z = sample_redshift_volumetric(self.z_max, &self.cosmology, envelope, rng);
-            let d_l = self.cosmology.luminosity_distance(z);
-            let (ra, dec) = sample_isotropic_sky(rng);
-            let t_exp = sample_explosion_time(self.mjd_min, self.mjd_max, rng);
-
-            let mut params = HashMap::new();
-            params.insert("mej".to_string(), self.mej);
-            params.insert("vej".to_string(), self.vej);
-            params.insert("kappa".to_string(), self.kappa);
-
-            instances.push(TransientInstance {
-                coord: SkyCoord::new(ra, dec),
-                z,
-                d_l,
-                t_exp,
-                peak_abs_mag: 0.0, // Not used — Metzger computes physical magnitudes.
-                transient_type: TransientType::Kilonova,
-                model_params: params,
-                mw_extinction_av: mw_extinction_av(ra, dec),
-                host_extinction_av: if self.host_av_max <= 0.0 {
-                    0.0
-                } else {
-                    sample_gaussian_clamped(
-                        self.host_av_mean,
-                        self.host_av_std,
-                        0.0,
-                        self.host_av_max,
-                        rng,
+        let pairs = [("mej", self.mej), ("vej", self.vej), ("kappa", self.kappa)];
+        if self.host_av_max <= 0.0 {
+            return generate_volumetric_uniform_parallel(
+                n, self.z_max, &self.cosmology, envelope, 3, rng,
+                |z, d_c, u| {
+                    build_instance(
+                        d_c, z, u[0], u[1], u[2], self.mjd_min, self.mjd_max,
+                        0.0, 0.0, TransientType::Kilonova, pairs,
                     )
                 },
-            });
+            );
         }
-        instances
+        generate_two_pass(
+            n,
+            |_| {
+                let (z, d_c, ra_u, sin_dec_u, t_exp_u) =
+                    draw_base_scalars(self.z_max, &self.cosmology, envelope, rng);
+                let host_av = sample_gaussian_clamped(
+                    self.host_av_mean, self.host_av_std, 0.0, self.host_av_max, rng,
+                );
+                (z, d_c, ra_u, sin_dec_u, t_exp_u, host_av)
+            },
+            |(z, d_c, ra_u, sin_dec_u, t_exp_u, host_av)| {
+                build_instance(
+                    d_c, z, ra_u, sin_dec_u, t_exp_u, self.mjd_min, self.mjd_max,
+                    0.0, host_av, TransientType::Kilonova, pairs,
+                )
+            },
+        )
     }
 
-    fn volumetric_rate(&self) -> f64 {
-        self.rate
-    }
-
-    fn transient_type(&self) -> TransientType {
-        TransientType::Kilonova
-    }
-
-    fn z_max(&self) -> f64 {
-        self.z_max
-    }
+    pop_meta_methods!(TransientType::Kilonova);
 }
 
 /// Bu2026 two-component kilonova population generator (for fiesta surrogate).
@@ -305,67 +424,45 @@ impl Bu2026KilonovaPopulation {
 
 impl PopulationGenerator for Bu2026KilonovaPopulation {
     fn generate(&self, n: usize, rng: &mut dyn rand::RngCore) -> Vec<TransientInstance> {
-        use rand::Rng;
-
         let envelope = distributions::max_dvdz(self.z_max, &self.cosmology);
-        let mut instances = Vec::with_capacity(n);
-        for _ in 0..n {
-            let z = sample_redshift_volumetric(self.z_max, &self.cosmology, envelope, rng);
-            let d_l = self.cosmology.luminosity_distance(z);
-            let (ra, dec) = sample_isotropic_sky(rng);
-            let t_exp = sample_explosion_time(self.mjd_min, self.mjd_max, rng);
-
-            // Bu2026 training bounds (two-component ejecta + viewing angle).
-            let mut params = HashMap::new();
-            params.insert("log10_mej_dyn".to_string(), rng.random::<f64>() * (-1.3 - -4.0) + -4.0);
-            params.insert("v_ej_dyn".to_string(), rng.random::<f64>() * (0.35 - 0.12) + 0.12);
-            params.insert("Ye_dyn".to_string(), rng.random::<f64>() * (0.35 - 0.15) + 0.15);
-            params.insert("log10_mej_wind".to_string(), rng.random::<f64>() * (-0.56 - -4.0) + -4.0);
-            params.insert("v_ej_wind".to_string(), rng.random::<f64>() * (0.15 - 0.05) + 0.05);
-            params.insert("Ye_wind".to_string(), rng.random::<f64>() * (0.4 - 0.2) + 0.2);
-            // Uniform in cos(inclination): cos(i) ~ U(0, 1) => i = arccos(U(0,1)).
-            params.insert(
-                "inclination_EM".to_string(),
-                rng.random::<f64>().acos(),
-            );
-
-            instances.push(TransientInstance {
-                coord: SkyCoord::new(ra, dec),
-                z,
-                d_l,
-                t_exp,
-                // Bu2026 computes physical magnitudes; set placeholder.
-                peak_abs_mag: 0.0,
-                transient_type: TransientType::Kilonova,
-                model_params: params,
-                mw_extinction_av: mw_extinction_av(ra, dec),
-                host_extinction_av: if self.host_av_max <= 0.0 {
+        generate_two_pass(
+            n,
+            |_| {
+                let (z, d_c, ra_u, sin_dec_u, t_exp_u) =
+                    draw_base_scalars(self.z_max, &self.cosmology, envelope, rng);
+                let u = [
+                    rng.random::<f64>(), rng.random::<f64>(), rng.random::<f64>(),
+                    rng.random::<f64>(), rng.random::<f64>(), rng.random::<f64>(),
+                    rng.random::<f64>(),
+                ];
+                let host_av = if self.host_av_max <= 0.0 {
                     0.0
                 } else {
                     sample_gaussian_clamped(
-                        self.host_av_mean,
-                        self.host_av_std,
-                        0.0,
-                        self.host_av_max,
-                        rng,
+                        self.host_av_mean, self.host_av_std, 0.0, self.host_av_max, rng,
                     )
-                },
-            });
-        }
-        instances
+                };
+                (z, d_c, ra_u, sin_dec_u, t_exp_u, u, host_av)
+            },
+            |(z, d_c, ra_u, sin_dec_u, t_exp_u, u, host_av)| {
+                build_instance(
+                    d_c, z, ra_u, sin_dec_u, t_exp_u, self.mjd_min, self.mjd_max,
+                    0.0, host_av, TransientType::Kilonova,
+                    [
+                        ("log10_mej_dyn", u[0] * (-1.3 - -4.0) + -4.0),
+                        ("v_ej_dyn", u[1] * (0.35 - 0.12) + 0.12),
+                        ("Ye_dyn", u[2] * (0.35 - 0.15) + 0.15),
+                        ("log10_mej_wind", u[3] * (-0.56 - -4.0) + -4.0),
+                        ("v_ej_wind", u[4] * (0.15 - 0.05) + 0.05),
+                        ("Ye_wind", u[5] * (0.4 - 0.2) + 0.2),
+                        ("inclination_EM", u[6].acos()),
+                    ],
+                )
+            },
+        )
     }
 
-    fn volumetric_rate(&self) -> f64 {
-        self.rate
-    }
-
-    fn transient_type(&self) -> TransientType {
-        TransientType::Kilonova
-    }
-
-    fn z_max(&self) -> f64 {
-        self.z_max
-    }
+    pop_meta_methods!(TransientType::Kilonova);
 }
 
 /// Bu2026 kilonova population with fixed physical parameters.
@@ -424,68 +521,51 @@ impl FixedBu2026KilonovaPopulation {
 
 impl PopulationGenerator for FixedBu2026KilonovaPopulation {
     fn generate(&self, n: usize, rng: &mut dyn rand::RngCore) -> Vec<TransientInstance> {
-        use rand::Rng;
-
         let envelope = distributions::max_dvdz(self.z_max, &self.cosmology);
-        let mut instances = Vec::with_capacity(n);
-        for _ in 0..n {
-            let z = sample_redshift_volumetric(self.z_max, &self.cosmology, envelope, rng);
-            let d_l = self.cosmology.luminosity_distance(z);
-            let (ra, dec) = sample_isotropic_sky(rng);
-            let t_exp = sample_explosion_time(self.mjd_min, self.mjd_max, rng);
-
-            // If vary_inclination, draw uniform in cos(iota): iota = arccos(U(0,1)).
-            let inclination = if self.vary_inclination {
-                rng.random::<f64>().acos()
-            } else {
-                self.inclination_em
-            };
-
-            let mut params = HashMap::new();
-            params.insert("log10_mej_dyn".to_string(), self.log10_mej_dyn);
-            params.insert("v_ej_dyn".to_string(), self.v_ej_dyn);
-            params.insert("Ye_dyn".to_string(), self.ye_dyn);
-            params.insert("log10_mej_wind".to_string(), self.log10_mej_wind);
-            params.insert("v_ej_wind".to_string(), self.v_ej_wind);
-            params.insert("Ye_wind".to_string(), self.ye_wind);
-            params.insert("inclination_EM".to_string(), inclination);
-
-            instances.push(TransientInstance {
-                coord: SkyCoord::new(ra, dec),
-                z,
-                d_l,
-                t_exp,
-                peak_abs_mag: 0.0,
-                transient_type: TransientType::Kilonova,
-                model_params: params,
-                mw_extinction_av: mw_extinction_av(ra, dec),
-                host_extinction_av: if self.host_av_max <= 0.0 {
-                    0.0
-                } else {
-                    sample_gaussian_clamped(
-                        self.host_av_mean,
-                        self.host_av_std,
-                        0.0,
-                        self.host_av_max,
-                        rng,
-                    )
+        let build_bu = |z, d_c, ra_u, sin_dec_u, t_exp_u, inc_val, host_av| {
+            build_instance(
+                d_c, z, ra_u, sin_dec_u, t_exp_u, self.mjd_min, self.mjd_max,
+                0.0, host_av, TransientType::Kilonova,
+                [
+                    ("log10_mej_dyn", self.log10_mej_dyn),
+                    ("v_ej_dyn", self.v_ej_dyn),
+                    ("Ye_dyn", self.ye_dyn),
+                    ("log10_mej_wind", self.log10_mej_wind),
+                    ("v_ej_wind", self.v_ej_wind),
+                    ("Ye_wind", self.ye_wind),
+                    ("inclination_EM", inc_val),
+                ],
+            )
+        };
+        if self.host_av_max <= 0.0 {
+            let extra = if self.vary_inclination { 4 } else { 3 };
+            return generate_volumetric_uniform_parallel(
+                n, self.z_max, &self.cosmology, envelope, extra, rng,
+                |z, d_c, u| {
+                    let inc_val = if self.vary_inclination { u[3].acos() } else { self.inclination_em };
+                    build_bu(z, d_c, u[0], u[1], u[2], inc_val, 0.0)
                 },
-            });
+            );
         }
-        instances
+        generate_two_pass(
+            n,
+            |_| {
+                let (z, d_c, ra_u, sin_dec_u, t_exp_u) =
+                    draw_base_scalars(self.z_max, &self.cosmology, envelope, rng);
+                let inc_u = if self.vary_inclination { Some(rng.random::<f64>()) } else { None };
+                let host_av = sample_gaussian_clamped(
+                    self.host_av_mean, self.host_av_std, 0.0, self.host_av_max, rng,
+                );
+                (z, d_c, ra_u, sin_dec_u, t_exp_u, inc_u, host_av)
+            },
+            |(z, d_c, ra_u, sin_dec_u, t_exp_u, inc_u, host_av)| {
+                let inc_val = inc_u.map_or(self.inclination_em, f64::acos);
+                build_bu(z, d_c, ra_u, sin_dec_u, t_exp_u, inc_val, host_av)
+            },
+        )
     }
 
-    fn volumetric_rate(&self) -> f64 {
-        self.rate
-    }
-
-    fn transient_type(&self) -> TransientType {
-        TransientType::Kilonova
-    }
-
-    fn z_max(&self) -> f64 {
-        self.z_max
-    }
+    pop_meta_methods!(TransientType::Kilonova);
 }
 
 /// Type Ia Supernova population generator.
@@ -498,78 +578,49 @@ pub struct SupernovaIaPopulation {
     pub cosmology: Cosmology,
 }
 
-impl SupernovaIaPopulation {
-    pub fn new(rate: f64, z_max: f64, peak_abs_mag: f64, mjd_min: f64, mjd_max: f64) -> Self {
-        Self {
-            rate,
-            z_max,
-            peak_abs_mag,
-            mjd_min,
-            mjd_max,
-            cosmology: Cosmology::default(),
-        }
-    }
-}
+impl_std_pop_new!(
+    SupernovaIaPopulation,
+    SupernovaIIPopulation,
+    SupernovaIbcPopulation,
+    SupernovaIIbPopulation,
+    FbotPopulation,
+    AfterglowPopulation,
+    ShockedCocoonPopulation,
+    SupernovaIaxPopulation,
+);
 
 impl PopulationGenerator for SupernovaIaPopulation {
     fn generate(&self, n: usize, rng: &mut dyn rand::RngCore) -> Vec<TransientInstance> {
         let envelope = distributions::max_dvdz(self.z_max, &self.cosmology);
-        let mut instances = Vec::with_capacity(n);
-        for _ in 0..n {
-            let z = sample_redshift_volumetric(self.z_max, &self.cosmology, envelope, rng);
-            let d_l = self.cosmology.luminosity_distance(z);
-            let (ra, dec) = sample_isotropic_sky(rng);
-            let t_exp = sample_explosion_time(self.mjd_min, self.mjd_max, rng);
-
-            let mut params = HashMap::new();
-            // Stretch and color (SALT2-like).
-            let x1 = sample_gaussian_clamped(0.0, 1.0, -3.0, 3.0, rng);
-            params.insert("x1".to_string(), x1);
-            params.insert("c".to_string(), sample_gaussian_clamped(0.0, 0.1, -0.3, 0.3, rng));
-            // Light-curve shape for the stretch, for both ParametricModel shapes an SN Ia is
-            // evaluated with: Bazin (the default for this type) and Villar. Without these keys
-            // every SN Ia got the generic Bazin defaults, or the SN II plateau defaults under
-            // Villar. No t0 is stored, so each model starts at its onset convention.
-            let (trise, tfall, tau_rise, tau_fall, gamma) = salt3_r_shape(x1);
-            params.insert("trise".to_string(), trise);
-            params.insert("tfall".to_string(), tfall);
-            params.insert("tau_rise".to_string(), tau_rise);
-            params.insert("tau_fall".to_string(), tau_fall);
-            params.insert("gamma".to_string(), gamma);
-            params.insert("beta".to_string(), 0.0);
-
-            instances.push(TransientInstance {
-                coord: SkyCoord::new(ra, dec),
-                z,
-                d_l,
-                t_exp,
-                peak_abs_mag: sample_gaussian_clamped(
-                    self.peak_abs_mag,
-                    0.15,
-                    self.peak_abs_mag - 1.0,
-                    self.peak_abs_mag + 1.0,
-                    rng,
-                ),
-                transient_type: TransientType::SupernovaIa,
-                model_params: params,
-                mw_extinction_av: mw_extinction_av(ra, dec),
-                host_extinction_av: sample_gaussian_clamped(0.2, 0.3, 0.0, 3.0, rng),
-            });
-        }
-        instances
+        generate_two_pass(
+            n,
+            |_| {
+                let (z, d_c, ra_u, sin_dec_u, t_exp_u) =
+                    draw_base_scalars(self.z_max, &self.cosmology, envelope, rng);
+                let x1 = sample_gaussian_clamped(0.0, 1.0, -3.0, 3.0, rng);
+                let c = sample_gaussian_clamped(0.0, 0.1, -0.3, 0.3, rng);
+                let peak = sample_gaussian_clamped(
+                    self.peak_abs_mag, 0.15, self.peak_abs_mag - 1.0, self.peak_abs_mag + 1.0, rng,
+                );
+                let host_av = sample_gaussian_clamped(0.2, 0.3, 0.0, 3.0, rng);
+                (z, d_c, ra_u, sin_dec_u, t_exp_u, x1, c, peak, host_av)
+            },
+            |(z, d_c, ra_u, sin_dec_u, t_exp_u, x1, c, peak, host_av)| {
+                let (trise, tfall, tau_rise, tau_fall, gamma) = salt3_r_shape(x1);
+                build_instance(
+                    d_c, z, ra_u, sin_dec_u, t_exp_u, self.mjd_min, self.mjd_max,
+                    peak, host_av, TransientType::SupernovaIa,
+                    [
+                        ("x1", x1), ("c", c), ("trise", trise), ("tfall", tfall),
+                        ("tau_rise", tau_rise), ("tau_fall", tau_fall),
+                        ("gamma", gamma), ("beta", 0.0),
+                    ],
+                )
+            },
+        )
     }
 
-    fn volumetric_rate(&self) -> f64 {
-        self.rate
-    }
-
-    fn transient_type(&self) -> TransientType {
-        TransientType::SupernovaIa
-    }
-
-    fn z_max(&self) -> f64 {
-        self.z_max
-    }
+    pop_meta_methods!(TransientType::SupernovaIa);
 }
 
 /// Type II Supernova population generator.
@@ -582,77 +633,42 @@ pub struct SupernovaIIPopulation {
     pub cosmology: Cosmology,
 }
 
-impl SupernovaIIPopulation {
-    pub fn new(rate: f64, z_max: f64, peak_abs_mag: f64, mjd_min: f64, mjd_max: f64) -> Self {
-        Self {
-            rate,
-            z_max,
-            peak_abs_mag,
-            mjd_min,
-            mjd_max,
-            cosmology: Cosmology::default(),
-        }
-    }
-}
-
 impl PopulationGenerator for SupernovaIIPopulation {
     fn generate(&self, n: usize, rng: &mut dyn rand::RngCore) -> Vec<TransientInstance> {
         let envelope = distributions::max_dvdz(self.z_max, &self.cosmology);
-        let mut instances = Vec::with_capacity(n);
-        for _ in 0..n {
-            let z = sample_redshift_volumetric(self.z_max, &self.cosmology, envelope, rng);
-            let d_l = self.cosmology.luminosity_distance(z);
-            let (ra, dec) = sample_isotropic_sky(rng);
-            let t_exp = sample_explosion_time(self.mjd_min, self.mjd_max, rng);
-
-            // Villar model parameters from superphot+ priors (Kenworthy+ 2024, Table 2; Villar+ 2019).
-            // All log params stored as log10 (converted to ln during model evaluation).
-            // In superphot+, t0 is relative to the first alert trigger rather than explosion; for
-            // forward simulation from t_exp = 0, place t0 via villar_t0_for_onset so the rise
-            // sigmoid starts at VILLAR_ONSET_FRACTION (1%) at explosion instead of jumping on bright.
-            let mut params = HashMap::new();
-            params.insert("log10_A".to_string(), sample_gaussian_clamped(0.096, 0.058, -0.3, 0.5, rng));
-            params.insert("beta".to_string(), sample_gaussian_clamped(0.008, 0.004, 0.0, 0.03, rng));
-            params.insert("log10_gamma".to_string(), sample_gaussian_clamped(1.43, 0.31, 0.0, 2.2, rng));
-            let log10_tau_rise = sample_gaussian_clamped(0.67, 0.43, -1.5, 0.95, rng);
-            let t0 = villar_t0_for_onset(10f64.powf(log10_tau_rise), VILLAR_ONSET_FRACTION);
-            params.insert("t0".to_string(), t0);
-            params.insert("log10_tau_rise".to_string(), log10_tau_rise);
-            params.insert("log10_tau_fall".to_string(), sample_gaussian_clamped(1.53, 0.30, 0.0, 2.5, rng));
-            params.insert("log10_sigma_extra".to_string(), sample_gaussian_clamped(-1.66, 0.34, -3.0, -0.8, rng));
-
-            instances.push(TransientInstance {
-                coord: SkyCoord::new(ra, dec),
-                z,
-                d_l,
-                t_exp,
-                peak_abs_mag: sample_gaussian_clamped(
-                    self.peak_abs_mag,
-                    0.8,
-                    self.peak_abs_mag - 3.0,
-                    self.peak_abs_mag + 3.0,
-                    rng,
-                ),
-                transient_type: TransientType::SupernovaII,
-                model_params: params,
-                mw_extinction_av: mw_extinction_av(ra, dec),
-                host_extinction_av: sample_gaussian_clamped(0.3, 0.5, 0.0, 5.0, rng),
-            });
-        }
-        instances
+        generate_two_pass(
+            n,
+            |_| {
+                let (z, d_c, ra_u, sin_dec_u, t_exp_u) =
+                    draw_base_scalars(self.z_max, &self.cosmology, envelope, rng);
+                let log10_a = sample_gaussian_clamped(0.096, 0.058, -0.3, 0.5, rng);
+                let beta = sample_gaussian_clamped(0.008, 0.004, 0.0, 0.03, rng);
+                let log10_gamma = sample_gaussian_clamped(1.43, 0.31, 0.0, 2.2, rng);
+                let log10_tau_rise = sample_gaussian_clamped(0.67, 0.43, -1.5, 0.95, rng);
+                let log10_tau_fall = sample_gaussian_clamped(1.53, 0.30, 0.0, 2.5, rng);
+                let log10_sigma_extra = sample_gaussian_clamped(-1.66, 0.34, -3.0, -0.8, rng);
+                let peak = sample_gaussian_clamped(
+                    self.peak_abs_mag, 0.8, self.peak_abs_mag - 3.0, self.peak_abs_mag + 3.0, rng,
+                );
+                let host_av = sample_gaussian_clamped(0.3, 0.5, 0.0, 5.0, rng);
+                (z, d_c, ra_u, sin_dec_u, t_exp_u, log10_a, beta, log10_gamma, log10_tau_rise, log10_tau_fall, log10_sigma_extra, peak, host_av)
+            },
+            |(z, d_c, ra_u, sin_dec_u, t_exp_u, log10_a, beta, log10_gamma, log10_tau_rise, log10_tau_fall, log10_sigma_extra, peak, host_av)| {
+                let t0 = villar_t0_for_onset(10f64.powf(log10_tau_rise), VILLAR_ONSET_FRACTION);
+                build_instance(
+                    d_c, z, ra_u, sin_dec_u, t_exp_u, self.mjd_min, self.mjd_max,
+                    peak, host_av, TransientType::SupernovaII,
+                    [
+                        ("log10_A", log10_a), ("beta", beta), ("log10_gamma", log10_gamma),
+                        ("t0", t0), ("log10_tau_rise", log10_tau_rise),
+                        ("log10_tau_fall", log10_tau_fall), ("log10_sigma_extra", log10_sigma_extra),
+                    ],
+                )
+            },
+        )
     }
 
-    fn volumetric_rate(&self) -> f64 {
-        self.rate
-    }
-
-    fn transient_type(&self) -> TransientType {
-        TransientType::SupernovaII
-    }
-
-    fn z_max(&self) -> f64 {
-        self.z_max
-    }
+    pop_meta_methods!(TransientType::SupernovaII);
 }
 
 /// Type Ibc Supernova population generator.
@@ -665,71 +681,37 @@ pub struct SupernovaIbcPopulation {
     pub cosmology: Cosmology,
 }
 
-impl SupernovaIbcPopulation {
-    pub fn new(rate: f64, z_max: f64, peak_abs_mag: f64, mjd_min: f64, mjd_max: f64) -> Self {
-        Self {
-            rate,
-            z_max,
-            peak_abs_mag,
-            mjd_min,
-            mjd_max,
-            cosmology: Cosmology::default(),
-        }
-    }
-}
-
 impl PopulationGenerator for SupernovaIbcPopulation {
     fn generate(&self, n: usize, rng: &mut dyn rand::RngCore) -> Vec<TransientInstance> {
         let envelope = distributions::max_dvdz(self.z_max, &self.cosmology);
-        let mut instances = Vec::with_capacity(n);
-        for _ in 0..n {
-            let z = sample_redshift_volumetric(self.z_max, &self.cosmology, envelope, rng);
-            let d_l = self.cosmology.luminosity_distance(z);
-            let (ra, dec) = sample_isotropic_sky(rng);
-            let t_exp = sample_explosion_time(self.mjd_min, self.mjd_max, rng);
-
-            // Villar shape (ParametricModel's default for this type) of one of three
-            // stripped-envelope templates, chosen at random. Without these keys every SN Ibc got
-            // the SN II plateau defaults.
-            let row = &IBC_V19_VILLAR[((sample_uniform(0.0, 1.0, rng) * IBC_V19_VILLAR.len() as f64) as usize)
-                .min(IBC_V19_VILLAR.len() - 1)];
-            let mut params = HashMap::new();
-            for (key, value) in ["beta", "gamma", "t0", "tau_rise", "tau_fall"].iter().zip(row) {
-                params.insert(key.to_string(), *value);
-            }
-
-            instances.push(TransientInstance {
-                coord: SkyCoord::new(ra, dec),
-                z,
-                d_l,
-                t_exp,
-                peak_abs_mag: sample_gaussian_clamped(
-                    self.peak_abs_mag,
-                    0.6,
-                    self.peak_abs_mag - 2.0,
-                    self.peak_abs_mag + 2.0,
-                    rng,
-                ),
-                transient_type: TransientType::SupernovaIbc,
-                model_params: params,
-                mw_extinction_av: mw_extinction_av(ra, dec),
-                host_extinction_av: sample_gaussian_clamped(0.2, 0.3, 0.0, 3.0, rng),
-            });
-        }
-        instances
+        generate_two_pass(
+            n,
+            |_| {
+                let (z, d_c, ra_u, sin_dec_u, t_exp_u) =
+                    draw_base_scalars(self.z_max, &self.cosmology, envelope, rng);
+                let tpl_u = sample_uniform(0.0, 1.0, rng);
+                let peak = sample_gaussian_clamped(
+                    self.peak_abs_mag, 0.6, self.peak_abs_mag - 2.0, self.peak_abs_mag + 2.0, rng,
+                );
+                let host_av = sample_gaussian_clamped(0.2, 0.3, 0.0, 3.0, rng);
+                (z, d_c, ra_u, sin_dec_u, t_exp_u, tpl_u, peak, host_av)
+            },
+            |(z, d_c, ra_u, sin_dec_u, t_exp_u, tpl_u, peak, host_av)| {
+                let row = &IBC_V19_VILLAR[((tpl_u * IBC_V19_VILLAR.len() as f64) as usize)
+                    .min(IBC_V19_VILLAR.len() - 1)];
+                build_instance(
+                    d_c, z, ra_u, sin_dec_u, t_exp_u, self.mjd_min, self.mjd_max,
+                    peak, host_av, TransientType::SupernovaIbc,
+                    [
+                        ("beta", row[0]), ("gamma", row[1]), ("t0", row[2]),
+                        ("tau_rise", row[3]), ("tau_fall", row[4]),
+                    ],
+                )
+            },
+        )
     }
 
-    fn volumetric_rate(&self) -> f64 {
-        self.rate
-    }
-
-    fn transient_type(&self) -> TransientType {
-        TransientType::SupernovaIbc
-    }
-
-    fn z_max(&self) -> f64 {
-        self.z_max
-    }
+    pop_meta_methods!(TransientType::SupernovaIbc);
 }
 
 /// Type IIb Supernova population generator with early shock cooling.
@@ -759,104 +741,46 @@ pub struct SupernovaIIbPopulation {
     pub cosmology: Cosmology,
 }
 
-impl SupernovaIIbPopulation {
-    pub fn new(rate: f64, z_max: f64, peak_abs_mag: f64, mjd_min: f64, mjd_max: f64) -> Self {
-        Self {
-            rate,
-            z_max,
-            peak_abs_mag,
-            mjd_min,
-            mjd_max,
-            cosmology: Cosmology::default(),
-        }
-    }
-}
-
 impl PopulationGenerator for SupernovaIIbPopulation {
     fn generate(&self, n: usize, rng: &mut dyn rand::RngCore) -> Vec<TransientInstance> {
         let envelope = distributions::max_dvdz(self.z_max, &self.cosmology);
-        let mut instances = Vec::with_capacity(n);
-        for _ in 0..n {
-            let z = sample_redshift_volumetric(self.z_max, &self.cosmology, envelope, rng);
-            let d_l = self.cosmology.luminosity_distance(z);
-            let (ra, dec) = sample_isotropic_sky(rng);
-            let t_exp = sample_explosion_time(self.mjd_min, self.mjd_max, rng);
-
-            let mut params = HashMap::new();
-            // Extended thin hydrogen envelope mass: 0.01 - 0.3 M_sun (log10: -2.0 to -0.5)
-            params.insert("log10_Menv".to_string(), sample_log_uniform(0.01, 0.30, rng).log10());
-            // Extended progenitor radius: 30 - 500 R_sun (log10: 1.48 to 2.70)
-            params.insert("log10_Renv".to_string(), sample_log_uniform(30.0, 500.0, rng).log10());
-            // Shock explosion energy: ~1e51 erg (log10: 50.7 to 51.3)
-            params.insert(
-                "log10_Ee".to_string(),
-                sample_gaussian_clamped(51.0, 0.2, 50.5, 51.5, rng),
-            );
-            // Light-curve timescales for the Bazin shape (ParametricModel's default for this
-            // type). No parametric model reads the physical keys above, so every SN IIb used to
-            // get the SN II plateau defaults (a 5 d rise, a 27 d plateau and a 34 d decline)
-            // instead of the 1-5 day shock-cooling peak this population describes. Take the
-            // Piro (2021) diffusion time of the envelope with fiesta's constants, and the r-band
-            // half-light times that fiesta's ShockCoolingModel gives for it.
-            let t_d = piro2021_diffusion_time_days(
-                10f64.powf(params["log10_Menv"]),
-                10f64.powf(params["log10_Ee"]),
-            );
-            let (t_half_rise, t_half_fade) = piro2021_r_band_half_times(t_d);
-            let (tau_rise, tau_fall) = bazin_taus_from_half_times(t_half_rise, t_half_fade);
-            params.insert("t_diff".to_string(), t_d);
-            params.insert("t_half_rise".to_string(), t_half_rise);
-            params.insert("t_half_fade".to_string(), t_half_fade);
-            params.insert("trise".to_string(), tau_rise);
-            params.insert("tfall".to_string(), tau_fall);
-
-            let peak_abs_mag = sample_gaussian_clamped(
-                self.peak_abs_mag,
-                0.8,
-                self.peak_abs_mag - 2.5,
-                self.peak_abs_mag + 2.5,
-                rng,
-            );
-            let host_extinction_av = sample_gaussian_clamped(0.2, 0.3, 0.0, 3.0, rng);
-
-            // Empirical core 56Ni/56Co diffusion parameters for two-component SN IIb light curves
-            // (Lyman et al. 2016; Taddia et al. 2018; Jeffery 1999 / Valenti et al. 2008 gamma-ray
-            // escape t_0; drawn after envelope/peak/host draws to preserve Bazin RNG stream).
-            let m_ni_msun = sample_gaussian_clamped(0.09, 0.035, 0.025, 0.22, rng);
-            let tau_m_days = sample_gaussian_clamped(14.5, 3.0, 9.0, 22.0, rng);
-            let v_phot_1e9 = sample_gaussian_clamped(0.90, 0.20, 0.55, 1.40, rng);
-            let t0_gamma_days = sample_gaussian_clamped(35.0, 7.0, 20.0, 55.0, rng);
-            params.insert("log10_mni".to_string(), m_ni_msun.log10());
-            params.insert("tau_m".to_string(), tau_m_days);
-            params.insert("v_phot".to_string(), v_phot_1e9);
-            params.insert("t_0".to_string(), t0_gamma_days);
-
-            instances.push(TransientInstance {
-                coord: SkyCoord::new(ra, dec),
-                z,
-                d_l,
-                t_exp,
-                peak_abs_mag,
-                transient_type: TransientType::SupernovaIIb,
-                model_params: params,
-                mw_extinction_av: mw_extinction_av(ra, dec),
-                host_extinction_av,
-            });
-        }
-        instances
+        generate_two_pass(
+            n,
+            |_| {
+                let (z, d_c, ra_u, sin_dec_u, t_exp_u) =
+                    draw_base_scalars(self.z_max, &self.cosmology, envelope, rng);
+                let log10_menv = sample_log_uniform(0.01, 0.30, rng).log10();
+                let log10_renv = sample_log_uniform(30.0, 500.0, rng).log10();
+                let log10_ee = sample_gaussian_clamped(51.0, 0.2, 50.5, 51.5, rng);
+                let peak = sample_gaussian_clamped(
+                    self.peak_abs_mag, 0.8, self.peak_abs_mag - 2.5, self.peak_abs_mag + 2.5, rng,
+                );
+                let host_av = sample_gaussian_clamped(0.2, 0.3, 0.0, 3.0, rng);
+                let m_ni_msun = sample_gaussian_clamped(0.09, 0.035, 0.025, 0.22, rng);
+                let tau_m_days = sample_gaussian_clamped(14.5, 3.0, 9.0, 22.0, rng);
+                let v_phot_1e9 = sample_gaussian_clamped(0.90, 0.20, 0.55, 1.40, rng);
+                let t0_gamma_days = sample_gaussian_clamped(35.0, 7.0, 20.0, 55.0, rng);
+                (z, d_c, ra_u, sin_dec_u, t_exp_u, log10_menv, log10_renv, log10_ee, peak, host_av, m_ni_msun, tau_m_days, v_phot_1e9, t0_gamma_days)
+            },
+            |(z, d_c, ra_u, sin_dec_u, t_exp_u, log10_menv, log10_renv, log10_ee, peak, host_av, m_ni_msun, tau_m_days, v_phot_1e9, t0_gamma_days)| {
+                let t_d = piro2021_diffusion_time_days(10f64.powf(log10_menv), 10f64.powf(log10_ee));
+                let (t_half_rise, t_half_fade) = piro2021_r_band_half_times(t_d);
+                let (tau_rise, tau_fall) = bazin_taus_from_half_times(t_half_rise, t_half_fade);
+                build_instance(
+                    d_c, z, ra_u, sin_dec_u, t_exp_u, self.mjd_min, self.mjd_max,
+                    peak, host_av, TransientType::SupernovaIIb,
+                    [
+                        ("log10_Menv", log10_menv), ("log10_Renv", log10_renv), ("log10_Ee", log10_ee),
+                        ("t_diff", t_d), ("t_half_rise", t_half_rise), ("t_half_fade", t_half_fade),
+                        ("trise", tau_rise), ("tfall", tau_fall), ("log10_mni", m_ni_msun.log10()),
+                        ("tau_m", tau_m_days), ("v_phot", v_phot_1e9), ("t_0", t0_gamma_days),
+                    ],
+                )
+            },
+        )
     }
 
-    fn volumetric_rate(&self) -> f64 {
-        self.rate
-    }
-
-    fn transient_type(&self) -> TransientType {
-        TransientType::SupernovaIIb
-    }
-
-    fn z_max(&self) -> f64 {
-        self.z_max
-    }
+    pop_meta_methods!(TransientType::SupernovaIIb);
 }
 
 /// TDE population generator.
@@ -889,12 +813,6 @@ pub struct TdePopulation {
     pub mjd_min: f64,
     pub mjd_max: f64,
     pub cosmology: Cosmology,
-}
-
-/// Convert rest-frame g-band luminosity logLg (erg/s) to absolute g-band AB mag.
-/// Relation: M_g = -2.5 * logLg + 88.6  (derived from νLν at ν_g = 6.3e14 Hz).
-fn loglg_to_abs_mag(log_lg: f64) -> f64 {
-    -2.5 * log_lg + 88.6
 }
 
 /// Evaluate the unnormalized broken power-law LF shape at logLg.
@@ -1020,106 +938,75 @@ impl TdePopulation {
 
 impl PopulationGenerator for TdePopulation {
     fn generate(&self, n: usize, rng: &mut dyn rand::RngCore) -> Vec<TransientInstance> {
-        let mut instances = Vec::with_capacity(n);
-
-        // Pre-compute rejection sampling envelope.
         let (use_evolved, envelope) = if self.use_rate_evolution {
-            let env = distributions::max_dvdz_evolved(
-                self.z_max,
-                &self.cosmology,
-                &self.bhmf_model,
-                self.evolution_e_factor,
-                self.evolution_density_alpha,
-            );
-            (true, env)
-        } else {
-            (false, distributions::max_dvdz(self.z_max, &self.cosmology))
-        };
-
-        for _ in 0..n {
-            let z = if use_evolved {
-                distributions::sample_redshift_evolved(
+            (
+                true,
+                distributions::max_dvdz_evolved(
                     self.z_max,
                     &self.cosmology,
                     &self.bhmf_model,
                     self.evolution_e_factor,
                     self.evolution_density_alpha,
-                    envelope,
-                    rng,
+                ),
+            )
+        } else {
+            (false, distributions::max_dvdz(self.z_max, &self.cosmology))
+        };
+        let log_a = 2.0_f64.ln();
+
+        generate_two_pass(
+            n,
+            |_| {
+                let (z, d_c) = if use_evolved {
+                    distributions::sample_redshift_evolved_dc(
+                        self.z_max,
+                        &self.cosmology,
+                        &self.bhmf_model,
+                        self.evolution_e_factor,
+                        self.evolution_density_alpha,
+                        envelope,
+                        rng,
+                    )
+                } else {
+                    sample_redshift_volumetric_dc(self.z_max, &self.cosmology, envelope, rng)
+                };
+                let ra_u: f64 = rng.random();
+                let sin_dec_u: f64 = rng.random();
+                let t_exp_u: f64 = rng.random();
+                let m_bh = sample_log_uniform(1e5, 1e8, rng);
+                let m_star = sample_gaussian_clamped(1.0, 0.5, 0.1, 10.0, rng);
+                let tau_rise = sample_gaussian_clamped(18.0, 10.0, 3.0, 60.0, rng);
+                let tau_fall = sample_gaussian_clamped(58.0, 25.0, 10.0, 200.0, rng);
+                let alpha = sample_gaussian_clamped(1.67, 0.3, 0.8, 3.0, rng);
+                let peak_mag = if self.use_luminosity_function {
+                    self.sample_mag_from_lf(rng)
+                } else {
+                    sample_gaussian_clamped(
+                        self.peak_abs_mag, 1.5, self.peak_abs_mag - 5.0, self.peak_abs_mag + 5.0, rng,
+                    )
+                };
+                let host_av = sample_gaussian_clamped(0.1, 0.1, 0.0, 1.0, rng);
+                (z, d_c, ra_u, sin_dec_u, t_exp_u, m_bh, m_star, tau_rise, tau_fall, alpha, peak_mag, host_av)
+            },
+            |(z, d_c, ra_u, sin_dec_u, t_exp_u, m_bh, m_star, tau_rise, tau_fall, alpha, peak_mag, host_av)| {
+                let tde_max_phase = (7.0 * tau_rise + tau_fall * (20.0_f64.powf(1.0 / alpha) - 1.0))
+                    .clamp(365.0, 2190.0)
+                    .ceil();
+                build_instance(
+                    d_c, z, ra_u, sin_dec_u, t_exp_u, self.mjd_min, self.mjd_max,
+                    peak_mag, host_av, TransientType::Tde,
+                    [
+                        ("m_bh", m_bh), ("m_star", m_star),
+                        ("log_tau_rise", tau_rise.ln()), ("log_tau_fall", tau_fall.ln()),
+                        ("alpha", alpha), ("log_a", log_a), ("b", 0.0),
+                        ("max_phase_days", tde_max_phase),
+                    ],
                 )
-            } else {
-                sample_redshift_volumetric(self.z_max, &self.cosmology, envelope, rng)
-            };
-            let d_l = self.cosmology.luminosity_distance(z);
-            let (ra, dec) = sample_isotropic_sky(rng);
-            let t_exp = sample_explosion_time(self.mjd_min, self.mjd_max, rng);
-
-            let mut params = HashMap::new();
-            params.insert("m_bh".to_string(), sample_log_uniform(1e5, 1e8, rng));
-            params.insert("m_star".to_string(), sample_gaussian_clamped(1.0, 0.5, 0.1, 10.0, rng));
-
-            // TDE lightcurve timescale parameters (Yao et al. 2023 Table 4).
-            // tau_rise: sigmoid rise timescale; t_1/2,rise ~ 1.1 × tau_rise.
-            // Observed t_1/2,rise ~ 6–52 days (median ~20), so tau_rise ~ 5–47 (median ~18).
-            let tau_rise = sample_gaussian_clamped(18.0, 10.0, 3.0, 60.0, rng);
-            params.insert("log_tau_rise".to_string(), tau_rise.ln());
-
-            // tau_fall: power-law decay timescale.  With alpha=5/3,
-            // t_1/2,decline ~ 0.52 × tau_fall. Observed t_1/2,decline ~ 12–86 days
-            // (median ~30), so tau_fall ~ 23–165 (median ~58).
-            let tau_fall = sample_gaussian_clamped(58.0, 25.0, 10.0, 200.0, rng);
-            params.insert("log_tau_fall".to_string(), tau_fall.ln());
-
-            // alpha: power-law decay index. Theoretical TDE fallback = 5/3.
-            let alpha = sample_gaussian_clamped(1.67, 0.3, 0.8, 3.0, rng);
-            params.insert("alpha".to_string(), alpha);
-
-            // log_a: ln(2) so that peak normalized flux ~ 1.0.
-            params.insert("log_a".to_string(), 2.0_f64.ln());
-            params.insert("b".to_string(), 0.0);
-
-            // Extend per-instance phase support beyond 365 d for slow power-law TDE tails so that
-            // curves decay by >= 2.5 mag before clamping to the 99.0 sentinel.
-            let tde_max_phase = (7.0 * tau_rise + tau_fall * (20.0_f64.powf(1.0 / alpha) - 1.0))
-                .clamp(365.0, 2190.0)
-                .ceil();
-            params.insert("max_phase_days".to_string(), tde_max_phase);
-
-            let peak_mag = if self.use_luminosity_function {
-                self.sample_mag_from_lf(rng)
-            } else {
-                sample_gaussian_clamped(
-                    self.peak_abs_mag, 1.5,
-                    self.peak_abs_mag - 5.0, self.peak_abs_mag + 5.0, rng,
-                )
-            };
-
-            instances.push(TransientInstance {
-                coord: SkyCoord::new(ra, dec),
-                z,
-                d_l,
-                t_exp,
-                peak_abs_mag: peak_mag,
-                transient_type: TransientType::Tde,
-                model_params: params,
-                mw_extinction_av: mw_extinction_av(ra, dec),
-                host_extinction_av: sample_gaussian_clamped(0.1, 0.1, 0.0, 1.0, rng),
-            });
-        }
-        instances
+            },
+        )
     }
 
-    fn volumetric_rate(&self) -> f64 {
-        self.rate
-    }
-
-    fn transient_type(&self) -> TransientType {
-        TransientType::Tde
-    }
-
-    fn z_max(&self) -> f64 {
-        self.z_max
-    }
+    pop_meta_methods!(TransientType::Tde);
 
     fn rate_evolution(&self, z: f64) -> f64 {
         if !self.use_rate_evolution {
@@ -1182,72 +1069,37 @@ pub struct FbotPopulation {
     pub cosmology: Cosmology,
 }
 
-impl FbotPopulation {
-    pub fn new(rate: f64, z_max: f64, peak_abs_mag: f64, mjd_min: f64, mjd_max: f64) -> Self {
-        Self {
-            rate,
-            z_max,
-            peak_abs_mag,
-            mjd_min,
-            mjd_max,
-            cosmology: Cosmology::default(),
-        }
-    }
-}
-
 impl PopulationGenerator for FbotPopulation {
     fn generate(&self, n: usize, rng: &mut dyn rand::RngCore) -> Vec<TransientInstance> {
         let envelope = distributions::max_dvdz(self.z_max, &self.cosmology);
-        let mut instances = Vec::with_capacity(n);
-        for _ in 0..n {
-            let z = sample_redshift_volumetric(self.z_max, &self.cosmology, envelope, rng);
-            let d_l = self.cosmology.luminosity_distance(z);
-            let (ra, dec) = sample_isotropic_sky(rng);
-            let t_exp = sample_explosion_time(self.mjd_min, self.mjd_max, rng);
-
-            let mut params = HashMap::new();
-
-            // Rest-frame half-light times (Ho+2021 Table 10, g band): rise ~0.5-4.6 d
-            // (median ~2.5 d), fade ~1.5-8 d (median ~5.5 d). They are converted exactly to Bazin
-            // e-folding times; t0 is left to ParametricModel, which places the explosion where the
-            // flux is 1% of peak, and the light curve is normalized to peak at `peak_abs_mag`.
-            let t_half_rise = sample_gaussian_clamped(2.5, 1.2, 0.3, 6.0, rng);
-            let t_half_fade = sample_gaussian_clamped(5.5, 2.0, 1.0, 15.0, rng);
-            let (tau_rise, tau_fall) = bazin_taus_from_half_times(t_half_rise, t_half_fade);
-            params.insert("t_half_rise".to_string(), t_half_rise);
-            params.insert("t_half_fade".to_string(), t_half_fade);
-            params.insert("trise".to_string(), tau_rise);
-            params.insert("tfall".to_string(), tau_fall);
-
-            instances.push(TransientInstance {
-                coord: SkyCoord::new(ra, dec),
-                z,
-                d_l,
-                t_exp,
-                peak_abs_mag: sample_gaussian_clamped(
-                    self.peak_abs_mag, 1.5,
-                    self.peak_abs_mag - 4.0, self.peak_abs_mag + 4.0, rng,
-                ),
-                transient_type: TransientType::Fbot,
-                model_params: params,
-                mw_extinction_av: mw_extinction_av(ra, dec),
-                host_extinction_av: sample_gaussian_clamped(0.2, 0.2, 0.0, 1.5, rng),
-            });
-        }
-        instances
+        generate_two_pass(
+            n,
+            |_| {
+                let (z, d_c, ra_u, sin_dec_u, t_exp_u) =
+                    draw_base_scalars(self.z_max, &self.cosmology, envelope, rng);
+                let t_half_rise = sample_gaussian_clamped(2.5, 1.2, 0.3, 6.0, rng);
+                let t_half_fade = sample_gaussian_clamped(5.5, 2.0, 1.0, 15.0, rng);
+                let peak = sample_gaussian_clamped(
+                    self.peak_abs_mag, 1.5, self.peak_abs_mag - 4.0, self.peak_abs_mag + 4.0, rng,
+                );
+                let host_av = sample_gaussian_clamped(0.2, 0.2, 0.0, 1.5, rng);
+                (z, d_c, ra_u, sin_dec_u, t_exp_u, t_half_rise, t_half_fade, peak, host_av)
+            },
+            |(z, d_c, ra_u, sin_dec_u, t_exp_u, t_half_rise, t_half_fade, peak, host_av)| {
+                let (tau_rise, tau_fall) = bazin_taus_from_half_times(t_half_rise, t_half_fade);
+                build_instance(
+                    d_c, z, ra_u, sin_dec_u, t_exp_u, self.mjd_min, self.mjd_max,
+                    peak, host_av, TransientType::Fbot,
+                    [
+                        ("t_half_rise", t_half_rise), ("t_half_fade", t_half_fade),
+                        ("trise", tau_rise), ("tfall", tau_fall),
+                    ],
+                )
+            },
+        )
     }
 
-    fn volumetric_rate(&self) -> f64 {
-        self.rate
-    }
-
-    fn transient_type(&self) -> TransientType {
-        TransientType::Fbot
-    }
-
-    fn z_max(&self) -> f64 {
-        self.z_max
-    }
+    pop_meta_methods!(TransientType::Fbot);
 }
 
 /// GRB Afterglow population generator.
@@ -1260,84 +1112,46 @@ pub struct AfterglowPopulation {
     pub cosmology: Cosmology,
 }
 
-impl AfterglowPopulation {
-    pub fn new(rate: f64, z_max: f64, peak_abs_mag: f64, mjd_min: f64, mjd_max: f64) -> Self {
-        Self {
-            rate,
-            z_max,
-            peak_abs_mag,
-            mjd_min,
-            mjd_max,
-            cosmology: Cosmology::default(),
-        }
-    }
-}
-
 impl PopulationGenerator for AfterglowPopulation {
     fn generate(&self, n: usize, rng: &mut dyn rand::RngCore) -> Vec<TransientInstance> {
         let envelope = distributions::max_dvdz(self.z_max, &self.cosmology);
-        let mut instances = Vec::with_capacity(n);
-        for _ in 0..n {
-            let z = sample_redshift_volumetric(self.z_max, &self.cosmology, envelope, rng);
-            let d_l = self.cosmology.luminosity_distance(z);
-            let (ra, dec) = sample_isotropic_sky(rng);
-            let t_exp = sample_explosion_time(self.mjd_min, self.mjd_max, rng);
-
-            let e_iso = sample_log_uniform(1e50, 1e54, rng);
-            let theta_obs = sample_gaussian_clamped(0.1, 0.1, 0.0, 1.0, rng);
-            let n_ism = sample_log_uniform(1e-4, 1.0, rng);
-
-            // Derived broken-power-law shape keys for ParametricModel(Afterglow) without altering RNG draws.
-            let theta_c = 0.08_f64;
-            let theta_eff = (theta_c * theta_c + theta_obs * theta_obs).sqrt();
-            let t_b = (0.5
-                * (e_iso / 1e52).powf(1.0 / 3.0)
-                * (n_ism / 0.01).powf(-1.0 / 3.0)
-                * (theta_eff / 0.1).powf(8.0 / 3.0))
-            .clamp(0.55, 30.0);
-            let alpha1 = -0.8 - 1.4 * (theta_obs - theta_c).clamp(0.0, 0.8);
-            let alpha2 = 1.2 + 0.9 * (theta_obs / 0.4).clamp(0.0, 1.0);
-
-            let mut params = HashMap::new();
-            params.insert("E_iso".to_string(), e_iso);
-            params.insert("theta_obs".to_string(), theta_obs);
-            params.insert("n_ism".to_string(), n_ism);
-            params.insert("t_b".to_string(), t_b);
-            params.insert("alpha1".to_string(), alpha1);
-            params.insert("alpha2".to_string(), alpha2);
-
-            instances.push(TransientInstance {
-                coord: SkyCoord::new(ra, dec),
-                z,
-                d_l,
-                t_exp,
-                peak_abs_mag: sample_gaussian_clamped(
-                    self.peak_abs_mag,
-                    2.0,
-                    self.peak_abs_mag - 5.0,
-                    self.peak_abs_mag + 5.0,
-                    rng,
-                ),
-                transient_type: TransientType::Afterglow,
-                model_params: params,
-                mw_extinction_av: mw_extinction_av(ra, dec),
-                host_extinction_av: sample_gaussian_clamped(0.1, 0.2, 0.0, 2.0, rng),
-            });
-        }
-        instances
+        generate_two_pass(
+            n,
+            |_| {
+                let (z, d_c, ra_u, sin_dec_u, t_exp_u) =
+                    draw_base_scalars(self.z_max, &self.cosmology, envelope, rng);
+                let e_iso = sample_log_uniform(1e50, 1e54, rng);
+                let theta_obs = sample_gaussian_clamped(0.1, 0.1, 0.0, 1.0, rng);
+                let n_ism = sample_log_uniform(1e-4, 1.0, rng);
+                let peak = sample_gaussian_clamped(
+                    self.peak_abs_mag, 2.0, self.peak_abs_mag - 5.0, self.peak_abs_mag + 5.0, rng,
+                );
+                let host_av = sample_gaussian_clamped(0.1, 0.2, 0.0, 2.0, rng);
+                (z, d_c, ra_u, sin_dec_u, t_exp_u, e_iso, theta_obs, n_ism, peak, host_av)
+            },
+            |(z, d_c, ra_u, sin_dec_u, t_exp_u, e_iso, theta_obs, n_ism, peak, host_av)| {
+                let theta_c = 0.08_f64;
+                let theta_eff = (theta_c * theta_c + theta_obs * theta_obs).sqrt();
+                let t_b = (0.5
+                    * (e_iso / 1e52).powf(1.0 / 3.0)
+                    * (n_ism / 0.01).powf(-1.0 / 3.0)
+                    * (theta_eff / 0.1).powf(8.0 / 3.0))
+                .clamp(0.55, 30.0);
+                let alpha1 = -0.8 - 1.4 * (theta_obs - theta_c).clamp(0.0, 0.8);
+                let alpha2 = 1.2 + 0.9 * (theta_obs / 0.4).clamp(0.0, 1.0);
+                build_instance(
+                    d_c, z, ra_u, sin_dec_u, t_exp_u, self.mjd_min, self.mjd_max,
+                    peak, host_av, TransientType::Afterglow,
+                    [
+                        ("E_iso", e_iso), ("theta_obs", theta_obs), ("n_ism", n_ism),
+                        ("t_b", t_b), ("alpha1", alpha1), ("alpha2", alpha2),
+                    ],
+                )
+            },
+        )
     }
 
-    fn volumetric_rate(&self) -> f64 {
-        self.rate
-    }
-
-    fn transient_type(&self) -> TransientType {
-        TransientType::Afterglow
-    }
-
-    fn z_max(&self) -> f64 {
-        self.z_max
-    }
+    pop_meta_methods!(TransientType::Afterglow);
 }
 
 /// Relativistic shocked cocoon cooling emission from choked/structured relativistic jets.
@@ -1357,88 +1171,50 @@ pub struct ShockedCocoonPopulation {
     pub cosmology: Cosmology,
 }
 
-impl ShockedCocoonPopulation {
-    pub fn new(rate: f64, z_max: f64, peak_abs_mag: f64, mjd_min: f64, mjd_max: f64) -> Self {
-        Self {
-            rate,
-            z_max,
-            peak_abs_mag,
-            mjd_min,
-            mjd_max,
-            cosmology: Cosmology::default(),
-        }
-    }
-}
-
 impl PopulationGenerator for ShockedCocoonPopulation {
     fn generate(&self, n: usize, rng: &mut dyn rand::RngCore) -> Vec<TransientInstance> {
         let envelope = distributions::max_dvdz(self.z_max, &self.cosmology);
-        let mut instances = Vec::with_capacity(n);
-        for _ in 0..n {
-            let z = sample_redshift_volumetric(self.z_max, &self.cosmology, envelope, rng);
-            let d_l = self.cosmology.luminosity_distance(z);
-            let (ra, dec) = sample_isotropic_sky(rng);
-            let t_exp = sample_explosion_time(self.mjd_min, self.mjd_max, rng);
-
-            let mut params = HashMap::new();
-            params.insert("log10_mej".to_string(), sample_log_uniform(1e-3, 0.1, rng).log10());
-            params.insert("log10_vej".to_string(), sample_log_uniform(0.10, 0.40, rng).log10());
-            params.insert("eta".to_string(), sample_gaussian_clamped(1.5, 0.5, 1.0, 3.0, rng));
-            params.insert("log10_tshock".to_string(), sample_gaussian_clamped(2.2, 0.4, 1.5, 3.0, rng));
-            params.insert("shocked_fraction".to_string(), sample_gaussian_clamped(0.15, 0.05, 0.05, 0.30, rng));
-            params.insert("cos_theta_cocoon".to_string(), sample_gaussian_clamped(0.85, 0.08, 0.70, 0.98, rng));
-            params.insert("log10_kappa".to_string(), sample_gaussian_clamped(-0.47, 0.15, -1.0, 0.5, rng));
-
-            // Light-curve timescales for the Bazin shape (ParametricModel's default for this
-            // type). No parametric model reads the physical keys above, so derive the photon
-            // diffusion time of the cocoon ejecta from them, t_d = sqrt(kappa M / (4 pi c v))
-            // (Piro & Kollmeier 2018), and set the half-light times to 0.5 t_d (rise) and t_d
-            // (fade): a fast, cooling-envelope-like transient peaking within about a day.
-            let t_diff_days = {
-                let m_g = 10f64.powf(params["log10_mej"]) * 1.989e33;
-                let v_cms = 10f64.powf(params["log10_vej"]) * 2.998e10;
-                let kappa = 10f64.powf(params["log10_kappa"]);
-                (kappa * m_g / (4.0 * std::f64::consts::PI * 2.998e10 * v_cms)).sqrt() / 86400.0
-            }
-            .clamp(0.05, 10.0);
-            let (tau_rise, tau_fall) = bazin_taus_from_half_times(0.5 * t_diff_days, t_diff_days);
-            params.insert("t_half_rise".to_string(), 0.5 * t_diff_days);
-            params.insert("t_half_fade".to_string(), t_diff_days);
-            params.insert("trise".to_string(), tau_rise);
-            params.insert("tfall".to_string(), tau_fall);
-
-            instances.push(TransientInstance {
-                coord: SkyCoord::new(ra, dec),
-                z,
-                d_l,
-                t_exp,
-                peak_abs_mag: sample_gaussian_clamped(
-                    self.peak_abs_mag,
-                    0.8,
-                    self.peak_abs_mag - 2.5,
-                    self.peak_abs_mag + 2.5,
-                    rng,
-                ),
-                transient_type: TransientType::ShockedCocoon,
-                model_params: params,
-                mw_extinction_av: mw_extinction_av(ra, dec),
-                host_extinction_av: sample_gaussian_clamped(0.15, 0.2, 0.0, 2.0, rng),
-            });
-        }
-        instances
+        generate_two_pass(
+            n,
+            |_| {
+                let (z, d_c, ra_u, sin_dec_u, t_exp_u) =
+                    draw_base_scalars(self.z_max, &self.cosmology, envelope, rng);
+                let log10_mej = sample_log_uniform(1e-3, 0.1, rng).log10();
+                let log10_vej = sample_log_uniform(0.10, 0.40, rng).log10();
+                let eta = sample_gaussian_clamped(1.5, 0.5, 1.0, 3.0, rng);
+                let log10_tshock = sample_gaussian_clamped(2.2, 0.4, 1.5, 3.0, rng);
+                let shocked_fraction = sample_gaussian_clamped(0.15, 0.05, 0.05, 0.30, rng);
+                let cos_theta_cocoon = sample_gaussian_clamped(0.85, 0.08, 0.70, 0.98, rng);
+                let log10_kappa = sample_gaussian_clamped(-0.47, 0.15, -1.0, 0.5, rng);
+                let peak = sample_gaussian_clamped(
+                    self.peak_abs_mag, 0.8, self.peak_abs_mag - 2.5, self.peak_abs_mag + 2.5, rng,
+                );
+                let host_av = sample_gaussian_clamped(0.15, 0.2, 0.0, 2.0, rng);
+                (z, d_c, ra_u, sin_dec_u, t_exp_u, log10_mej, log10_vej, eta, log10_tshock, shocked_fraction, cos_theta_cocoon, log10_kappa, peak, host_av)
+            },
+            |(z, d_c, ra_u, sin_dec_u, t_exp_u, log10_mej, log10_vej, eta, log10_tshock, shocked_fraction, cos_theta_cocoon, log10_kappa, peak, host_av)| {
+                let m_g = 10f64.powf(log10_mej) * 1.989e33;
+                let v_cms = 10f64.powf(log10_vej) * 2.998e10;
+                let kappa = 10f64.powf(log10_kappa);
+                let t_diff_days = ((kappa * m_g / (4.0 * std::f64::consts::PI * 2.998e10 * v_cms)).sqrt() / 86400.0)
+                    .clamp(0.05, 10.0);
+                let (tau_rise, tau_fall) = bazin_taus_from_half_times(0.5 * t_diff_days, t_diff_days);
+                build_instance(
+                    d_c, z, ra_u, sin_dec_u, t_exp_u, self.mjd_min, self.mjd_max,
+                    peak, host_av, TransientType::ShockedCocoon,
+                    [
+                        ("log10_mej", log10_mej), ("log10_vej", log10_vej), ("eta", eta),
+                        ("log10_tshock", log10_tshock), ("shocked_fraction", shocked_fraction),
+                        ("cos_theta_cocoon", cos_theta_cocoon), ("log10_kappa", log10_kappa),
+                        ("t_half_rise", 0.5 * t_diff_days), ("t_half_fade", t_diff_days),
+                        ("trise", tau_rise), ("tfall", tau_fall),
+                    ],
+                )
+            },
+        )
     }
 
-    fn volumetric_rate(&self) -> f64 {
-        self.rate
-    }
-
-    fn transient_type(&self) -> TransientType {
-        TransientType::ShockedCocoon
-    }
-
-    fn z_max(&self) -> f64 {
-        self.z_max
-    }
+    pop_meta_methods!(TransientType::ShockedCocoon);
 }
 
 /// Subluminous Type Iax supernovae (e.g. SN 2002cx, SN 2008ha).
@@ -1462,81 +1238,42 @@ pub struct SupernovaIaxPopulation {
     pub cosmology: Cosmology,
 }
 
-impl SupernovaIaxPopulation {
-    pub fn new(rate: f64, z_max: f64, peak_abs_mag: f64, mjd_min: f64, mjd_max: f64) -> Self {
-        Self {
-            rate,
-            z_max,
-            peak_abs_mag,
-            mjd_min,
-            mjd_max,
-            cosmology: Cosmology::default(),
-        }
-    }
-}
-
 impl PopulationGenerator for SupernovaIaxPopulation {
     fn generate(&self, n: usize, rng: &mut dyn rand::RngCore) -> Vec<TransientInstance> {
         let envelope = distributions::max_dvdz(self.z_max, &self.cosmology);
-        let mut instances = Vec::with_capacity(n);
-        for _ in 0..n {
-            let z = sample_redshift_volumetric(self.z_max, &self.cosmology, envelope, rng);
-            let d_l = self.cosmology.luminosity_distance(z);
-            let (ra, dec) = sample_isotropic_sky(rng);
-            let t_exp = sample_explosion_time(self.mjd_min, self.mjd_max, rng);
-
-            let mut params = HashMap::new();
-            let m_ni = sample_uniform(0.005, 0.08, rng);
-            let v_ej = sample_uniform(2000.0, 6000.0, rng);
-            let m_ej = sample_uniform(0.10, 0.50, rng);
-            let t_rise = sample_uniform(6.0, 14.0, rng);
-            let t_fall = sample_uniform(12.0, 25.0, rng);
-
-            params.insert("m_ni".to_string(), m_ni);
-            params.insert("v_ej".to_string(), v_ej);
-            params.insert("m_ej".to_string(), m_ej);
-            params.insert("t_rise".to_string(), t_rise);
-            params.insert("t_fall".to_string(), t_fall);
-
-            // Villar shape (ParametricModel's default for this type). The Villar mapping reads
-            // tau_rise / tau_fall / gamma, so these used to be ignored apart from beta, and with
-            // the default 27 d plateau a beta above 0.037 per day drove the flux through zero.
-            let beta = sample_uniform(0.01, 0.04, rng);
-            let gamma = sample_uniform(10.0, 25.0, rng);
-            insert_villar_from_rise_time(&mut params, t_rise, t_fall, gamma, beta);
-
-            instances.push(TransientInstance {
-                coord: SkyCoord::new(ra, dec),
-                z,
-                d_l,
-                t_exp,
-                peak_abs_mag: sample_gaussian_clamped(
-                    self.peak_abs_mag,
-                    1.0,
-                    -18.0,
-                    -13.0,
-                    rng,
-                ),
-                transient_type: TransientType::SupernovaIax,
-                model_params: params,
-                mw_extinction_av: mw_extinction_av(ra, dec),
-                host_extinction_av: sample_gaussian_clamped(0.15, 0.25, 0.0, 2.5, rng),
-            });
-        }
-        instances
+        generate_two_pass(
+            n,
+            |_| {
+                let (z, d_c, ra_u, sin_dec_u, t_exp_u) =
+                    draw_base_scalars(self.z_max, &self.cosmology, envelope, rng);
+                let m_ni = sample_uniform(0.005, 0.08, rng);
+                let v_ej = sample_uniform(2000.0, 6000.0, rng);
+                let m_ej = sample_uniform(0.10, 0.50, rng);
+                let t_rise = sample_uniform(6.0, 14.0, rng);
+                let t_fall = sample_uniform(12.0, 25.0, rng);
+                let beta = sample_uniform(0.01, 0.04, rng);
+                let gamma = sample_uniform(10.0, 25.0, rng);
+                let peak = sample_gaussian_clamped(self.peak_abs_mag, 1.0, -18.0, -13.0, rng);
+                let host_av = sample_gaussian_clamped(0.15, 0.25, 0.0, 2.5, rng);
+                (z, d_c, ra_u, sin_dec_u, t_exp_u, m_ni, v_ej, m_ej, t_rise, t_fall, beta, gamma, peak, host_av)
+            },
+            |(z, d_c, ra_u, sin_dec_u, t_exp_u, m_ni, v_ej, m_ej, t_rise, t_fall, beta, gamma, peak, host_av)| {
+                let (tau_rise, beta_cap) = villar_params_from_rise_time(t_rise, t_fall, gamma, beta);
+                build_instance(
+                    d_c, z, ra_u, sin_dec_u, t_exp_u, self.mjd_min, self.mjd_max,
+                    peak, host_av, TransientType::SupernovaIax,
+                    [
+                        ("m_ni", m_ni), ("v_ej", v_ej), ("m_ej", m_ej),
+                        ("t_rise", t_rise), ("t_fall", t_fall),
+                        ("tau_rise", tau_rise), ("tau_fall", t_fall),
+                        ("gamma", gamma), ("beta", beta_cap),
+                    ],
+                )
+            },
+        )
     }
 
-    fn volumetric_rate(&self) -> f64 {
-        self.rate
-    }
-
-    fn transient_type(&self) -> TransientType {
-        TransientType::SupernovaIax
-    }
-
-    fn z_max(&self) -> f64 {
-        self.z_max
-    }
+    pop_meta_methods!(TransientType::SupernovaIax);
 }
 
 /// Supernovae interacting with dense circumstellar media (CSM).
@@ -1585,66 +1322,45 @@ impl CsmInteractionPopulation {
 impl PopulationGenerator for CsmInteractionPopulation {
     fn generate(&self, n: usize, rng: &mut dyn rand::RngCore) -> Vec<TransientInstance> {
         let envelope = distributions::max_dvdz(self.z_max, &self.cosmology);
-        let mut instances = Vec::with_capacity(n);
-        for _ in 0..n {
-            let z = sample_redshift_volumetric(self.z_max, &self.cosmology, envelope, rng);
-            let d_l = self.cosmology.luminosity_distance(z);
-            let (ra, dec) = sample_isotropic_sky(rng);
-            let t_exp = sample_explosion_time(self.mjd_min, self.mjd_max, rng);
-
-            let mut params = HashMap::new();
-            params.insert("log10_mej".to_string(), sample_uniform(-0.3, 0.7, rng));
-            params.insert("log10_csm_mass".to_string(), sample_uniform(-1.5, 0.2, rng));
-            params.insert("log10_vej".to_string(), sample_uniform(3.7, 4.2, rng));
-            params.insert("eta".to_string(), sample_gaussian_clamped(1.5, 0.4, 0.5, 2.5, rng));
-            params.insert("log10_rho".to_string(), sample_gaussian_clamped(-13.0, 0.5, -14.5, -11.5, rng));
-            params.insert("log10_r0".to_string(), sample_gaussian_clamped(1.0, 0.3, 0.5, 1.8, rng));
-            params.insert("log10_kappa".to_string(), sample_gaussian_clamped(-0.47, 0.1, -0.8, -0.2, rng));
-
-            // Villar shape (ParametricModel's default for this type): rise time to peak,
-            // exponential decline time, plateau slope and duration. The Villar mapping reads
-            // tau_rise / tau_fall / gamma, so these used to be ignored apart from beta, and with
-            // the default 27 d plateau a beta above 0.037 per day drove the flux through zero.
-            let t_rise = sample_uniform(2.0, 8.0, rng);
-            let t_fall = sample_uniform(8.0, 25.0, rng);
-            let beta = sample_uniform(0.01, 0.05, rng);
-            let gamma = sample_uniform(5.0, 20.0, rng);
-            params.insert("t_rise".to_string(), t_rise);
-            params.insert("t_fall".to_string(), t_fall);
-            insert_villar_from_rise_time(&mut params, t_rise, t_fall, gamma, beta);
-
-            instances.push(TransientInstance {
-                coord: SkyCoord::new(ra, dec),
-                z,
-                d_l,
-                t_exp,
-                peak_abs_mag: sample_gaussian_clamped(
-                    self.peak_abs_mag,
-                    0.8,
-                    -20.0,
-                    -15.0,
-                    rng,
-                ),
-                transient_type: TransientType::CsmInteraction,
-                model_params: params,
-                mw_extinction_av: mw_extinction_av(ra, dec),
-                host_extinction_av: sample_gaussian_clamped(0.15, 0.25, 0.0, 2.5, rng),
-            });
-        }
-        instances
+        generate_two_pass(
+            n,
+            |_| {
+                let (z, d_c, ra_u, sin_dec_u, t_exp_u) =
+                    draw_base_scalars(self.z_max, &self.cosmology, envelope, rng);
+                let log10_mej = sample_uniform(-0.3, 0.7, rng);
+                let log10_csm_mass = sample_uniform(-1.5, 0.2, rng);
+                let log10_vej = sample_uniform(3.7, 4.2, rng);
+                let eta = sample_gaussian_clamped(1.5, 0.4, 0.5, 2.5, rng);
+                let log10_rho = sample_gaussian_clamped(-13.0, 0.5, -14.5, -11.5, rng);
+                let log10_r0 = sample_gaussian_clamped(1.0, 0.3, 0.5, 1.8, rng);
+                let log10_kappa = sample_gaussian_clamped(-0.47, 0.1, -0.8, -0.2, rng);
+                let t_rise = sample_uniform(2.0, 8.0, rng);
+                let t_fall = sample_uniform(8.0, 25.0, rng);
+                let beta = sample_uniform(0.01, 0.05, rng);
+                let gamma = sample_uniform(5.0, 20.0, rng);
+                let peak = sample_gaussian_clamped(self.peak_abs_mag, 0.8, -20.0, -15.0, rng);
+                let host_av = sample_gaussian_clamped(0.15, 0.25, 0.0, 2.5, rng);
+                (z, d_c, ra_u, sin_dec_u, t_exp_u, log10_mej, log10_csm_mass, log10_vej, eta, log10_rho, log10_r0, log10_kappa, t_rise, t_fall, beta, gamma, peak, host_av)
+            },
+            |(z, d_c, ra_u, sin_dec_u, t_exp_u, log10_mej, log10_csm_mass, log10_vej, eta, log10_rho, log10_r0, log10_kappa, t_rise, t_fall, beta, gamma, peak, host_av)| {
+                let (tau_rise, beta_cap) = villar_params_from_rise_time(t_rise, t_fall, gamma, beta);
+                build_instance(
+                    d_c, z, ra_u, sin_dec_u, t_exp_u, self.mjd_min, self.mjd_max,
+                    peak, host_av, TransientType::CsmInteraction,
+                    [
+                        ("log10_mej", log10_mej), ("log10_csm_mass", log10_csm_mass),
+                        ("log10_vej", log10_vej), ("eta", eta),
+                        ("log10_rho", log10_rho), ("log10_r0", log10_r0),
+                        ("log10_kappa", log10_kappa), ("t_rise", t_rise),
+                        ("t_fall", t_fall), ("tau_rise", tau_rise),
+                        ("tau_fall", t_fall), ("gamma", gamma), ("beta", beta_cap),
+                    ],
+                )
+            },
+        )
     }
 
-    fn volumetric_rate(&self) -> f64 {
-        self.rate
-    }
-
-    fn transient_type(&self) -> TransientType {
-        TransientType::CsmInteraction
-    }
-
-    fn z_max(&self) -> f64 {
-        self.z_max
-    }
+    pop_meta_methods!(TransientType::CsmInteraction);
 
     fn rate_evolution(&self, z: f64) -> f64 {
         if self.use_rate_evolution {

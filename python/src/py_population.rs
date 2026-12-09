@@ -202,201 +202,43 @@ impl PyFixedBu2026KilonovaPopulation {
     }
 }
 
-/// Python wrapper for SupernovaIaPopulation.
-#[pyclass]
-#[pyo3(name = "SupernovaIaPopulation")]
-pub struct PySupernovaIaPopulation {
-    pub(crate) rate: f64,
-    pub(crate) z_max: f64,
-    pub(crate) peak_abs_mag: f64,
-}
-
-#[pymethods]
-impl PySupernovaIaPopulation {
-    #[new]
-    #[pyo3(signature = (rate=30000.0, z_max=1.0, peak_abs_mag=-19.3))]
-    fn new(rate: f64, z_max: f64, peak_abs_mag: f64) -> Self {
-        Self {
-            rate,
-            z_max,
-            peak_abs_mag,
+/// Define a PyO3 wrapper around a Rust population taking `(rate, z_max, peak_abs_mag)`.
+macro_rules! py_peak_mag_population {
+    ($py_struct:ident, $py_name:literal, $rust_struct:path, $rate_def:expr, $z_def:expr, $mag_def:expr, $doc:literal) => {
+        #[doc = $doc]
+        #[pyclass]
+        #[pyo3(name = $py_name)]
+        pub struct $py_struct {
+            pub(crate) rate: f64,
+            pub(crate) z_max: f64,
+            pub(crate) peak_abs_mag: f64,
         }
-    }
-}
 
-impl PySupernovaIaPopulation {
-    pub fn to_generator(&self, mjd_min: f64, mjd_max: f64) -> SupernovaIaPopulation {
-        SupernovaIaPopulation::new(self.rate, self.z_max, self.peak_abs_mag, mjd_min, mjd_max)
-    }
-}
-
-/// Python wrapper for SupernovaIIPopulation.
-#[pyclass]
-#[pyo3(name = "SupernovaIIPopulation")]
-pub struct PySupernovaIIPopulation {
-    pub(crate) rate: f64,
-    pub(crate) z_max: f64,
-    pub(crate) peak_abs_mag: f64,
-}
-
-#[pymethods]
-impl PySupernovaIIPopulation {
-    #[new]
-    #[pyo3(signature = (rate=70000.0, z_max=0.5, peak_abs_mag=-17.0))]
-    fn new(rate: f64, z_max: f64, peak_abs_mag: f64) -> Self {
-        Self {
-            rate,
-            z_max,
-            peak_abs_mag,
+        #[pymethods]
+        impl $py_struct {
+            #[new]
+            #[pyo3(signature = (rate=$rate_def, z_max=$z_def, peak_abs_mag=$mag_def))]
+            fn new(rate: f64, z_max: f64, peak_abs_mag: f64) -> Self {
+                Self { rate, z_max, peak_abs_mag }
+            }
         }
-    }
-}
 
-impl PySupernovaIIPopulation {
-    pub fn to_generator(&self, mjd_min: f64, mjd_max: f64) -> SupernovaIIPopulation {
-        SupernovaIIPopulation::new(self.rate, self.z_max, self.peak_abs_mag, mjd_min, mjd_max)
-    }
-}
-
-/// Python wrapper for SupernovaIbcPopulation.
-#[pyclass]
-#[pyo3(name = "SupernovaIbcPopulation")]
-pub struct PySupernovaIbcPopulation {
-    pub(crate) rate: f64,
-    pub(crate) z_max: f64,
-    pub(crate) peak_abs_mag: f64,
-}
-
-#[pymethods]
-impl PySupernovaIbcPopulation {
-    #[new]
-    #[pyo3(signature = (rate=25000.0, z_max=0.3, peak_abs_mag=-17.5))]
-    fn new(rate: f64, z_max: f64, peak_abs_mag: f64) -> Self {
-        Self {
-            rate,
-            z_max,
-            peak_abs_mag,
+        impl $py_struct {
+            pub fn to_generator(&self, mjd_min: f64, mjd_max: f64) -> $rust_struct {
+                <$rust_struct>::new(self.rate, self.z_max, self.peak_abs_mag, mjd_min, mjd_max)
+            }
         }
-    }
+    };
 }
 
-impl PySupernovaIbcPopulation {
-    pub fn to_generator(&self, mjd_min: f64, mjd_max: f64) -> SupernovaIbcPopulation {
-        SupernovaIbcPopulation::new(self.rate, self.z_max, self.peak_abs_mag, mjd_min, mjd_max)
-    }
-}
+py_peak_mag_population!(PySupernovaIaPopulation, "SupernovaIaPopulation", SupernovaIaPopulation, 30000.0, 1.0, -19.3, "Python wrapper for SupernovaIaPopulation.");
+py_peak_mag_population!(PySupernovaIIPopulation, "SupernovaIIPopulation", SupernovaIIPopulation, 70000.0, 0.5, -17.0, "Python wrapper for SupernovaIIPopulation.");
+py_peak_mag_population!(PySupernovaIbcPopulation, "SupernovaIbcPopulation", SupernovaIbcPopulation, 25000.0, 0.3, -17.5, "Python wrapper for SupernovaIbcPopulation.");
+py_peak_mag_population!(PyAfterglowPopulation, "AfterglowPopulation", AfterglowPopulation, 1.0, 1.0, -22.0, "Python wrapper for AfterglowPopulation.");
+py_peak_mag_population!(PySupernovaIIbPopulation, "SupernovaIIbPopulation", SupernovaIIbPopulation, 1200.0, 0.15, -16.5, "Python wrapper for SupernovaIIbPopulation.");
+py_peak_mag_population!(PyShockedCocoonPopulation, "ShockedCocoonPopulation", ShockedCocoonPopulation, 30.0, 0.30, -16.0, "Python wrapper for ShockedCocoonPopulation.");
+py_peak_mag_population!(PySupernovaIaxPopulation, "SupernovaIaxPopulation", SupernovaIaxPopulation, 3000.0, 0.20, -15.0, "Python wrapper for SupernovaIaxPopulation.");
 
-/// Python wrapper for AfterglowPopulation.
-#[pyclass]
-#[pyo3(name = "AfterglowPopulation")]
-pub struct PyAfterglowPopulation {
-    pub(crate) rate: f64,
-    pub(crate) z_max: f64,
-    pub(crate) peak_abs_mag: f64,
-}
-
-#[pymethods]
-impl PyAfterglowPopulation {
-    #[new]
-    #[pyo3(signature = (rate=1.0, z_max=1.0, peak_abs_mag=-22.0))]
-    fn new(rate: f64, z_max: f64, peak_abs_mag: f64) -> Self {
-        Self {
-            rate,
-            z_max,
-            peak_abs_mag,
-        }
-    }
-}
-
-impl PyAfterglowPopulation {
-    pub fn to_generator(&self, mjd_min: f64, mjd_max: f64) -> AfterglowPopulation {
-        AfterglowPopulation::new(self.rate, self.z_max, self.peak_abs_mag, mjd_min, mjd_max)
-    }
-}
-
-/// Python wrapper for SupernovaIIbPopulation.
-#[pyclass]
-#[pyo3(name = "SupernovaIIbPopulation")]
-pub struct PySupernovaIIbPopulation {
-    pub(crate) rate: f64,
-    pub(crate) z_max: f64,
-    pub(crate) peak_abs_mag: f64,
-}
-
-#[pymethods]
-impl PySupernovaIIbPopulation {
-    #[new]
-    #[pyo3(signature = (rate=1200.0, z_max=0.15, peak_abs_mag=-16.5))]
-    fn new(rate: f64, z_max: f64, peak_abs_mag: f64) -> Self {
-        Self {
-            rate,
-            z_max,
-            peak_abs_mag,
-        }
-    }
-}
-
-impl PySupernovaIIbPopulation {
-    pub fn to_generator(&self, mjd_min: f64, mjd_max: f64) -> SupernovaIIbPopulation {
-        SupernovaIIbPopulation::new(self.rate, self.z_max, self.peak_abs_mag, mjd_min, mjd_max)
-    }
-}
-
-/// Python wrapper for ShockedCocoonPopulation.
-#[pyclass]
-#[pyo3(name = "ShockedCocoonPopulation")]
-pub struct PyShockedCocoonPopulation {
-    pub(crate) rate: f64,
-    pub(crate) z_max: f64,
-    pub(crate) peak_abs_mag: f64,
-}
-
-#[pymethods]
-impl PyShockedCocoonPopulation {
-    #[new]
-    #[pyo3(signature = (rate=30.0, z_max=0.30, peak_abs_mag=-16.0))]
-    fn new(rate: f64, z_max: f64, peak_abs_mag: f64) -> Self {
-        Self {
-            rate,
-            z_max,
-            peak_abs_mag,
-        }
-    }
-}
-
-impl PyShockedCocoonPopulation {
-    pub fn to_generator(&self, mjd_min: f64, mjd_max: f64) -> survey_sim::population::generator::ShockedCocoonPopulation {
-        survey_sim::population::generator::ShockedCocoonPopulation::new(self.rate, self.z_max, self.peak_abs_mag, mjd_min, mjd_max)
-    }
-}
-
-/// Python wrapper for SupernovaIaxPopulation.
-#[pyclass]
-#[pyo3(name = "SupernovaIaxPopulation")]
-pub struct PySupernovaIaxPopulation {
-    pub(crate) rate: f64,
-    pub(crate) z_max: f64,
-    pub(crate) peak_abs_mag: f64,
-}
-
-#[pymethods]
-impl PySupernovaIaxPopulation {
-    #[new]
-    #[pyo3(signature = (rate=3000.0, z_max=0.20, peak_abs_mag=-15.0))]
-    fn new(rate: f64, z_max: f64, peak_abs_mag: f64) -> Self {
-        Self {
-            rate,
-            z_max,
-            peak_abs_mag,
-        }
-    }
-}
-
-impl PySupernovaIaxPopulation {
-    pub fn to_generator(&self, mjd_min: f64, mjd_max: f64) -> survey_sim::population::generator::SupernovaIaxPopulation {
-        survey_sim::population::generator::SupernovaIaxPopulation::new(self.rate, self.z_max, self.peak_abs_mag, mjd_min, mjd_max)
-    }
-}
 
 /// Python wrapper for CsmInteractionPopulation.
 #[pyclass]
@@ -482,69 +324,56 @@ impl PyTdePopulation {
     }
 }
 
-/// Python wrapper for FbotPopulation.
-#[pyclass]
-#[pyo3(name = "FbotPopulation")]
-pub struct PyFbotPopulation {
-    pub(crate) rate: f64,
-    pub(crate) z_max: f64,
-    pub(crate) peak_abs_mag: f64,
-}
+py_peak_mag_population!(PyFbotPopulation, "FbotPopulation", FbotPopulation, 65.0, 0.3, -18.7, "Python wrapper for FbotPopulation.");
 
-#[pymethods]
-impl PyFbotPopulation {
-    #[new]
-    #[pyo3(signature = (rate=65.0, z_max=0.3, peak_abs_mag=-18.7))]
-    fn new(rate: f64, z_max: f64, peak_abs_mag: f64) -> Self {
-        Self {
-            rate,
-            z_max,
-            peak_abs_mag,
+macro_rules! py_grb_csv_population {
+    ($py_name:ident, $cls_str:literal, $rust_ty:ty, $rate_def:expr, $z_def:expr, $doc:literal) => {
+        #[doc = $doc]
+        #[pyclass]
+        #[pyo3(name = $cls_str)]
+        pub struct $py_name {
+            pub(crate) csv_path: String,
+            pub(crate) rate: f64,
+            pub(crate) z_max: f64,
         }
-    }
-}
 
-impl PyFbotPopulation {
-    pub fn to_generator(&self, mjd_min: f64, mjd_max: f64) -> FbotPopulation {
-        FbotPopulation::new(self.rate, self.z_max, self.peak_abs_mag, mjd_min, mjd_max)
-    }
-}
-
-/// Python wrapper for GrbPopulation (blastwave afterglow from CSV catalog).
-#[pyclass]
-#[pyo3(name = "GrbPopulation")]
-pub struct PyGrbPopulation {
-    pub(crate) csv_path: String,
-    pub(crate) rate: f64,
-    pub(crate) z_max: f64,
-}
-
-#[pymethods]
-impl PyGrbPopulation {
-    #[new]
-    #[pyo3(signature = (csv_path, rate=1.0, z_max=6.0))]
-    fn new(csv_path: &str, rate: f64, z_max: f64) -> Self {
-        Self {
-            csv_path: csv_path.to_string(),
-            rate,
-            z_max,
+        #[pymethods]
+        impl $py_name {
+            #[new]
+            #[pyo3(signature = (csv_path, rate=$rate_def, z_max=$z_def))]
+            fn new(csv_path: &str, rate: f64, z_max: f64) -> Self {
+                Self {
+                    csv_path: csv_path.to_string(),
+                    rate,
+                    z_max,
+                }
+            }
         }
-    }
+
+        impl $py_name {
+            pub fn to_generator(&self, mjd_min: f64, mjd_max: f64) -> PyResult<$rust_ty> {
+                let catalog = GrbCatalog::from_csv(&self.csv_path)
+                    .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
+                Ok(<$rust_ty>::new(
+                    Arc::new(catalog),
+                    self.rate,
+                    self.z_max,
+                    mjd_min,
+                    mjd_max,
+                ))
+            }
+        }
+    };
 }
 
-impl PyGrbPopulation {
-    pub fn to_generator(&self, mjd_min: f64, mjd_max: f64) -> PyResult<GrbPopulation> {
-        let catalog = GrbCatalog::from_csv(&self.csv_path)
-            .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
-        Ok(GrbPopulation::new(
-            Arc::new(catalog),
-            self.rate,
-            self.z_max,
-            mjd_min,
-            mjd_max,
-        ))
-    }
-}
+py_grb_csv_population!(
+    PyGrbPopulation,
+    "GrbPopulation",
+    GrbPopulation,
+    1.0,
+    6.0,
+    "Python wrapper for GrbPopulation (blastwave afterglow from CSV catalog)."
+);
 
 /// Python wrapper for OnAxisGrbPopulation (on-axis afterglows from CSV catalog).
 #[pyclass]
@@ -588,41 +417,14 @@ impl PyOnAxisGrbPopulation {
     }
 }
 
-/// Python wrapper for OffAxisGrbPopulation (off-axis/orphan afterglows with volumetric z).
-#[pyclass]
-#[pyo3(name = "OffAxisGrbPopulation")]
-pub struct PyOffAxisGrbPopulation {
-    pub(crate) csv_path: String,
-    pub(crate) rate: f64,
-    pub(crate) z_max: f64,
-}
-
-#[pymethods]
-impl PyOffAxisGrbPopulation {
-    #[new]
-    #[pyo3(signature = (csv_path, rate=800.0, z_max=1.0))]
-    fn new(csv_path: &str, rate: f64, z_max: f64) -> Self {
-        Self {
-            csv_path: csv_path.to_string(),
-            rate,
-            z_max,
-        }
-    }
-}
-
-impl PyOffAxisGrbPopulation {
-    pub fn to_generator(&self, mjd_min: f64, mjd_max: f64) -> PyResult<OffAxisGrbPopulation> {
-        let catalog = GrbCatalog::from_csv(&self.csv_path)
-            .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
-        Ok(OffAxisGrbPopulation::new(
-            Arc::new(catalog),
-            self.rate,
-            self.z_max,
-            mjd_min,
-            mjd_max,
-        ))
-    }
-}
+py_grb_csv_population!(
+    PyOffAxisGrbPopulation,
+    "OffAxisGrbPopulation",
+    OffAxisGrbPopulation,
+    800.0,
+    1.0,
+    "Python wrapper for OffAxisGrbPopulation (off-axis/orphan afterglows with volumetric z)."
+);
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyKilonovaPopulation>()?;
