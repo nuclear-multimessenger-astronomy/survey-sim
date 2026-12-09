@@ -1,5 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::prelude::*;
 
 use survey_sim::lightcurve::blastwave_model::BlastwaveModel;
@@ -140,16 +141,21 @@ pub struct PythonCallbackModel {
     callback: PyObject,
     has_batch: bool,
     has_columnar: bool,
+    min_phase_days: f64,
     max_phase_days: f64,
     apply_host_extinction: bool,
 }
 
 impl PythonCallbackModel {
     pub fn new(callback: PyObject) -> Self {
-        let (has_batch, has_columnar, max_phase_days, apply_host_extinction) =
+        let (has_batch, has_columnar, min_phase_days, max_phase_days, apply_host_extinction) =
             Python::with_gil(|py| {
                 let batch = callback.getattr(py, "batch_predict").is_ok();
                 let columnar = callback.getattr(py, "batch_evaluate_arrays").is_ok();
+                let min_phase = callback
+                    .getattr(py, "min_phase_days")
+                    .and_then(|v| v.extract::<f64>(py))
+                    .unwrap_or(0.0);
                 let max_phase = callback
                     .getattr(py, "max_phase_days")
                     .and_then(|v| v.extract::<f64>(py))
@@ -158,12 +164,13 @@ impl PythonCallbackModel {
                     .getattr(py, "apply_host_extinction")
                     .and_then(|v| v.extract::<bool>(py))
                     .unwrap_or(true);
-                (batch, columnar, max_phase, apply_host)
+                (batch, columnar, min_phase, max_phase, apply_host)
             });
         Self {
             callback,
             has_batch,
             has_columnar,
+            min_phase_days,
             max_phase_days,
             apply_host_extinction,
         }
@@ -290,6 +297,10 @@ impl LightcurveModel for PythonCallbackModel {
         self.max_phase_days
     }
 
+    fn min_phase_days(&self) -> f64 {
+        self.min_phase_days
+    }
+
     fn batch_evaluate(
         &self,
         instances: &[&TransientInstance],
@@ -348,36 +359,51 @@ impl PythonCallbackModel {
                 })
                 .collect();
 
-            // Flatten obs times and bands.
+            // Flatten obs times and collect only unique band names (adapters only inspect `set(obs_bands_flat)`).
             let obs_counts: Vec<i64> = times_mjd.iter().map(|t| t.len() as i64).collect();
-            let obs_times_flat: Vec<f64> = times_mjd.iter().flat_map(|t| t.iter().copied()).collect();
-            let obs_bands_flat: Vec<String> = bands
-                .iter()
-                .flat_map(|b| b.iter().map(|band| band.to_string()))
-                .collect();
+            let total_obs_cap: usize = times_mjd.iter().map(|t| t.len()).sum();
+            let mut obs_times_flat: Vec<f64> = Vec::with_capacity(total_obs_cap);
+            for t in times_mjd {
+                obs_times_flat.extend_from_slice(t);
+            }
+            let mut seen_bands: HashSet<&str> = HashSet::with_capacity(8);
+            let mut unique_bands: Vec<String> = Vec::with_capacity(8);
+            for band_slice in bands {
+                for band in *band_slice {
+                    if seen_bands.insert(band.0.as_str()) {
+                        unique_bands.push(band.0.clone());
+                    }
+                }
+            }
 
-            // Convert to Python objects.
+            // Pass contiguous Rust buffers as zero-copy NumPy 1D arrays.
+            let py_redshifts = PyArray1::from_vec(py, redshifts);
+            let py_dls = PyArray1::from_vec(py, d_ls);
+            let py_peak_mags = PyArray1::from_vec(py, peak_mags);
             let py_param_names = pyo3::types::PyList::new(py, &param_names)
                 .expect("Failed to create param names list");
             let py_param_arrays = pyo3::types::PyList::new(
                 py,
-                param_arrays.iter().map(|a| pyo3::types::PyList::new(py, a).unwrap()),
+                param_arrays.into_iter().map(|a| PyArray1::from_vec(py, a)),
             )
             .expect("Failed to create param arrays list");
+            let py_obs_times = PyArray1::from_vec(py, obs_times_flat);
+            let py_obs_counts = PyArray1::from_vec(py, obs_counts);
+            let py_t_exps = PyArray1::from_vec(py, t_exps);
 
             let result = match self.callback.call_method(
                 py,
                 "batch_evaluate_arrays",
                 (
-                    redshifts,
-                    d_ls,
-                    peak_mags,
+                    py_redshifts,
+                    py_dls,
+                    py_peak_mags,
                     py_param_names,
                     py_param_arrays,
-                    obs_times_flat,
-                    obs_bands_flat,
-                    obs_counts,
-                    t_exps,
+                    py_obs_times,
+                    unique_bands,
+                    py_obs_counts,
+                    py_t_exps,
                 ),
                 None,
             ) {
@@ -401,11 +427,35 @@ impl PythonCallbackModel {
                 }
             };
 
-            let all_times: Vec<f64> = tuple
+            enum FlatBuf<'a> {
+                Numpy(PyReadonlyArray1<'a, f64>, Vec<f64>),
+                Owned(Vec<f64>),
+            }
+            impl<'a> FlatBuf<'a> {
+                fn as_slice(&self) -> &[f64] {
+                    match self {
+                        FlatBuf::Numpy(arr, fallback) => arr.as_slice().unwrap_or(fallback.as_slice()),
+                        FlatBuf::Owned(v) => v.as_slice(),
+                    }
+                }
+            }
+            fn bind_f64_buf<'a>(obj: Bound<'a, PyAny>) -> FlatBuf<'a> {
+                if let Ok(arr) = obj.extract::<PyReadonlyArray1<'a, f64>>() {
+                    if arr.as_slice().is_ok() {
+                        return FlatBuf::Numpy(arr, Vec::new());
+                    }
+                    let fallback = arr.as_array().iter().copied().collect();
+                    return FlatBuf::Owned(fallback);
+                }
+                FlatBuf::Owned(obj.extract::<Vec<f64>>().unwrap_or_default())
+            }
+
+            let all_times_buf = tuple
                 .get_item(0)
-                .and_then(|v| v.extract())
-                .map_err(|e| LightcurveError::PythonError(e.to_string()))
-                .unwrap_or_default();
+                .map(bind_f64_buf)
+                .unwrap_or_else(|_| FlatBuf::Owned(Vec::new()));
+            let all_times = all_times_buf.as_slice();
+
             let mags_dict = match tuple.get_item(1).and_then(|v| {
                 v.downcast::<pyo3::types::PyDict>().map(|d| d.clone()).map_err(|e| e.into())
             }) {
@@ -419,22 +469,23 @@ impl PythonCallbackModel {
             };
             let ret_counts: Vec<i64> = tuple
                 .get_item(2)
-                .and_then(|v| v.extract())
-                .map_err(|e| LightcurveError::PythonError(e.to_string()))
+                .and_then(|v| {
+                    if let Ok(arr) = v.extract::<PyReadonlyArray1<'_, i64>>() {
+                        Ok(arr.as_array().iter().copied().collect())
+                    } else {
+                        v.extract::<Vec<i64>>()
+                    }
+                })
                 .unwrap_or_default();
 
-            // Extract flat magnitude arrays per band.
-            let mut flat_mags: HashMap<String, Vec<f64>> = HashMap::new();
+            // Bind flat magnitude views/vectors per band.
+            let mut flat_mags: Vec<(String, FlatBuf<'_>)> = Vec::with_capacity(mags_dict.len());
             for (key, val) in mags_dict.iter() {
                 let band_name: String = key
                     .extract()
                     .map_err(|e| LightcurveError::PythonError(e.to_string()))
                     .unwrap_or_default();
-                let mags: Vec<f64> = val
-                    .extract()
-                    .map_err(|e| LightcurveError::PythonError(e.to_string()))
-                    .unwrap_or_default();
-                flat_mags.insert(band_name, mags);
+                flat_mags.push((band_name, bind_f64_buf(val)));
             }
 
             // Split flat arrays into per-transient evaluations.
@@ -443,9 +494,10 @@ impl PythonCallbackModel {
                 .map(|i| {
                     let count = ret_counts[i] as usize;
                     let times_slice = all_times[offset..offset + count].to_vec();
-                    let mut mags_per_band = HashMap::new();
-                    for (band, flat) in &flat_mags {
-                        mags_per_band.insert(band.clone(), flat[offset..offset + count].to_vec());
+                    let mut mags_per_band = HashMap::with_capacity(flat_mags.len());
+                    for (band, buf) in &flat_mags {
+                        let s = buf.as_slice();
+                        mags_per_band.insert(band.clone(), s[offset..offset + count].to_vec());
                     }
                     self.apply_extinction(instances[i], &mut mags_per_band);
                     offset += count;

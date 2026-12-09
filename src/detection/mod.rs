@@ -466,15 +466,66 @@ pub fn is_potentially_detectable_with_model(
     criteria: &DetectionCriteria,
     model: Option<&dyn LightcurveModel>,
 ) -> bool {
+    // Apply Galactic latitude cut before model evaluation: applies identically post-detection
+    // and never touches the per-instance deterministic sky-noise RNG seed.
+    if criteria.min_galactic_lat > 0.0
+        && instance.coord.galactic_lat().abs() < criteria.min_galactic_lat
+    {
+        return false;
+    }
+
+    let z_pos = instance.z.max(0.0);
+    let stacked = !criteria.stack_windows_s.is_empty();
+    let (t_lo, t_hi) = if !stacked {
+        if let Some(m) = model {
+            (
+                instance.t_exp + m.min_phase_days().max(0.0) * (1.0 + z_pos),
+                instance.t_exp + m.max_phase_days_for_instance(instance) * (1.0 + z_pos) + 1e-5,
+            )
+        } else {
+            (instance.t_exp, f64::INFINITY)
+        }
+    } else {
+        (instance.t_exp, f64::INFINITY)
+    };
+
+    // Intern up to 16 distinct band names on the stack without allocating Strings.
+    let mut band_names: [&str; 16] = [""; 16];
+    let mut n_interned_bands: usize = 0;
+    let mut active_visits: Vec<(f64, u8)> = Vec::new();
+
     let mut n_post = 0usize;
     let mut deepest_post_obs = f64::NEG_INFINITY;
     for &oi in obs_indices {
         let obs = survey.get(oi);
-        if obs.mjd >= instance.t_exp {
-            n_post += 1;
+        if obs.mjd >= t_lo && obs.mjd <= t_hi {
             let d = survey.depth_at(oi, &instance.coord);
-            if d.is_finite() && d > deepest_post_obs {
-                deepest_post_obs = d;
+            if d.is_finite() && d > 0.0 {
+                n_post += 1;
+                if d > deepest_post_obs {
+                    deepest_post_obs = d;
+                }
+                let bname = obs.band.0.as_str();
+                let mut bid = 15usize;
+                let mut found = false;
+                for (k, existing) in band_names.iter().enumerate().take(n_interned_bands) {
+                    if *existing == bname {
+                        bid = k;
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    if n_interned_bands < 15 {
+                        bid = n_interned_bands;
+                        band_names[n_interned_bands] = bname;
+                        n_interned_bands += 1;
+                    } else {
+                        bid = 15;
+                        n_interned_bands = 16;
+                    }
+                }
+                active_visits.push((obs.mjd, bid as u8));
             }
         }
     }
@@ -483,17 +534,97 @@ pub fn is_potentially_detectable_with_model(
         return false;
     }
 
-    let is_lsst = if let Some(inst) = &survey.instrument {
-        let name = inst.name.to_lowercase();
-        name.contains("rubin") || name.contains("lsst")
-    } else {
-        survey.bands.iter().any(|b| {
-            let name = b.0.to_lowercase();
-            name == "u" || name == "y" || name == "z" || name.starts_with("lsst") || name.starts_with("rubin")
-        })
-    };
+    if criteria.min_detections > 0 && criteria.min_bands > 0 && n_interned_bands < criteria.min_bands {
+        return false;
+    }
 
-    let survey_nominal_depth: f64 = if is_lsst { 25.0 } else { 20.8 };
+    // Check unstacked structural criteria across every possible contiguous time window.
+    if !stacked && criteria.min_detections > 0 && !active_visits.is_empty() {
+        active_visits.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        let mut win_cap = if criteria.max_timespan_days.is_finite() && criteria.max_timespan_days >= 0.0
+        {
+            criteria.max_timespan_days
+        } else {
+            f64::INFINITY
+        };
+        if let Some(rw) = criteria.rolling_window_days {
+            if rw > 0.0 {
+                win_cap = win_cap.min(rw);
+            }
+        }
+
+        let need_min_sep = criteria.min_time_separation_hours > 0.0;
+        let slope_enabled = criteria.min_rise_rate > 0.0 || criteria.min_fade_rate > 0.0;
+        let dedup = criteria.rate_dedup_window_days.max(0.0);
+
+        let mut window_possible = false;
+        let mut b = 0usize;
+        for a in 0..active_visits.len() {
+            if win_cap.is_finite() {
+                let end_lim = active_visits[a].0 + win_cap + 1e-6;
+                while b < active_visits.len() && active_visits[b].0 <= end_lim {
+                    b += 1;
+                }
+            } else {
+                b = active_visits.len();
+            }
+
+            if b - a < criteria.min_detections {
+                continue;
+            }
+            if need_min_sep
+                && (active_visits[b - 1].0 - active_visits[a].0) * 24.0 + 1e-6
+                    < criteria.min_time_separation_hours
+            {
+                continue;
+            }
+
+            let mut counts = [0usize; 16];
+            let mut first_t = [f64::INFINITY; 16];
+            let mut last_t = [f64::NEG_INFINITY; 16];
+            for &(t, bid_u8) in &active_visits[a..b] {
+                let bi = bid_u8 as usize;
+                counts[bi] += 1;
+                if t < first_t[bi] {
+                    first_t[bi] = t;
+                }
+                if t > last_t[bi] {
+                    last_t[bi] = t;
+                }
+            }
+
+            let distinct_bands = counts.iter().take(n_interned_bands).filter(|&&c| c > 0).count();
+            if distinct_bands < criteria.min_bands {
+                continue;
+            }
+            let max_per_band = counts.iter().take(n_interned_bands).copied().max().unwrap_or(0);
+            if max_per_band < criteria.min_per_band {
+                continue;
+            }
+
+            if criteria.require_fast_transient {
+                let early_ok = criteria.early_detection_fast_days > 0.0
+                    && (active_visits[a].0 - instance.t_exp)
+                        < criteria.early_detection_fast_days + 1e-6;
+                let band_pair_ok = slope_enabled
+                    && (0..n_interned_bands)
+                        .any(|bi| counts[bi] >= 2 && (last_t[bi] - first_t[bi]) + 1e-6 >= dedup);
+                if !(early_ok || band_pair_ok) {
+                    continue;
+                }
+            }
+
+            window_possible = true;
+            break;
+        }
+
+        if !window_possible {
+            return false;
+        }
+    }
+
+    let survey_nominal_depth: f64 = survey.nominal_depth();
 
     let effective_depth = if deepest_post_obs > 0.0 && deepest_post_obs.is_finite() {
         deepest_post_obs
@@ -629,13 +760,17 @@ pub fn evaluate_detection_seeded_with_photometry(
         criteria.snr_threshold
     };
 
-    // Identify bands that carry at least one active model prediction (< 90 mag).
-    let active_bands: HashSet<&str> = evaluation
-        .apparent_mags
-        .iter()
-        .filter(|(_, mags)| mags.iter().any(|&m| m.is_finite() && m < 90.0))
-        .map(|(b, _)| b.as_str())
-        .collect();
+    // Identify bands that carry at least one active model prediction (< 90 mag) only when stacking is enabled.
+    let active_bands: HashSet<&str> = if !criteria.stack_windows_s.is_empty() {
+        evaluation
+            .apparent_mags
+            .iter()
+            .filter(|(_, mags)| mags.iter().any(|&m| m.is_finite() && m < 90.0))
+            .map(|(b, _)| b.as_str())
+            .collect()
+    } else {
+        HashSet::new()
+    };
 
     // Pass 1: Sample per-observation (f_obs_ujy, sigma_f_ujy, depth, model_mag, f_true_ujy, is_active)
     // on active post-explosion visits first (preserving identical RNG draw sequence when unstacked).

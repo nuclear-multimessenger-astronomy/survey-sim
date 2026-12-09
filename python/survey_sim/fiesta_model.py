@@ -5,6 +5,7 @@ interpolated to actual survey observation times.
 """
 
 import numpy as np
+import jax
 import jax.numpy as jnp
 
 from fiesta.inference.lightcurve_model import FluxModel
@@ -48,6 +49,49 @@ class FiestaKNModel:
         self.model = FluxModel(name, filters=fiesta_filters)
         self.filters = fiesta_filters
         self.max_phase_days = float(max_phase_days)
+        self.min_phase_days = (
+            max(0.0, float(self.model.times[0]) - 1e-4)
+            if hasattr(self.model, "times") and len(self.model.times) > 0
+            else 0.0
+        )
+
+        # Precompile a zero-ULP optical-sliced vmap predictor for z <= 2.0 when wrapping real
+        # fiesta FluxModel instances (avoids evaluating far-UV/far-IR frequency bins and avoids
+        # XLA recompilation on tail chunks). Falls back cleanly to `model.vpredict` otherwise.
+        self._z_slice_cap = 2.0
+        self._jit_vpredict_sliced = None
+        if all(
+            hasattr(self.model, attr)
+            for attr in ("nus", "times", "Filters", "project_input", "compute_output", "project_output")
+        ):
+            nus_np = np.asarray(self.model.nus, dtype=np.float64)
+            min_f_nu = min(float(np.min(np.asarray(F.nus))) for F in self.model.Filters)
+            max_f_nu = max(float(np.max(np.asarray(F.nus))) for F in self.model.Filters)
+            nu_lo = max(0, int(np.searchsorted(nus_np, min_f_nu) - 2))
+            nu_hi = min(
+                len(nus_np),
+                int(np.searchsorted(nus_np, max_f_nu * (1.0 + self._z_slice_cap)) + 2),
+            )
+            nus_sub = self.model.nus[nu_lo:nu_hi]
+            times_src = self.model.times
+            model = self.model
+
+            @jax.jit
+            def _sliced_vpredict(X_arr, zs, dls):
+                def one(x, z, dl):
+                    y_sub = model.project_output(model.compute_output(model.project_input(x)))[
+                        nu_lo:nu_hi, :
+                    ]
+                    mJys_obs = jnp.power(10.0, y_sub) * (1.0 + z)
+                    nus_obs = nus_sub / (1.0 + z)
+                    times_obs = times_src * (1.0 + z)
+                    mag_abs = jnp.array([F.get_mag(mJys_obs, nus_obs) for F in model.Filters])
+                    mag_app = mag_abs + 5.0 * jnp.log10(dl * 1e5)
+                    return times_obs, mag_app
+
+                return jax.vmap(one)(X_arr, zs, dls)
+
+            self._jit_vpredict_sliced = _sliced_vpredict
 
     def predict(self, params):
         """Evaluate the Bu2026 kilonova model at observation times.
@@ -259,8 +303,7 @@ class FiestaKNModel:
         """
         N = len(redshifts)
         if N == 0:
-            return ([], {}, [])
-
+            return (np.empty(0, dtype=np.float64), {band: [] for band in set(obs_bands_flat)}, np.empty(0, dtype=np.int64))
         redshifts = np.asarray(redshifts, dtype=np.float64)
         d_ls = np.asarray(d_ls, dtype=np.float64)
         t_exps = np.asarray(t_exps, dtype=np.float64)
@@ -269,34 +312,77 @@ class FiestaKNModel:
         param_names = list(param_names)
         param_dict = {name: np.asarray(arr, dtype=np.float64) for name, arr in zip(param_names, param_arrays)}
 
-        # Vectorized parameter mapping
-        X_all = {}
-        for name in self.model.parameter_names:
-            if name in param_dict:
-                X_all[name] = jnp.array(param_dict[name], dtype=jnp.float32)
-            else:
-                X_all[name] = jnp.zeros(N, dtype=jnp.float32)
-        X_all["luminosity_distance"] = jnp.array(d_ls, dtype=jnp.float32)
-        X_all["redshift"] = jnp.array(redshifts, dtype=jnp.float32)
-
-        # GPU vmap call in chunks
+        # GPU vmap / JIT call in fixed-size padded chunks to avoid tail XLA recompilation.
         CHUNK = 2048
-        time_chunks = []
-        mag_chunks = {filt: [] for filt in self.reverse_map}
-        for c0 in range(0, N, CHUNK):
-            c1 = min(c0 + CHUNK, N)
-            X_chunk = {k: v[c0:c1] for k, v in X_all.items()}
-            t_chunk, m_chunk = self.model.vpredict(X_chunk)
-            time_chunks.append(np.asarray(t_chunk, dtype=np.float64))
-            for filt in self.reverse_map:
-                if filt in m_chunk:
-                    mag_chunks[filt].append(np.asarray(m_chunk[filt], dtype=np.float64))
+        use_sliced = (
+            self._jit_vpredict_sliced is not None
+            and float(redshifts.max()) <= self._z_slice_cap
+        )
+
+        if use_sliced:
+            model_param_names = list(self.model.parameter_names)
+            X_mat_np = np.zeros((N, len(model_param_names)), dtype=np.float32)
+            for col_idx, name in enumerate(model_param_names):
+                if name in param_dict:
+                    X_mat_np[:, col_idx] = param_dict[name].astype(np.float32)
+            zs_f32 = redshifts.astype(np.float32)
+            dls_f32 = d_ls.astype(np.float32)
+
+            time_chunks = []
+            mag_chunks = {filt: [] for filt in self.reverse_map}
+            filt_names = list(self.model.filters)
+            for c0 in range(0, N, CHUNK):
+                c1 = min(c0 + CHUNK, N)
+                n_c = c1 - c0
+                if n_c < CHUNK:
+                    pad_n = CHUNK - n_c
+                    X_pad = np.vstack([X_mat_np[c0:c1], np.repeat(X_mat_np[c0 : c0 + 1], pad_n, axis=0)])
+                    z_pad = np.concatenate([zs_f32[c0:c1], np.repeat(zs_f32[c0 : c0 + 1], pad_n)])
+                    dl_pad = np.concatenate([dls_f32[c0:c1], np.repeat(dls_f32[c0 : c0 + 1], pad_n)])
+                    t_chunk, m_chunk = self._jit_vpredict_sliced(
+                        jnp.asarray(X_pad), jnp.asarray(z_pad), jnp.asarray(dl_pad)
+                    )
+                    t_chunk_np = np.asarray(t_chunk[:n_c], dtype=np.float64)
+                    m_chunk_np = np.asarray(m_chunk[:n_c], dtype=np.float64)
+                else:
+                    t_chunk, m_chunk = self._jit_vpredict_sliced(
+                        jnp.asarray(X_mat_np[c0:c1]),
+                        jnp.asarray(zs_f32[c0:c1]),
+                        jnp.asarray(dls_f32[c0:c1]),
+                    )
+                    t_chunk_np = np.asarray(t_chunk, dtype=np.float64)
+                    m_chunk_np = np.asarray(m_chunk, dtype=np.float64)
+                time_chunks.append(t_chunk_np)
+                for f_idx, filt in enumerate(filt_names):
+                    if filt in mag_chunks:
+                        mag_chunks[filt].append(m_chunk_np[:, f_idx, :])
+        else:
+            X_all = {}
+            for name in self.model.parameter_names:
+                if name in param_dict:
+                    X_all[name] = jnp.array(param_dict[name], dtype=jnp.float32)
+                else:
+                    X_all[name] = jnp.zeros(N, dtype=jnp.float32)
+            X_all["luminosity_distance"] = jnp.array(d_ls, dtype=jnp.float32)
+            X_all["redshift"] = jnp.array(redshifts, dtype=jnp.float32)
+
+            time_chunks = []
+            mag_chunks = {filt: [] for filt in self.reverse_map}
+            for c0 in range(0, N, CHUNK):
+                c1 = min(c0 + CHUNK, N)
+                X_chunk = {k: v[c0:c1] for k, v in X_all.items()}
+                t_chunk, m_chunk = self.model.vpredict(X_chunk)
+                time_chunks.append(np.asarray(t_chunk, dtype=np.float64))
+                for filt in self.reverse_map:
+                    if filt in m_chunk:
+                        mag_chunks[filt].append(np.asarray(m_chunk[filt], dtype=np.float64))
+            del X_all
 
         model_times_batch = np.concatenate(time_chunks, axis=0)  # (N, T)
         del time_chunks
         model_mags_np = {filt: np.concatenate(chunks, axis=0)
                          for filt, chunks in mag_chunks.items() if chunks}
-        del mag_chunks, X_all
+        del mag_chunks
 
         T = model_times_batch.shape[1]
 
@@ -304,6 +390,17 @@ class FiestaKNModel:
         offsets = np.zeros(N + 1, dtype=np.int64)
         np.cumsum(obs_counts, out=offsets[1:])
         total_obs = int(offsets[-1])
+
+        if total_obs == 0:
+            result_mags = {
+                short_band: np.empty(0, dtype=np.float64)
+                for fiesta_filt, short_band in self.reverse_map.items()
+                if fiesta_filt in model_mags_np
+            }
+            for band in set(obs_bands_flat):
+                if band not in result_mags:
+                    result_mags[band] = []
+            return (obs_times_flat, result_mags, obs_counts)
 
         trans_idx = np.repeat(np.arange(N), obs_counts)
         z_per_obs = redshifts[trans_idx]
@@ -342,11 +439,10 @@ class FiestaKNModel:
             m0 = m_grid[trans_idx, idx]
             m1 = m_grid[trans_idx, idx1]
             interp_vals = m0 + w * (m1 - m0)
-            interp_vals = np.where(out_of_bounds_flat, 99.0, interp_vals)
-            result_mags[short_band] = interp_vals.tolist()
+            result_mags[short_band] = np.where(out_of_bounds_flat, 99.0, interp_vals)
 
         for band in set(obs_bands_flat):
             if band not in result_mags:
                 result_mags[band] = [99.0] * total_obs
 
-        return (obs_times_flat.tolist(), result_mags, obs_counts.tolist())
+        return (obs_times_flat, result_mags, obs_counts)

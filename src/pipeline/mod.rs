@@ -248,14 +248,22 @@ impl SimulationPipeline {
             let matched: Vec<(usize, Vec<usize>)> = instances
                 .par_iter()
                 .enumerate()
-                .map(|(i, inst)| {
+                .filter_map(|(i, inst)| {
+                    if self.criteria.min_galactic_lat > 0.0
+                        && inst.coord.galactic_lat().abs() < self.criteria.min_galactic_lat
+                    {
+                        return None;
+                    }
                     let time_window = model.max_phase_days_for_instance(inst);
                     let mjd_min = inst.t_exp;
                     let mjd_max = inst.t_exp + time_window * (1.0 + inst.z);
                     let obs_indices = self.survey.query(&inst.coord, mjd_min, mjd_max);
-                    (i, obs_indices)
+                    if obs_indices.is_empty() {
+                        None
+                    } else {
+                        Some((i, obs_indices))
+                    }
                 })
-                .filter(|(_, obs)| !obs.is_empty())
                 .collect();
 
             log::info!(

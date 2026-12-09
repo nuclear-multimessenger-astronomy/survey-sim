@@ -54,6 +54,11 @@ class FiestaAfterglowModel:
         self.eta = eta
         self.default_duration = default_duration
         self.max_phase_days = float(max_phase_days)
+        self.min_phase_days = (
+            max(0.0, float(self.model.times[0]) - 1e-4)
+            if hasattr(self.model, "times") and len(self.model.times) > 0
+            else 0.0
+        )
         self.has_rs = "log10_RB" in self.model.parameter_names
 
         # Store parameter bounds for vectorized clamping.
@@ -219,6 +224,8 @@ class FiestaAfterglowModel:
         (obs_times_flat, {band: flat_mags}, obs_counts)
         """
         N = len(redshifts)
+        if N == 0:
+            return (np.empty(0, dtype=np.float64), {band: [] for band in set(obs_bands_flat)}, np.empty(0, dtype=np.int64))
         redshifts = np.asarray(redshifts, dtype=np.float64)
         d_ls = np.asarray(d_ls, dtype=np.float64)
         t_exps = np.asarray(t_exps, dtype=np.float64)
@@ -261,6 +268,17 @@ class FiestaAfterglowModel:
         np.cumsum(obs_counts, out=offsets[1:])
         total_obs = int(offsets[-1])
 
+        if total_obs == 0:
+            result_mags = {
+                short_band: np.empty(0, dtype=np.float64)
+                for fiesta_filt, short_band in self.reverse_map.items()
+                if fiesta_filt in model_mags_np
+            }
+            for band in set(obs_bands_flat):
+                if band not in result_mags:
+                    result_mags[band] = []
+            return (obs_times_flat, result_mags, obs_counts)
+
         # Repeat redshift/t_exp per observation for vectorized rest-frame conversion.
         trans_idx = np.repeat(np.arange(N), obs_counts)  # which transient each obs belongs to
         z_per_obs = redshifts[trans_idx]
@@ -302,8 +320,7 @@ class FiestaAfterglowModel:
             grid_mags = model_mags_np[fiesta_filt]  # (N, T)
             m0 = grid_mags[trans_idx, idx]
             m1 = grid_mags[trans_idx, idx1]
-            interp_mags = np.where(out_of_bounds_flat, 99.0, m0 + w * (m1 - m0))
-            result_mags[short_band] = interp_mags.tolist()
+            result_mags[short_band] = np.where(out_of_bounds_flat, 99.0, m0 + w * (m1 - m0))
 
         # Fill missing bands with 99.
         all_bands = set(obs_bands_flat)
@@ -311,7 +328,7 @@ class FiestaAfterglowModel:
             if band not in result_mags:
                 result_mags[band] = [99.0] * total_obs
 
-        return (obs_times_flat.tolist(), result_mags, obs_counts.tolist())
+        return (obs_times_flat, result_mags, obs_counts)
 
     def _vpredict_chunk(self, params_list):
         """Legacy dict-based chunk evaluation via vpredict."""

@@ -59,6 +59,12 @@ pub trait LightcurveModel: Send + Sync {
         100.0
     }
 
+    /// Minimum rest-frame phase (in days since explosion) before which the model
+    /// always returns inactive (`99.0`) magnitudes. Defaults to `0.0`.
+    fn min_phase_days(&self) -> f64 {
+        0.0
+    }
+
     /// Maximum rest-frame phase for a specific transient type.
     /// Defaults to `self.max_phase_days()`.
     fn max_phase_days_for_type(&self, _transient_type: TransientType) -> f64 {

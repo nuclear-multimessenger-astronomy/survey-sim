@@ -93,9 +93,64 @@ pub struct SurveyStore {
     pub footprint: FocalPlaneFootprint,
     /// Optional per-exposure 64-quadrant 5-sigma depth lookup (`0.0` = missing/unsearched `rcid`).
     quadrant_depths: Option<Vec<[f32; 64]>>,
+    /// Contiguous observation MJDs for cache-friendly temporal block filtering.
+    obs_mjds: Vec<f64>,
+    /// Per-pixel 32-element `(min_mjd, max_mjd)` summaries avoiding point-by-point scans.
+    pixel_time_blocks: std::collections::HashMap<u64, Vec<(f64, f64)>>,
+    /// Precomputed conservative nominal depth for pre-evaluation detectability gating.
+    nominal_depth: f64,
 }
 
 impl SurveyStore {
+    const MJD_BLOCK_SIZE: usize = 32;
+
+    fn compute_nominal_depth(bands: &[Band], instrument: Option<&InstrumentConfig>) -> f64 {
+        let is_lsst = if let Some(inst) = instrument {
+            let name = inst.name.to_lowercase();
+            name.contains("rubin") || name.contains("lsst")
+        } else {
+            bands.iter().any(|b| {
+                let name = b.0.to_lowercase();
+                name == "u"
+                    || name == "y"
+                    || name == "z"
+                    || name.starts_with("lsst")
+                    || name.starts_with("rubin")
+            })
+        };
+        if is_lsst {
+            25.0
+        } else {
+            20.8
+        }
+    }
+
+    fn build_pixel_time_blocks(
+        spatial_index: &SpatialIndex,
+        obs_mjds: &[f64],
+    ) -> std::collections::HashMap<u64, Vec<(f64, f64)>> {
+        let mut blocks_map = std::collections::HashMap::new();
+        for (pixel, indices) in spatial_index.pixel_entries() {
+            let mut blocks =
+                Vec::with_capacity((indices.len() + Self::MJD_BLOCK_SIZE - 1) / Self::MJD_BLOCK_SIZE);
+            for chunk in indices.chunks(Self::MJD_BLOCK_SIZE) {
+                let mut b_min = f64::INFINITY;
+                let mut b_max = f64::NEG_INFINITY;
+                for &idx in chunk {
+                    let mjd = obs_mjds[idx];
+                    if mjd < b_min {
+                        b_min = mjd;
+                    }
+                    if mjd > b_max {
+                        b_max = mjd;
+                    }
+                }
+                blocks.push((b_min, b_max));
+            }
+            blocks_map.insert(pixel, blocks);
+        }
+        blocks_map
+    }
     /// Build a SurveyStore from a list of observations.
     ///
     /// `nside` controls the HEALPix resolution for spatial indexing.
@@ -122,7 +177,10 @@ impl SurveyStore {
             .iter()
             .map(|o| (o.coord.ra, o.coord.dec))
             .collect();
+        let obs_mjds: Vec<f64> = observations.iter().map(|o| o.mjd).collect();
         let spatial_index = SpatialIndex::new(&coords, nside);
+        let pixel_time_blocks = Self::build_pixel_time_blocks(&spatial_index, &obs_mjds);
+        let nominal_depth = Self::compute_nominal_depth(&bands, None);
 
         // Default to Rubin-like 1.75 deg FoV on standard pointing grids (nside >= 8);
         // for ultra-coarse synthetic HEALPix mocks (nside < 8 without an explicit instrument/FoV),
@@ -145,6 +203,9 @@ impl SurveyStore {
             fov_radius_deg: default_fov_deg,
             footprint: FocalPlaneFootprint::Circular,
             quadrant_depths: None,
+            obs_mjds,
+            pixel_time_blocks,
+            nominal_depth,
         }
     }
 
@@ -168,8 +229,14 @@ impl SurveyStore {
         } else {
             self.footprint = FocalPlaneFootprint::Circular;
         }
+        self.nominal_depth = Self::compute_nominal_depth(&self.bands, Some(&instrument));
         self.instrument = Some(instrument);
         self
+    }
+
+    /// Precomputed conservative nominal 5-sigma depth for detectability pre-filtering.
+    pub fn nominal_depth(&self) -> f64 {
+        self.nominal_depth
     }
 
     /// Set an explicit circular field-of-view radius for spatial cone queries.
@@ -218,11 +285,41 @@ impl SurveyStore {
         obs.five_sigma_depth
     }
 
+    fn query_cone_time_filtered(
+        &self,
+        coord: &SkyCoord,
+        mjd_min: f64,
+        mjd_max: f64,
+        search_radius_deg: f64,
+        mut keep: impl FnMut(usize) -> bool,
+    ) -> Vec<usize> {
+        let mut result = Vec::new();
+        self.spatial_index
+            .for_each_pixel_in_cone(coord.ra, coord.dec, search_radius_deg, |pixel, indices| {
+                if let Some(blocks) = self.pixel_time_blocks.get(&pixel) {
+                    for (b_idx, &(b_min, b_max)) in blocks.iter().enumerate() {
+                        if b_max < mjd_min || b_min > mjd_max {
+                            continue;
+                        }
+                        let start = b_idx * Self::MJD_BLOCK_SIZE;
+                        let end = (start + Self::MJD_BLOCK_SIZE).min(indices.len());
+                        for &idx in &indices[start..end] {
+                            let mjd = self.obs_mjds[idx];
+                            if mjd >= mjd_min && mjd <= mjd_max && keep(idx) {
+                                result.push(idx);
+                            }
+                        }
+                    }
+                }
+            });
+        result
+    }
+
     /// Query observations overlapping a sky position within an MJD range.
     ///
     /// Uses MOC cone coverage (`cdshealpix::cone_coverage_approx`) as a fast coarse spatial filter,
-    /// followed by exact focal-plane containment (`coord.separation <= fov_radius_deg` for circular
-    /// FoVs, or 16-CCD / 64-quadrant active-silicon + populated-quadrant containment for ZTF).
+    /// followed by block-MJD pruning and exact focal-plane containment (`coord.separation <= fov_radius_deg`
+    /// for circular FoVs, or 16-CCD / 64-quadrant active-silicon + populated-quadrant containment for ZTF).
     ///
     /// Returns indices into the observations vector.
     pub fn query(&self, coord: &SkyCoord, mjd_min: f64, mjd_max: f64) -> Vec<usize> {
@@ -232,35 +329,25 @@ impl SurveyStore {
                 self.fov_radius_deg.max(ZTF_CIRCUMSCRIBED_RADIUS_DEG)
             }
         };
-        let candidates =
-            self.spatial_index
-                .query_cone(coord.ra, coord.dec, search_radius_deg);
-
-        candidates
-            .into_iter()
-            .filter(|&idx| {
-                let obs = &self.observations[idx];
-                if obs.mjd < mjd_min || obs.mjd > mjd_max {
-                    return false;
+        self.query_cone_time_filtered(coord, mjd_min, mjd_max, search_radius_deg, |idx| {
+            let obs = &self.observations[idx];
+            match self.footprint {
+                FocalPlaneFootprint::Circular => {
+                    coord.separation(&obs.coord) <= self.fov_radius_deg
                 }
-                match self.footprint {
-                    FocalPlaneFootprint::Circular => {
-                        coord.separation(&obs.coord) <= self.fov_radius_deg
-                    }
-                    FocalPlaneFootprint::Ztf64Quadrants => {
-                        let Some(rcid) = ztf_rcid_at(&obs.coord, coord) else {
-                            return false;
-                        };
-                        if let Some(ref q_table) = self.quadrant_depths {
-                            let d = q_table[idx][rcid];
-                            d.is_finite() && d > 0.0
-                        } else {
-                            true
-                        }
+                FocalPlaneFootprint::Ztf64Quadrants => {
+                    let Some(rcid) = ztf_rcid_at(&obs.coord, coord) else {
+                        return false;
+                    };
+                    if let Some(ref q_table) = self.quadrant_depths {
+                        let d = q_table[idx][rcid];
+                        d.is_finite() && d > 0.0
+                    } else {
+                        true
                     }
                 }
-            })
-            .collect()
+            }
+        })
     }
 
     /// Query observations overlapping a sky position within an MJD range,
@@ -272,19 +359,9 @@ impl SurveyStore {
         mjd_max: f64,
         radius_deg: f64,
     ) -> Vec<usize> {
-        let candidates = self
-            .spatial_index
-            .query_cone(coord.ra, coord.dec, radius_deg);
-
-        candidates
-            .into_iter()
-            .filter(|&idx| {
-                let obs = &self.observations[idx];
-                obs.mjd >= mjd_min
-                    && obs.mjd <= mjd_max
-                    && coord.separation(&obs.coord) <= radius_deg
-            })
-            .collect()
+        self.query_cone_time_filtered(coord, mjd_min, mjd_max, radius_deg, |idx| {
+            coord.separation(&self.observations[idx].coord) <= radius_deg
+        })
     }
 
     /// Get an observation by index.
