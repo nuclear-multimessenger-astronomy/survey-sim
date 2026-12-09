@@ -449,7 +449,7 @@ pub fn is_potentially_detectable(
     survey: &SurveyStore,
     criteria: &DetectionCriteria,
 ) -> bool {
-    is_potentially_detectable_with_model(instance, obs_indices, survey, criteria, None)
+    is_potentially_detectable_with_window(instance, obs_indices, survey, criteria, None, None)
 }
 
 /// Model-aware zero-false-negative detectability gate check.
@@ -466,6 +466,18 @@ pub fn is_potentially_detectable_with_model(
     criteria: &DetectionCriteria,
     model: Option<&dyn LightcurveModel>,
 ) -> bool {
+    is_potentially_detectable_with_window(instance, obs_indices, survey, criteria, model, None)
+}
+
+/// Model-aware detectability gate honoring an optional explicit pipeline `time_window_days` override.
+pub fn is_potentially_detectable_with_window(
+    instance: &TransientInstance,
+    obs_indices: &[usize],
+    survey: &SurveyStore,
+    criteria: &DetectionCriteria,
+    model: Option<&dyn LightcurveModel>,
+    time_window_days: Option<f64>,
+) -> bool {
     // Apply Galactic latitude cut before model evaluation: applies identically post-detection
     // and never touches the per-instance deterministic sky-noise RNG seed.
     if criteria.min_galactic_lat > 0.0
@@ -478,9 +490,13 @@ pub fn is_potentially_detectable_with_model(
     let stacked = !criteria.stack_windows_s.is_empty();
     let (t_lo, t_hi) = if !stacked {
         if let Some(m) = model {
+            let phase_hi = match time_window_days {
+                Some(w) if w.is_finite() && w > 0.0 => w.max(m.max_phase_days_for_instance(instance)),
+                _ => m.max_phase_days_for_instance(instance),
+            };
             (
                 instance.t_exp + m.min_phase_days().max(0.0) * (1.0 + z_pos),
-                instance.t_exp + m.max_phase_days_for_instance(instance) * (1.0 + z_pos) + 1e-5,
+                instance.t_exp + phase_hi * (1.0 + z_pos) + 1e-5,
             )
         } else {
             (instance.t_exp, f64::INFINITY)
@@ -534,7 +550,11 @@ pub fn is_potentially_detectable_with_model(
         return false;
     }
 
-    if criteria.min_detections > 0 && criteria.min_bands > 0 && n_interned_bands < criteria.min_bands {
+    if criteria.min_detections > 0
+        && criteria.min_bands > 0
+        && n_interned_bands < 16
+        && n_interned_bands < criteria.min_bands
+    {
         return false;
     }
 
@@ -595,7 +615,7 @@ pub fn is_potentially_detectable_with_model(
             }
 
             let distinct_bands = counts.iter().take(n_interned_bands).filter(|&&c| c > 0).count();
-            if distinct_bands < criteria.min_bands {
+            if n_interned_bands < 16 && distinct_bands < criteria.min_bands {
                 continue;
             }
             let max_per_band = counts.iter().take(n_interned_bands).copied().max().unwrap_or(0);
@@ -915,8 +935,9 @@ pub fn evaluate_detection_seeded_with_photometry(
     if !criteria.stack_windows_s.is_empty() {
         let seconds_per_day = 86400.0;
 
-        // Pre-group post-explosion visit indices per band sorted by MJD.
-        let mut band_post_indices: HashMap<String, Vec<usize>> = HashMap::new();
+        // Pre-group post-explosion visit indices per band sorted by MJD (BTreeMap for deterministic band order).
+        let mut band_post_indices: std::collections::BTreeMap<String, Vec<usize>> =
+            std::collections::BTreeMap::new();
         for (i, obs) in observations.iter().enumerate() {
             if visit_fluxes[i].is_some() {
                 band_post_indices
@@ -1045,6 +1066,11 @@ pub fn evaluate_detection_seeded_with_photometry(
             let cand_result =
                 evaluate_points_with_rolling_window(&win_detections, criteria, explosion_mjd);
             if is_better_result(&cand_result, &best_result) {
+                win_photometry.sort_by(|a, b| {
+                    a.mjd
+                        .total_cmp(&b.mjd)
+                        .then_with(|| a.band.cmp(&b.band))
+                });
                 best_result = cand_result;
                 best_photometry = win_photometry;
             }
@@ -1063,7 +1089,11 @@ fn evaluate_points_with_rolling_window(
         return DetectionResult::non_detected();
     }
     let mut sorted = pts.to_vec();
-    sorted.sort_by(|a, b| a.mjd.partial_cmp(&b.mjd).unwrap_or(std::cmp::Ordering::Equal));
+    sorted.sort_by(|a, b| {
+        a.mjd
+            .total_cmp(&b.mjd)
+            .then_with(|| a.band.cmp(&b.band))
+    });
 
     if let Some(rw_days) = criteria.rolling_window_days {
         if rw_days > 0.0 && sorted.len() > 1 {
@@ -1822,5 +1852,136 @@ mod tests {
             &noiseless_crit,
             Some(&PythonModelStub),
         ));
+
+        // 3. Explicit time_window_days override > model.max_phase_days() (100 d) must not prune.
+        let late_store = SurveyStore::new(
+            vec![
+                make_obs(60150.0, "g", 24.5),
+                make_obs(60155.0, "r", 24.5),
+            ],
+            64,
+        );
+        let late_inst = TransientInstance {
+            coord: SkyCoord::new(0.0, 0.0),
+            z: 0.05,
+            d_l: 220.0,
+            t_exp: 60000.0,
+            peak_abs_mag: -19.0,
+            transient_type: TransientType::Custom,
+            mw_extinction_av: 0.0,
+            host_extinction_av: 0.0,
+            model_params: HashMap::new(),
+        };
+        assert!(!is_potentially_detectable_with_window(
+            &late_inst,
+            &[0, 1],
+            &late_store,
+            &noiseless_crit,
+            Some(&PythonModelStub),
+            None,
+        ));
+        assert!(is_potentially_detectable_with_window(
+            &late_inst,
+            &[0, 1],
+            &late_store,
+            &noiseless_crit,
+            Some(&PythonModelStub),
+            Some(200.0),
+        ));
+    }
+
+    #[test]
+    fn test_stacked_photometry_chronological_and_deterministic() {
+        // Interleaved multi-band observations in reverse alphabetical order ("r", "i", "g")
+        // where each single frame is below SNR < 3.0 (depth 20.0, mag 20.6 -> SNR ~ 2.88)
+        // so only 4-frame daily stacking reaches SNR >= 5.0 (SNR ~ 5.76).
+        // Day 0 has identical mean MJD (60000.25) across "r" and "g" to test equal-MJD tie-breaking.
+        let mjds_bands = [
+            (60000.10, "r"),
+            (60000.10, "g"),
+            (60000.20, "r"),
+            (60000.20, "g"),
+            (60000.30, "r"),
+            (60000.30, "g"),
+            (60000.40, "r"),
+            (60000.40, "g"),
+            (60001.10, "i"),
+            (60001.20, "i"),
+            (60001.30, "i"),
+            (60001.40, "i"),
+        ];
+        let obs: Vec<SurveyObservation> = mjds_bands
+            .iter()
+            .enumerate()
+            .map(|(k, &(mjd, band))| {
+                let mut o = make_obs(mjd, band, 20.0);
+                o.obs_id = k as u64;
+                o
+            })
+            .collect();
+        let obs_refs: Vec<&SurveyObservation> = obs.iter().collect();
+
+        let mut mags = HashMap::new();
+        for band in ["g", "r", "i"] {
+            mags.insert(
+                band.to_string(),
+                obs.iter()
+                    .map(|o| if o.band.0 == band { 20.6 } else { 99.0 })
+                    .collect::<Vec<f64>>(),
+            );
+        }
+        let eval = LightcurveEvaluation {
+            apparent_mags: mags,
+            times_mjd: obs.iter().map(|o| o.mjd).collect(),
+        };
+        let criteria = DetectionCriteria {
+            snr_threshold: 5.0,
+            snr_threshold_secondary: 3.0,
+            min_detections: 2,
+            min_bands: 2,
+            noiseless: true,
+            stack_windows_s: vec![86400.0],
+            ..Default::default()
+        };
+
+        let (res1, phot1, non_det1) = evaluate_detection_seeded_with_photometry(
+            &eval,
+            &obs_refs,
+            None,
+            &criteria,
+            Some(59999.0),
+            Some(12345),
+            false,
+        );
+        let (res2, phot2, non_det2) = evaluate_detection_seeded_with_photometry(
+            &eval,
+            &obs_refs,
+            None,
+            &criteria,
+            Some(59999.0),
+            Some(12345),
+            false,
+        );
+        assert!(res1.detected);
+        assert_eq!(phot1.len(), 3);
+        assert_eq!(res1.n_detections, res2.n_detections);
+        assert_eq!(non_det1, non_det2);
+
+        // Chronological order with deterministic alphabetical band tie-breaking at MJD 60000.25.
+        assert_eq!(phot1[0].band, "g");
+        assert_eq!(phot1[1].band, "r");
+        assert_eq!(phot1[2].band, "i");
+        assert!((phot1[0].mjd - 60000.25).abs() < 1e-9);
+        assert!((phot1[1].mjd - 60000.25).abs() < 1e-9);
+        assert!((phot1[2].mjd - 60001.25).abs() < 1e-9);
+        for w in phot1.windows(2) {
+            assert!(w[0].mjd <= w[1].mjd);
+        }
+        for (a, b) in phot1.iter().zip(phot2.iter()) {
+            assert_eq!(a.band, b.band);
+            assert_eq!(a.mjd, b.mjd);
+            assert_eq!(a.observed_mag, b.observed_mag);
+            assert_eq!(a.mag_err, b.mag_err);
+        }
     }
 }

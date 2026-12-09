@@ -17,6 +17,54 @@ use crate::py_population::*;
 use crate::py_skymap::PySkymap;
 use crate::py_survey::PySurveyStore;
 
+/// Extract a supported Rust `PopulationGenerator` from a Python population object.
+fn extract_population_generator(
+    py: Python<'_>,
+    pop_obj: &PyObject,
+    mjd_min: f64,
+    mjd_max: f64,
+) -> PyResult<Box<dyn survey_sim::population::PopulationGenerator>> {
+    if let Ok(kn) = pop_obj.extract::<PyRef<PyKilonovaPopulation>>(py) {
+        Ok(Box::new(kn.to_generator(mjd_min, mjd_max)))
+    } else if let Ok(fm) = pop_obj.extract::<PyRef<PyFixedMetzgerKilonovaPopulation>>(py) {
+        Ok(Box::new(fm.to_generator(mjd_min, mjd_max)))
+    } else if let Ok(bu) = pop_obj.extract::<PyRef<PyBu2026KilonovaPopulation>>(py) {
+        Ok(Box::new(bu.to_generator(mjd_min, mjd_max)))
+    } else if let Ok(fbu) = pop_obj.extract::<PyRef<PyFixedBu2026KilonovaPopulation>>(py) {
+        Ok(Box::new(fbu.to_generator(mjd_min, mjd_max)))
+    } else if let Ok(snia) = pop_obj.extract::<PyRef<PySupernovaIaPopulation>>(py) {
+        Ok(Box::new(snia.to_generator(mjd_min, mjd_max)))
+    } else if let Ok(snii) = pop_obj.extract::<PyRef<PySupernovaIIPopulation>>(py) {
+        Ok(Box::new(snii.to_generator(mjd_min, mjd_max)))
+    } else if let Ok(snibc) = pop_obj.extract::<PyRef<PySupernovaIbcPopulation>>(py) {
+        Ok(Box::new(snibc.to_generator(mjd_min, mjd_max)))
+    } else if let Ok(sniib) = pop_obj.extract::<PyRef<PySupernovaIIbPopulation>>(py) {
+        Ok(Box::new(sniib.to_generator(mjd_min, mjd_max)))
+    } else if let Ok(sniax) = pop_obj.extract::<PyRef<PySupernovaIaxPopulation>>(py) {
+        Ok(Box::new(sniax.to_generator(mjd_min, mjd_max)))
+    } else if let Ok(csm) = pop_obj.extract::<PyRef<PyCsmInteractionPopulation>>(py) {
+        Ok(Box::new(csm.to_generator(mjd_min, mjd_max)))
+    } else if let Ok(cocoon) = pop_obj.extract::<PyRef<PyShockedCocoonPopulation>>(py) {
+        Ok(Box::new(cocoon.to_generator(mjd_min, mjd_max)))
+    } else if let Ok(tde) = pop_obj.extract::<PyRef<PyTdePopulation>>(py) {
+        Ok(Box::new(tde.to_generator(mjd_min, mjd_max)))
+    } else if let Ok(fbot) = pop_obj.extract::<PyRef<PyFbotPopulation>>(py) {
+        Ok(Box::new(fbot.to_generator(mjd_min, mjd_max)))
+    } else if let Ok(ag) = pop_obj.extract::<PyRef<PyAfterglowPopulation>>(py) {
+        Ok(Box::new(ag.to_generator(mjd_min, mjd_max)))
+    } else if let Ok(grb) = pop_obj.extract::<PyRef<PyGrbPopulation>>(py) {
+        Ok(Box::new(grb.to_generator(mjd_min, mjd_max)?))
+    } else if let Ok(grb_on) = pop_obj.extract::<PyRef<PyOnAxisGrbPopulation>>(py) {
+        Ok(Box::new(grb_on.to_generator(mjd_min, mjd_max)?))
+    } else if let Ok(grb_off) = pop_obj.extract::<PyRef<PyOffAxisGrbPopulation>>(py) {
+        Ok(Box::new(grb_off.to_generator(mjd_min, mjd_max)?))
+    } else {
+        Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
+            "Unsupported population type",
+        ))
+    }
+}
+
 /// Python wrapper for SimulationPipeline.
 #[pyclass]
 #[pyo3(name = "SimulationPipeline")]
@@ -124,46 +172,7 @@ impl PySimulationPipeline {
                     .and_then(|v| v.get(pop_idx).cloned())
             });
 
-            let base_gen: Box<dyn survey_sim::population::PopulationGenerator> =
-                if let Ok(kn) = pop_obj.extract::<PyRef<PyKilonovaPopulation>>(py) {
-                    Box::new(kn.to_generator(mjd_min, mjd_max))
-                } else if let Ok(fm) = pop_obj.extract::<PyRef<PyFixedMetzgerKilonovaPopulation>>(py) {
-                    Box::new(fm.to_generator(mjd_min, mjd_max))
-                } else if let Ok(bu) = pop_obj.extract::<PyRef<PyBu2026KilonovaPopulation>>(py) {
-                    Box::new(bu.to_generator(mjd_min, mjd_max))
-                } else if let Ok(fbu) = pop_obj.extract::<PyRef<PyFixedBu2026KilonovaPopulation>>(py) {
-                    Box::new(fbu.to_generator(mjd_min, mjd_max))
-                } else if let Ok(snia) = pop_obj.extract::<PyRef<PySupernovaIaPopulation>>(py) {
-                    Box::new(snia.to_generator(mjd_min, mjd_max))
-                } else if let Ok(snii) = pop_obj.extract::<PyRef<PySupernovaIIPopulation>>(py) {
-                    Box::new(snii.to_generator(mjd_min, mjd_max))
-                } else if let Ok(snibc) = pop_obj.extract::<PyRef<PySupernovaIbcPopulation>>(py) {
-                    Box::new(snibc.to_generator(mjd_min, mjd_max))
-                } else if let Ok(sniib) = pop_obj.extract::<PyRef<PySupernovaIIbPopulation>>(py) {
-                    Box::new(sniib.to_generator(mjd_min, mjd_max))
-                } else if let Ok(sniax) = pop_obj.extract::<PyRef<PySupernovaIaxPopulation>>(py) {
-                    Box::new(sniax.to_generator(mjd_min, mjd_max))
-                } else if let Ok(csm) = pop_obj.extract::<PyRef<PyCsmInteractionPopulation>>(py) {
-                    Box::new(csm.to_generator(mjd_min, mjd_max))
-                } else if let Ok(cocoon) = pop_obj.extract::<PyRef<PyShockedCocoonPopulation>>(py) {
-                    Box::new(cocoon.to_generator(mjd_min, mjd_max))
-                } else if let Ok(tde) = pop_obj.extract::<PyRef<PyTdePopulation>>(py) {
-                    Box::new(tde.to_generator(mjd_min, mjd_max))
-                } else if let Ok(fbot) = pop_obj.extract::<PyRef<PyFbotPopulation>>(py) {
-                    Box::new(fbot.to_generator(mjd_min, mjd_max))
-                } else if let Ok(ag) = pop_obj.extract::<PyRef<PyAfterglowPopulation>>(py) {
-                    Box::new(ag.to_generator(mjd_min, mjd_max))
-                } else if let Ok(grb) = pop_obj.extract::<PyRef<PyGrbPopulation>>(py) {
-                    Box::new(grb.to_generator(mjd_min, mjd_max)?)
-                } else if let Ok(grb_on) = pop_obj.extract::<PyRef<PyOnAxisGrbPopulation>>(py) {
-                    Box::new(grb_on.to_generator(mjd_min, mjd_max)?)
-                } else if let Ok(grb_off) = pop_obj.extract::<PyRef<PyOffAxisGrbPopulation>>(py) {
-                    Box::new(grb_off.to_generator(mjd_min, mjd_max)?)
-                } else {
-                    return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
-                        "Unsupported population type",
-                    ));
-                };
+            let base_gen = extract_population_generator(py, &pop_obj, mjd_min, mjd_max)?;
 
             if let Some(lbl) = explicit_label {
                 rust_populations.push(Box::new(
@@ -395,12 +404,13 @@ fn run_pipeline_borrowed(
                 .par_iter()
                 .filter(|(idx, obs_indices)| {
                     let inst = &instances[*idx];
-                    survey_sim::detection::is_potentially_detectable_with_model(
+                    survey_sim::detection::is_potentially_detectable_with_window(
                         inst,
                         obs_indices,
                         survey,
                         &effective_criteria,
                         Some(model.as_ref()),
+                        time_window_days,
                     )
                 })
                 .collect()
@@ -537,6 +547,16 @@ fn run_pipeline_borrowed(
                     .filter_map(|&&(idx, ref obs_indices)| {
                         let inst = &instances[idx];
                         let (times, bands) = build_eval_inputs(inst, obs_indices);
+                        if times.is_empty() {
+                            return Some((
+                                idx,
+                                obs_indices,
+                                survey_sim::lightcurve::LightcurveEvaluation {
+                                    apparent_mags: HashMap::new(),
+                                    times_mjd: Vec::new(),
+                                },
+                            ));
+                        }
                         model
                             .evaluate(inst, &times, &bands)
                             .ok()
@@ -549,6 +569,16 @@ fn run_pipeline_borrowed(
                     .filter_map(|&&(idx, ref obs_indices)| {
                         let inst = &instances[idx];
                         let (times, bands) = build_eval_inputs(inst, obs_indices);
+                        if times.is_empty() {
+                            return Some((
+                                idx,
+                                obs_indices,
+                                survey_sim::lightcurve::LightcurveEvaluation {
+                                    apparent_mags: HashMap::new(),
+                                    times_mjd: Vec::new(),
+                                },
+                            ));
+                        }
                         model
                             .evaluate(inst, &times, &bands)
                             .ok()
@@ -1276,20 +1306,7 @@ pub fn run_too_simulation(
     // Build Rust population.
     let mjd_min = trigger_mjd - 1.0;
     let mjd_max = trigger_mjd + 365.25;
-    let rust_pop: Box<dyn survey_sim::population::PopulationGenerator> =
-        if let Ok(kn) = population.extract::<PyRef<PyKilonovaPopulation>>(py) {
-            Box::new(kn.to_generator(mjd_min, mjd_max))
-        } else if let Ok(fm) = population.extract::<PyRef<PyFixedMetzgerKilonovaPopulation>>(py) {
-            Box::new(fm.to_generator(mjd_min, mjd_max))
-        } else if let Ok(bu) = population.extract::<PyRef<PyBu2026KilonovaPopulation>>(py) {
-            Box::new(bu.to_generator(mjd_min, mjd_max))
-        } else if let Ok(fbu) = population.extract::<PyRef<PyFixedBu2026KilonovaPopulation>>(py) {
-            Box::new(fbu.to_generator(mjd_min, mjd_max))
-        } else {
-            return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
-                "Unsupported population type for ToO simulation",
-            ));
-        };
+    let rust_pop = extract_population_generator(py, &population, mjd_min, mjd_max)?;
 
     // Build Rust model.
     let rust_model: Box<dyn survey_sim::lightcurve::LightcurveModel> =
@@ -1305,8 +1322,8 @@ pub fn run_too_simulation(
 
     let criteria = detection.inner.clone();
 
-    // Run the simulation (release GIL for Rust models).
-    let result = if rust_model.requires_gil() {
+    // Release the GIL across Rayon Phase 1/3; PythonCallbackModel re-acquires the GIL during Phase 2.
+    let result = py.allow_threads(|| {
         survey_sim::pipeline::too::run_too_simulation(
             &gw_events,
             too_strategy.as_ref(),
@@ -1316,19 +1333,7 @@ pub fn run_too_simulation(
             trigger_mjd,
             include_bbh,
         )
-    } else {
-        py.allow_threads(|| {
-            survey_sim::pipeline::too::run_too_simulation(
-                &gw_events,
-                too_strategy.as_ref(),
-                rust_pop.as_ref(),
-                rust_model.as_ref(),
-                &criteria,
-                trigger_mjd,
-                include_bbh,
-            )
-        })
-    };
+    });
 
     Ok(PyTooSimulationResult {
         strategy_name: result.strategy_name,

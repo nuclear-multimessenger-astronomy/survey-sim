@@ -118,11 +118,41 @@ impl SurveyStore {
                     || name.starts_with("rubin")
             })
         };
+        let inst_max = instrument
+            .map(|inst| {
+                inst.bands
+                    .values()
+                    .map(|b| b.single_visit_depth)
+                    .filter(|d| d.is_finite() && *d > 0.0)
+                    .fold(0.0_f64, f64::max)
+            })
+            .unwrap_or(0.0);
         if is_lsst {
-            25.0
+            inst_max.max(25.0)
+        } else if inst_max > 0.0 {
+            inst_max.max(20.8)
         } else {
             20.8
         }
+    }
+
+    /// Resolve the focal-plane footprint geometry and circular FoV radius (deg) for an instrument.
+    pub fn footprint_for_instrument(instrument: &InstrumentConfig) -> (FocalPlaneFootprint, f64) {
+        let fov_deg2 = instrument.detector.fov_deg2;
+        let upper_name = instrument.name.to_ascii_uppercase();
+        let radius = if upper_name.contains("ARGUS") && fov_deg2 > 1000.0 {
+            1.68
+        } else if fov_deg2 > 0.0 {
+            (fov_deg2 / std::f64::consts::PI).sqrt()
+        } else {
+            1.75
+        };
+        let footprint = if upper_name.starts_with("ZTF") {
+            FocalPlaneFootprint::Ztf64Quadrants
+        } else {
+            FocalPlaneFootprint::Circular
+        };
+        (footprint, radius)
     }
 
     fn build_pixel_time_blocks(
@@ -219,16 +249,11 @@ impl SurveyStore {
     pub fn with_instrument(mut self, instrument: InstrumentConfig) -> Self {
         let fov_deg2 = instrument.detector.fov_deg2;
         let upper_name = instrument.name.to_ascii_uppercase();
-        if upper_name.contains("ARGUS") && fov_deg2 > 1000.0 {
-            self.fov_radius_deg = 1.68;
-        } else if fov_deg2 > 0.0 {
-            self.fov_radius_deg = (fov_deg2 / std::f64::consts::PI).sqrt();
+        let (footprint, radius) = Self::footprint_for_instrument(&instrument);
+        if (upper_name.contains("ARGUS") && fov_deg2 > 1000.0) || fov_deg2 > 0.0 {
+            self.fov_radius_deg = radius;
         }
-        if upper_name.starts_with("ZTF") {
-            self.footprint = FocalPlaneFootprint::Ztf64Quadrants;
-        } else {
-            self.footprint = FocalPlaneFootprint::Circular;
-        }
+        self.footprint = footprint;
         self.nominal_depth = Self::compute_nominal_depth(&self.bands, Some(&instrument));
         self.instrument = Some(instrument);
         self
@@ -408,15 +433,17 @@ impl SurveyStore {
             }
         }
         let nside = self.spatial_index.nside();
+        self.obs_mjds.extend(new_obs.iter().map(|o| o.mjd));
         self.observations.extend(new_obs);
 
-        // Rebuild spatial index and metadata.
+        // Rebuild spatial index, per-pixel MJD blocks, and metadata.
         let coords: Vec<(f64, f64)> = self
             .observations
             .iter()
             .map(|o| (o.coord.ra, o.coord.dec))
             .collect();
         self.spatial_index = SpatialIndex::new(&coords, nside);
+        self.pixel_time_blocks = Self::build_pixel_time_blocks(&self.spatial_index, &self.obs_mjds);
 
         self.mjd_min = self
             .observations
@@ -428,13 +455,18 @@ impl SurveyStore {
             .iter()
             .map(|o| o.mjd)
             .fold(f64::NEG_INFINITY, f64::max);
-        self.duration_years = (self.mjd_max - self.mjd_min) / 365.25;
+        self.duration_years = if self.observations.is_empty() {
+            0.0
+        } else {
+            (self.mjd_max - self.mjd_min) / 365.25
+        };
 
         let mut band_set = std::collections::HashSet::new();
         for obs in &self.observations {
             band_set.insert(obs.band.0.clone());
         }
         self.bands = band_set.into_iter().map(Band).collect();
+        self.nominal_depth = Self::compute_nominal_depth(&self.bands, self.instrument.as_ref());
     }
 
     /// Create a SurveyStore from ToO observations only (no base survey).
@@ -557,5 +589,91 @@ mod tests {
         assert!(store
             .query_with_radius(&target_out, 59999.0, 60001.0, 8.0)
             .is_empty());
+    }
+
+    #[test]
+    fn test_add_observations_rebuilds_mjd_blocks_new_pixels_and_ztf_quadrants() {
+        // 1) Base store with partial (< 32) MJD block + multi-block (> 64) append in same pixel,
+        //    plus a brand-new pixel far away.
+        let mut base_obs = Vec::new();
+        for i in 0..5 {
+            let mut o = single_obs(120.0, 10.0, 24.0);
+            o.obs_id = i as u64;
+            o.mjd = 60000.0 + i as f64;
+            base_obs.push(o);
+        }
+
+        let mut added_obs = Vec::new();
+        // Same pixel, later MJDs crossing multiple 32-visit blocks.
+        for i in 0..70 {
+            let mut o = single_obs(120.0, 10.0, 24.8);
+            o.obs_id = 100 + i as u64;
+            o.mjd = 60100.0 + i as f64;
+            o.band = Band::new("u");
+            added_obs.push(o);
+        }
+        // Brand-new pixel absent from base store.
+        for i in 0..4 {
+            let mut o = single_obs(250.0, -35.0, 25.0);
+            o.obs_id = 200 + i as u64;
+            o.mjd = 60200.0 + i as f64;
+            o.band = Band::new("r");
+            added_obs.push(o);
+        }
+
+        let mut combined_obs = base_obs.clone();
+        combined_obs.extend(added_obs.clone());
+
+        let mut store_inc = SurveyStore::new(base_obs, 64).with_instrument(InstrumentConfig::rubin());
+        store_inc.add_observations(added_obs);
+        let store_fresh =
+            SurveyStore::new(combined_obs, 64).with_instrument(InstrumentConfig::rubin());
+
+        for (coord, t0, t1) in [
+            (SkyCoord::new(120.0, 10.0), 59999.0, 60010.0),
+            (SkyCoord::new(120.0, 10.0), 60120.0, 60180.0),
+            (SkyCoord::new(250.0, -35.0), 60199.0, 60210.0),
+        ] {
+            assert_eq!(
+                store_inc.query(&coord, t0, t1),
+                store_fresh.query(&coord, t0, t1)
+            );
+            assert_eq!(
+                store_inc.query_with_radius(&coord, t0, t1, 2.0),
+                store_fresh.query_with_radius(&coord, t0, t1, 2.0)
+            );
+        }
+        assert_eq!(store_inc.nominal_depth(), store_fresh.nominal_depth());
+
+        // 2) ZTF 64-quadrant store with quadrant_depths attached before add_observations.
+        let mut ztf_base = single_obs(10.0, 20.0, 20.5);
+        ztf_base.mjd = 60000.0;
+        let q0 = [20.5_f32; 64];
+        let mut store_ztf = SurveyStore::new(vec![ztf_base], 64)
+            .with_instrument(InstrumentConfig::ztf())
+            .with_quadrant_depths(vec![q0]);
+
+        // Add ToO visit in same pixel and in a new pixel (offset onto active silicon).
+        let mut ztf_too_same = single_obs(10.0, 20.0, 21.0);
+        ztf_too_same.obs_id = 1;
+        ztf_too_same.mjd = 60050.0;
+        let mut ztf_too_new = single_obs(210.0, 30.0, 21.2);
+        ztf_too_new.obs_id = 2;
+        ztf_too_new.mjd = 60060.0;
+        store_ztf.add_observations(vec![ztf_too_same, ztf_too_new]);
+
+        // Active quadrant near (10.0, 20.0) should return both idx 0 and idx 1.
+        let active_near_10 = SkyCoord::new(10.93, 20.96);
+        assert_eq!(
+            store_ztf.query(&active_near_10, 59999.0, 60055.0),
+            vec![0, 1]
+        );
+        // Active quadrant near (210.0, 30.0) should return idx 2 with depth 21.2.
+        let active_near_210 = SkyCoord::new(210.93, 30.96);
+        assert_eq!(
+            store_ztf.query(&active_near_210, 60055.0, 60065.0),
+            vec![2]
+        );
+        assert!((store_ztf.depth_at(2, &active_near_210) - 21.2).abs() < 1e-5);
     }
 }

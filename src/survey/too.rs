@@ -64,8 +64,7 @@ pub trait TooStrategy: Send + Sync {
             .ceil()
             .max(1.0) as usize;
 
-        // Generate pointing centers on a grid around the trigger position.
-        let pointings = tile_localization(&trigger.coord, n_pointings, fov_deg2);
+        let pointings = tile_localization_for_instrument(&trigger.coord, n_pointings, fov_deg2, &instrument);
 
         let mut observations = Vec::with_capacity(pointings.len() * visits.len());
         let mut obs_id = start_obs_id;
@@ -101,37 +100,104 @@ pub trait TooStrategy: Send + Sync {
     }
 }
 
-/// Generate a simple grid of pointing centers to tile a localization region.
-fn tile_localization(center: &SkyCoord, n_pointings: usize, fov_deg2: f64) -> Vec<SkyCoord> {
+/// Inverse gnomonic projection from tangent-plane offsets `(xi_deg, eta_deg)` (+East, +North)
+/// around `center` onto the celestial sphere.
+fn gnomonic_offset(center: &SkyCoord, xi_deg: f64, eta_deg: f64) -> SkyCoord {
+    let x = xi_deg.to_radians();
+    let y = eta_deg.to_radians();
+    if x == 0.0 && y == 0.0 {
+        return center.clone();
+    }
+    let (sin_d0, cos_d0) = center.dec.to_radians().sin_cos();
+    let norm = (1.0 + x * x + y * y).sqrt();
+    let sin_d = ((sin_d0 + y * cos_d0) / norm).clamp(-1.0, 1.0);
+    let dec = sin_d.asin().to_degrees();
+    let dra = x.atan2(cos_d0 - y * sin_d0).to_degrees();
+    let ra = (center.ra + dra).rem_euclid(360.0);
+    SkyCoord::new(ra, dec)
+}
+
+/// Generate a radially ordered gnomonic grid of pointing centers to tile a localization region,
+/// optionally shifted by a focal-plane boresight offset `(xi_deg, eta_deg)`.
+fn tile_localization_with_offset(
+    center: &SkyCoord,
+    n_pointings: usize,
+    fov_deg2: f64,
+    boresight_offset_deg: (f64, f64),
+) -> Vec<SkyCoord> {
     if n_pointings <= 1 {
-        return vec![center.clone()];
+        return vec![gnomonic_offset(
+            center,
+            boresight_offset_deg.0,
+            boresight_offset_deg.1,
+        )];
     }
 
     let fov_side = fov_deg2.sqrt(); // approximate square FoV side
     let n_side = (n_pointings as f64).sqrt().ceil() as usize;
-    let cos_dec = center.dec.to_radians().cos().max(0.1);
-
-    let mut pointings = Vec::with_capacity(n_side * n_side);
     let offset_start = -(n_side as f64 - 1.0) / 2.0;
 
     // Inscribed square inside a circular FoV of area A = pi * r^2 has side sqrt(2) * r = sqrt(2/pi) * sqrt(A) ≈ 0.798 * fov_side;
     // using 0.75 * fov_side guarantees gap-free 2D tiling with no 4-corner blind hole at `center` when `n_side` is even.
     let pitch = fov_side * 0.75;
 
+    let mut cells: Vec<(usize, usize, f64, f64)> = Vec::with_capacity(n_side * n_side);
     for i in 0..n_side {
         for j in 0..n_side {
-            if pointings.len() >= n_pointings {
-                break;
-            }
-            let dra = (offset_start + i as f64) * pitch / cos_dec;
-            let ddec = (offset_start + j as f64) * pitch;
-            let ra = (center.ra + dra).rem_euclid(360.0);
-            let dec = (center.dec + ddec).clamp(-90.0, 90.0);
-            pointings.push(SkyCoord::new(ra, dec));
+            let dx = (offset_start + i as f64) * pitch;
+            let dy = (offset_start + j as f64) * pitch;
+            cells.push((i, j, dx, dy));
         }
     }
+    // Prioritize inner tiles closest to the trigger center before outer corners when truncating.
+    cells.sort_by(|a, b| {
+        let ra2 = a.2 * a.2 + a.3 * a.3;
+        let rb2 = b.2 * b.2 + b.3 * b.3;
+        ra2.total_cmp(&rb2).then_with(|| (a.0, a.1).cmp(&(b.0, b.1)))
+    });
+    cells.truncate(n_pointings);
 
-    pointings
+    cells
+        .into_iter()
+        .map(|(_, _, dx, dy)| {
+            gnomonic_offset(
+                center,
+                dx + boresight_offset_deg.0,
+                dy + boresight_offset_deg.1,
+            )
+        })
+        .collect()
+}
+
+/// Tile a localization region for a specific instrument, avoiding ZTF's central
+/// 4-CCD inter-chip gap on odd-sized grids (including single pointings).
+fn tile_localization_for_instrument(
+    center: &SkyCoord,
+    n_pointings: usize,
+    fov_deg2: f64,
+    instrument: &InstrumentConfig,
+) -> Vec<SkyCoord> {
+    let is_ztf = instrument.name.to_ascii_uppercase().starts_with("ZTF");
+    let n_side = if n_pointings <= 1 {
+        1
+    } else {
+        (n_pointings as f64).sqrt().ceil() as usize
+    };
+    let boresight_offset = if is_ztf && n_side % 2 == 1 {
+        (
+            0.5 * crate::spatial::ZTF_CCD_PITCH_XI_DEG,
+            0.5 * crate::spatial::ZTF_CCD_PITCH_ETA_DEG,
+        )
+    } else {
+        (0.0, 0.0)
+    };
+    tile_localization_with_offset(center, n_pointings, fov_deg2, boresight_offset)
+}
+
+/// Generate a simple grid of pointing centers to tile a localization region.
+#[cfg(test)]
+fn tile_localization(center: &SkyCoord, n_pointings: usize, fov_deg2: f64) -> Vec<SkyCoord> {
+    tile_localization_with_offset(center, n_pointings, fov_deg2, (0.0, 0.0))
 }
 
 // ---------------------------------------------------------------------------
@@ -558,5 +624,42 @@ mod tests {
         assert!(builtin_strategy("ultrasat").is_some());
         assert!(builtin_strategy("uvex").is_some());
         assert!(builtin_strategy("nonexistent").is_none());
+    }
+
+    #[test]
+    fn test_ztf_too_active_silicon_coverage_across_pointings_and_sky() {
+        let ztf_inst = InstrumentConfig::ztf();
+        let ztf_fov = ztf_inst.detector.fov_deg2;
+        for &ra in &[0.1_f64, 180.0, 359.9] {
+            for &dec in &[-85.0_f64, -30.0, 0.0, 27.13, 60.0, 85.0] {
+                let center = SkyCoord::new(ra, dec);
+                for n_pt in 1..=25 {
+                    let tiles = tile_localization_for_instrument(&center, n_pt, ztf_fov, &ztf_inst);
+                    assert!(
+                        tiles
+                            .iter()
+                            .any(|p| crate::spatial::ztf_rcid_at(p, &center).is_some()),
+                        "ZTF ToO tiling missed trigger center ({ra}, {dec}) on chip gap for n_pt={n_pt}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_circular_too_tiling_polar_safe_and_central_coverage() {
+        for &fov_deg2 in &[9.6_f64, 12.25, 204.0] {
+            let r_fov = (fov_deg2 / std::f64::consts::PI).sqrt();
+            for &dec in &[-85.0_f64, 0.0, 85.0] {
+                let center = SkyCoord::new(359.5, dec);
+                for n_pt in 1..=25 {
+                    let tiles = tile_localization(&center, n_pt, fov_deg2);
+                    assert!(
+                        tiles.iter().any(|p| center.separation(p) <= r_fov),
+                        "Circular ToO tiling (fov={fov_deg2}, dec={dec}, n={n_pt}) missed trigger center"
+                    );
+                }
+            }
+        }
     }
 }
