@@ -1003,6 +1003,7 @@ fn metzger_kn_mags_multishell(
     const T_MIN_DAY: f64 = 0.005;
     const N_GRID: usize = 200;
     const N_SHELLS: usize = 300;
+    const N_ACTIVE: usize = N_SHELLS - 1;
 
     let m_tot_msun = 10f64.powf(params[0]).clamp(1e-7, 10.0);
     let v0 = (10f64.powf(params[1]) * C_CMS).clamp(1e-4 * C_CMS, 0.99 * C_CMS);
@@ -1023,38 +1024,42 @@ fn metzger_kn_mags_multishell(
 
     let log_t_min = T_MIN_DAY.ln();
     let log_t_max = (phase_max * 1.05).max(T_MIN_DAY * 2.0).ln();
-    let grid_t_day: Vec<f64> = (0..N_GRID)
-        .map(|i| (log_t_min + (log_t_max - log_t_min) * i as f64 / (N_GRID - 1) as f64).exp())
-        .collect();
+    let mut grid_t_day = [0.0_f64; N_GRID];
+    for i in 0..N_GRID {
+        grid_t_day[i] =
+            (log_t_min + (log_t_max - log_t_min) * i as f64 / (N_GRID - 1) as f64).exp();
+    }
 
     let m_min_msun = (1e-8_f64).min(m_tot_msun * 1e-4);
     let log_m_min = m_min_msun.ln();
     let log_m_max = m_tot_msun.ln();
-    let m_edges: Vec<f64> = (0..N_SHELLS)
-        .map(|j| (log_m_min + (log_m_max - log_m_min) * j as f64 / (N_SHELLS - 1) as f64).exp())
-        .collect();
+    let mut m_edges = [0.0_f64; N_SHELLS];
+    for j in 0..N_SHELLS {
+        m_edges[j] =
+            (log_m_min + (log_m_max - log_m_min) * j as f64 / (N_SHELLS - 1) as f64).exp();
+    }
 
-    let n_active = N_SHELLS - 1;
-    let mut m_sh = Vec::with_capacity(n_active);
-    let mut dm_msun = Vec::with_capacity(n_active);
-    let mut vm = Vec::with_capacity(n_active);
-    let mut xn0 = Vec::with_capacity(n_active);
-    let mut xr = Vec::with_capacity(n_active);
+    let n_active = N_ACTIVE;
+    let mut m_sh = [0.0_f64; N_ACTIVE];
+    let mut dm_msun = [0.0_f64; N_ACTIVE];
+    let mut vm = [0.0_f64; N_ACTIVE];
+    let mut xn0 = [0.0_f64; N_ACTIVE];
+    let mut xr = [0.0_f64; N_ACTIVE];
 
     for j in 0..n_active {
         let mj = m_edges[j];
-        m_sh.push(mj);
-        dm_msun.push(m_edges[j + 1] - mj);
-        vm.push((v0 * (mj / m_tot_msun).powf(-1.0 / BETA_VEL)).min(C_CMS));
+        m_sh[j] = mj;
+        dm_msun[j] = m_edges[j + 1] - mj;
+        vm[j] = (v0 * (mj / m_tot_msun).powf(-1.0 / BETA_VEL)).min(C_CMS);
         let xnj = 0.8 * std::f64::consts::FRAC_2_PI * (1e-8 / mj).atan();
-        xn0.push(xnj);
-        xr.push(1.0 - xnj);
+        xn0[j] = xnj;
+        xr[j] = 1.0 - xnj;
     }
 
-    let mut ene = vec![0.0_f64; n_active];
-    let mut tau_shells = vec![0.0_f64; n_active];
-    let mut grid_temp = Vec::with_capacity(N_GRID);
-    let mut grid_r = Vec::with_capacity(N_GRID);
+    let mut ene = [0.0_f64; N_ACTIVE];
+    let mut tau_shells = [0.0_f64; N_ACTIVE];
+    let mut grid_temp = [0.0_f64; N_GRID];
+    let mut grid_r = [0.0_f64; N_GRID];
 
     for i in 0..N_GRID {
         let t_day = grid_t_day[i];
@@ -1134,8 +1139,8 @@ fn metzger_kn_mags_multishell(
         } else {
             0.0
         };
-        grid_temp.push(t_eff);
-        grid_r.push(r_ph);
+        grid_temp[i] = t_eff;
+        grid_r[i] = r_ph;
     }
 
     let dist_sq = d_l_cm * d_l_cm;

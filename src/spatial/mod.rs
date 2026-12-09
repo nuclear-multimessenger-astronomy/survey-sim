@@ -185,23 +185,21 @@ impl SpatialIndex {
         result
     }
 
-    /// Query observation indices within a cone of given radius around a position.
-    ///
-    /// Uses `cdshealpix::nested::cone_coverage_approx` to compute the MOC
-    /// (Multi-Order Coverage) of the cone, then looks up all observations
-    /// whose pointing centers fall in any covered pixel. This correctly
-    /// handles arbitrary FoV sizes regardless of NSIDE.
-    ///
-    /// Falls back to neighbor queries at very low depth (< 3) where the
-    /// cone coverage algorithm has numerical issues.
-    pub fn query_cone(&self, ra_deg: f64, dec_deg: f64, radius_deg: f64) -> Vec<usize> {
+    /// Visit every `(pixel_hash, observation_indices)` in a cone around `(ra_deg, dec_deg)`
+    /// in the exact traversal order used by `query_cone`, without intermediate allocations.
+    pub fn for_each_pixel_in_cone(
+        &self,
+        ra_deg: f64,
+        dec_deg: f64,
+        radius_deg: f64,
+        mut visit: impl FnMut(u64, &[usize]),
+    ) {
         if self.depth < 3 {
             // At low HEALPix depth (<= 192 pixels), prune populated pixels against their
             // exact bounding spheres on S^2 (zero false negatives for any FoV radius).
             let r_rad = radius_deg.clamp(0.0, 180.0).to_radians();
             let (sin_r, cos_r) = r_rad.sin_cos();
             let q_xyz = lonlat_to_xyz(ra_deg, dec_deg);
-            let mut result = Vec::new();
             for bound in &self.coarse_bounds {
                 let sum_r = r_rad + bound.r_pix_rad;
                 let overlaps = if sum_r >= std::f64::consts::PI {
@@ -212,11 +210,11 @@ impl SpatialIndex {
                 };
                 if overlaps {
                     if let Some(indices) = self.pixel_map.get(&bound.pixel) {
-                        result.extend(indices);
+                        visit(bound.pixel, indices);
                     }
                 }
             }
-            return result;
+            return;
         }
 
         use cdshealpix::nested::cone_coverage_approx;
@@ -231,12 +229,34 @@ impl SpatialIndex {
 
         let cone_bmoc = cone_coverage_approx(self.depth, lon_rad, lat_rad, radius_rad);
 
-        let mut result = Vec::new();
         for pixel_hash in cone_bmoc.flat_iter() {
             if let Some(indices) = self.pixel_map.get(&pixel_hash) {
-                result.extend(indices);
+                visit(pixel_hash, indices);
             }
         }
+    }
+
+    /// Iterate over all populated `(pixel_hash, observation_indices)` buckets.
+    pub fn pixel_entries(&self) -> impl Iterator<Item = (u64, &[usize])> {
+        self.pixel_map
+            .iter()
+            .map(|(&pixel, indices)| (pixel, indices.as_slice()))
+    }
+
+    /// Query observation indices within a cone of given radius around a position.
+    ///
+    /// Uses `cdshealpix::nested::cone_coverage_approx` to compute the MOC
+    /// (Multi-Order Coverage) of the cone, then looks up all observations
+    /// whose pointing centers fall in any covered pixel. This correctly
+    /// handles arbitrary FoV sizes regardless of NSIDE.
+    ///
+    /// Falls back to neighbor queries at very low depth (< 3) where the
+    /// cone coverage algorithm has numerical issues.
+    pub fn query_cone(&self, ra_deg: f64, dec_deg: f64, radius_deg: f64) -> Vec<usize> {
+        let mut result = Vec::new();
+        self.for_each_pixel_in_cone(ra_deg, dec_deg, radius_deg, |_, indices| {
+            result.extend_from_slice(indices);
+        });
         result
     }
 

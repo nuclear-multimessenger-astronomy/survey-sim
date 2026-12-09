@@ -346,13 +346,15 @@ class FiestaSALT3Model:
                 for band, mags in interp_flat.items():
                     all_mags_flat[band][chunk_global_slices] = mags
 
+        out_mags = {}
+        for band, arr in all_mags_flat.items():
+            out_mags[band] = arr
         for band in set(obs_bands_flat):
-            if band not in all_mags_flat:
-                all_mags_flat[band] = np.full(total_obs_all, 99.0, dtype=np.float64)
+            if band not in out_mags:
+                out_mags[band] = [99.0] * total_obs_all
 
-        # Return flat arrays: (obs_times_flat, {band: flat_mags_array}, obs_counts)
-        # The Rust side splits using obs_counts.
-        return (obs_times_flat.tolist(), {k: v.tolist() for k, v in all_mags_flat.items()}, obs_counts.tolist())
+        # Return flat arrays directly (Rust side borrows NumPy buffers zero-copy).
+        return (obs_times_flat, out_mags, obs_counts)
 
     def batch_predict(self, params_list, chunk_size=4096):
         """Batch evaluate multiple SNe Ia using vectorized JAX evaluation.
