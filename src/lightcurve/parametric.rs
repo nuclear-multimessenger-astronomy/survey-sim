@@ -785,6 +785,12 @@ impl LightcurveModel for ParametricModel {
         times_mjd: &[f64],
         bands: &[Band],
     ) -> Result<LightcurveEvaluation> {
+        if times_mjd.is_empty() {
+            return Ok(LightcurveEvaluation {
+                apparent_mags: HashMap::new(),
+                times_mjd: Vec::new(),
+            });
+        }
         let model = self
             .model_override
             .unwrap_or_else(|| default_model_for_type(instance.transient_type));

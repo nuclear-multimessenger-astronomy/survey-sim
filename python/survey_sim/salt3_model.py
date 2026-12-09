@@ -242,6 +242,7 @@ class FiestaSALT3Model:
 
         x1s = params.get("x1", np.zeros(N))
         cs = params.get("c", np.zeros(N))
+        t0_offsets = params.get("t0_offset", None)
 
         # Compute log10_x0 vectorized (Tripp 1998: alpha = +0.14)
         mus = 5.0 * np.log10(d_ls * 1e6 / 10.0)
@@ -312,8 +313,12 @@ class FiestaSALT3Model:
                 global_trans_idx = chunk_indices[local_trans_idx]
 
                 # Rest-frame times (fully vectorized)
-                rest_flat = (obs_flat - t_exps[global_trans_idx]) / (1.0 + redshifts[global_trans_idx]) - 17.0
-                t_max_rel = min(float(grid_t[-1]), self.max_phase_days - 17.0)
+                if t0_offsets is None:
+                    t0_off_obs = 17.0
+                else:
+                    t0_off_obs = t0_offsets[global_trans_idx]
+                rest_flat = (obs_flat - t_exps[global_trans_idx]) / (1.0 + redshifts[global_trans_idx]) - t0_off_obs
+                t_max_rel = np.minimum(float(grid_t[-1]), self.max_phase_days - t0_off_obs)
                 out_of_range = (rest_flat < float(grid_t[0])) | (rest_flat > t_max_rel)
 
                 # Clamp and interpolate on flat arrays, masking out-of-range & UV-floor phases to 99.0

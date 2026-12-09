@@ -313,7 +313,10 @@ class FiestaKNModel:
         param_dict = {name: np.asarray(arr, dtype=np.float64) for name, arr in zip(param_names, param_arrays)}
 
         # GPU vmap / JIT call in fixed-size padded chunks to avoid tail XLA recompilation.
+        # For small batches (N < CHUNK, e.g. ToO or skymap runs), pad to bounded buckets
+        # so small-N evaluations avoid 2048-row compute overhead while keeping <= 4 static shapes.
         CHUNK = 2048
+        _PAD_BUCKETS = (64, 256, 512, 2048)
         use_sliced = (
             self._jit_vpredict_sliced is not None
             and float(redshifts.max()) <= self._z_slice_cap
@@ -335,10 +338,16 @@ class FiestaKNModel:
                 c1 = min(c0 + CHUNK, N)
                 n_c = c1 - c0
                 if n_c < CHUNK:
-                    pad_n = CHUNK - n_c
-                    X_pad = np.vstack([X_mat_np[c0:c1], np.repeat(X_mat_np[c0 : c0 + 1], pad_n, axis=0)])
-                    z_pad = np.concatenate([zs_f32[c0:c1], np.repeat(zs_f32[c0 : c0 + 1], pad_n)])
-                    dl_pad = np.concatenate([dls_f32[c0:c1], np.repeat(dls_f32[c0 : c0 + 1], pad_n)])
+                    pad_target = CHUNK if N >= CHUNK else next(b for b in _PAD_BUCKETS if b >= n_c)
+                    pad_n = pad_target - n_c
+                    if pad_n > 0:
+                        X_pad = np.vstack([X_mat_np[c0:c1], np.repeat(X_mat_np[c0 : c0 + 1], pad_n, axis=0)])
+                        z_pad = np.concatenate([zs_f32[c0:c1], np.repeat(zs_f32[c0 : c0 + 1], pad_n)])
+                        dl_pad = np.concatenate([dls_f32[c0:c1], np.repeat(dls_f32[c0 : c0 + 1], pad_n)])
+                    else:
+                        X_pad = X_mat_np[c0:c1]
+                        z_pad = zs_f32[c0:c1]
+                        dl_pad = dls_f32[c0:c1]
                     t_chunk, m_chunk = self._jit_vpredict_sliced(
                         jnp.asarray(X_pad), jnp.asarray(z_pad), jnp.asarray(dl_pad)
                     )

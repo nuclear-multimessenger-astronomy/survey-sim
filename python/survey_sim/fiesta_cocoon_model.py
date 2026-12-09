@@ -13,6 +13,7 @@ except ImportError as err:
     ShockedCocoonModel = None
     _FIESTA_IMPORT_ERROR = err
 
+from survey_sim.fiesta_shock_cooling_model import _widen_analytical_nu_grid
 from survey_sim.survey_config import ZTF_BAND_MAP, LSST_BAND_MAP, resolve_band_map
 
 _BAND_TO_FIESTA = LSST_BAND_MAP
@@ -36,7 +37,9 @@ class FiestaCocoonModel:
         Custom mapping from short band name to fiesta filter name.
     """
 
-    def __init__(self, survey="ztf", filters=None, band_map=None):
+    apply_host_extinction = True
+
+    def __init__(self, survey="ztf", filters=None, band_map=None, max_phase_days=None):
         if ShockedCocoonModel is None:
             raise ImportError(
                 "FiestaCocoonModel requires fiesta to be installed. "
@@ -49,6 +52,13 @@ class FiestaCocoonModel:
         fiesta_filters = list(self.band_map.values())
         self.filters = fiesta_filters
         self.model = ShockedCocoonModel(filters=fiesta_filters)
+        _widen_analytical_nu_grid(self.model)
+        self.max_phase_days = (
+            float(max_phase_days)
+            if max_phase_days is not None
+            else float(self.model.times[-1])
+        )
+        self.min_phase_days = 0.0
 
     def predict(self, params):
         """Evaluate the shocked cocoon model at observation times.
@@ -69,6 +79,8 @@ class FiestaCocoonModel:
         raw_obs_times = list(params["_obs_times_mjd"])
         obs_times_mjd = np.asarray(raw_obs_times, dtype=np.float64)
         obs_bands = list(params["_obs_bands"])
+        if len(obs_times_mjd) == 0:
+            return [], {b: [] for b in set(obs_bands)}
         t_exp = float(params["_t_exp"])
         redshift = float(params["redshift"])
         d_l = float(params.get("luminosity_distance", params.get("d_l", 100.0)))
@@ -103,7 +115,7 @@ class FiestaCocoonModel:
             if fiesta_filt in model_mags:
                 grid_m = np.asarray(model_mags[fiesta_filt], dtype=np.float64)
                 interp_all = np.interp(obs_rest_days, model_times, grid_m, left=99.0, right=99.0)
-                interp_all = np.where(obs_rest_days <= 0.0, 99.0, interp_all)
+                interp_all = np.where((obs_rest_days <= 0.0) | (obs_rest_days > self.max_phase_days), 99.0, interp_all)
                 result_mags[short_band] = interp_all.tolist()
 
         for band in set(obs_bands):

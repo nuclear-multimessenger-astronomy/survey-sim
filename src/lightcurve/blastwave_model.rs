@@ -233,6 +233,12 @@ impl LightcurveModel for BlastwaveModel {
         times_mjd: &[f64],
         bands: &[Band],
     ) -> Result<LightcurveEvaluation> {
+        if times_mjd.is_empty() {
+            return Ok(LightcurveEvaluation {
+                apparent_mags: HashMap::new(),
+                times_mjd: Vec::new(),
+            });
+        }
         let params = &instance.model_params;
 
         // Extract physical parameters.

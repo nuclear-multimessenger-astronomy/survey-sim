@@ -5,8 +5,6 @@
 //! detection. This solves the fundamental mismatch between isotropic injection
 //! (which misses small FoV instruments) and targeted follow-up.
 
-use std::collections::HashMap;
-
 use rayon::prelude::*;
 
 use crate::detection::{
@@ -18,8 +16,8 @@ use crate::lightcurve::LightcurveModel;
 use crate::population::PopulationGenerator;
 use crate::survey::observing_scenario::GwEvent;
 use crate::survey::too::{TooStrategy, TooTrigger};
-use crate::survey::SurveyStore;
-use crate::types::{Cosmology, TransientInstance};
+use crate::survey::{FocalPlaneFootprint, SurveyObservation, SurveyStore};
+use crate::types::{Band, Cosmology, TransientInstance};
 
 /// Result of a ToO simulation for a single GW event.
 #[derive(Clone, Debug)]
@@ -142,136 +140,225 @@ pub fn run_too_simulation(
     );
 
     let uses_python = model.requires_gil();
+    let supports_batch = model.supports_batch();
+    let strategy_inst = strategy.instrument();
+    let (footprint, fov_radius_deg) = SurveyStore::footprint_for_instrument(&strategy_inst);
+    let unstacked = criteria.stack_windows_s.is_empty();
+    let min_phase = model.min_phase_days().max(0.0);
 
-    // Process events — parallel for Rust models, sequential for Python.
-    let process_event = |event: &&GwEvent, idx: usize| -> Option<TooEventResult> {
-        // Generate one KN instance to get realistic model parameters.
-        let mut rng = rand::rngs::SmallRng::seed_from_u64(42 + idx as u64);
-        let mut instances = population.generate(1, &mut rng);
-        if instances.is_empty() {
-            return None;
-        }
-        let mut instance = instances.remove(0);
+    struct PreparedTooEvent {
+        idx: usize,
+        event: GwEvent,
+        instance: TransientInstance,
+        matched_obs: Vec<SurveyObservation>,
+        n_observations: usize,
+    }
 
-        // Override position, Galactic extinction, distance, and timing to match the GW event.
-        instance.coord = crate::types::SkyCoord::new(event.ra, event.dec);
-        instance.mw_extinction_av = mw_extinction_av(event.ra, event.dec);
-        instance.d_l = event.distance_mpc;
-        instance.z = cosmology.redshift_from_distance(event.distance_mpc);
-        instance.t_exp = trigger_mjd; // explosion at trigger time
+    enum Phase1Event {
+        ZeroMatch(usize, TooEventResult),
+        NeedsEval(PreparedTooEvent),
+    }
 
-        // Store raw GW inclination [0, pi] and equatorial-symmetry-folded [0, pi/2] EM viewing angle
-        // (`inclination_EM`) expected by axisymmetric kilonova surrogates (e.g. Bu2026).
-        let inc_mod_pi = event.inclination.rem_euclid(std::f64::consts::PI);
-        let inc_em = inc_mod_pi.min(std::f64::consts::PI - inc_mod_pi);
-        instance
-            .model_params
-            .insert("inclination".to_string(), event.inclination);
-        instance
-            .model_params
-            .insert("inclination_EM".to_string(), inc_em);
+    // Phase 1: Generate instances, tile ToO pointings, and filter directly against the strategy footprint
+    // in parallel without allocating a per-event HEALPix SurveyStore.
+    let phase1: Vec<Phase1Event> = relevant_events
+        .par_iter()
+        .enumerate()
+        .filter_map(|(idx, event)| {
+            let mut rng = rand::rngs::SmallRng::seed_from_u64(42 + idx as u64);
+            let mut instances = population.generate(1, &mut rng);
+            if instances.is_empty() {
+                return None;
+            }
+            let mut instance = instances.remove(0);
 
-        // Generate ToO observations for this event.
-        let trigger = TooTrigger {
-            coord: instance.coord,
-            trigger_mjd,
-            localization_area_deg2: event.area_90,
-            distance_mpc: Some(event.distance_mpc),
-        };
-        let observations = strategy.generate_observations(&trigger, 0);
-        let n_observations = observations.len();
+            // Override position, Galactic extinction, distance, and timing to match the GW event.
+            instance.coord = crate::types::SkyCoord::new(event.ra, event.dec);
+            instance.mw_extinction_av = mw_extinction_av(event.ra, event.dec);
+            instance.d_l = event.distance_mpc;
+            instance.z = cosmology.redshift_from_distance(event.distance_mpc);
+            instance.t_exp = trigger_mjd;
 
-        if observations.is_empty() {
-            return None;
-        }
+            // Store raw GW inclination [0, pi] and equatorial-symmetry-folded [0, pi/2] EM viewing angle
+            // (`inclination_EM`) expected by axisymmetric kilonova surrogates (e.g. Bu2026).
+            let inc_mod_pi = event.inclination.rem_euclid(std::f64::consts::PI);
+            let inc_em = inc_mod_pi.min(std::f64::consts::PI - inc_mod_pi);
+            instance
+                .model_params
+                .insert("inclination".to_string(), event.inclination);
+            instance
+                .model_params
+                .insert("inclination_EM".to_string(), inc_em);
 
-        // Build a temporary survey store configured with the ToO strategy's instrument FoV
-        // (e.g. Rubin 9.6 deg^2 Andreoni+2024; ULTRASAT 204 deg^2 Shvartzvald+2024; ZTF 64-quadrant).
-        let store = SurveyStore::new(observations, 64).with_instrument(strategy.instrument());
+            let trigger = TooTrigger {
+                coord: instance.coord,
+                trigger_mjd,
+                localization_area_deg2: event.area_90,
+                distance_mpc: Some(event.distance_mpc),
+            };
+            let observations = strategy.generate_observations(&trigger, 0);
+            let n_observations = observations.len();
+            if observations.is_empty() {
+                return None;
+            }
 
-        // Phase 1: Spatial matching.
-        let time_window = model.max_phase_days_for_instance(&instance);
-        let mjd_min = instance.t_exp;
-        let mjd_max = instance.t_exp + time_window * (1.0 + instance.z);
-        let obs_indices = store.query(&instance.coord, mjd_min, mjd_max);
+            let time_window = model.max_phase_days_for_instance(&instance);
+            let mjd_min = instance.t_exp;
+            let mjd_max = instance.t_exp + time_window * (1.0 + instance.z);
+            let t_lo_active = if unstacked {
+                instance.t_exp + min_phase * (1.0 + instance.z.max(0.0))
+            } else {
+                instance.t_exp
+            };
 
-        if obs_indices.is_empty() {
-            return Some(TooEventResult {
+            let mut has_active_visit = false;
+            let mut matched_obs = Vec::new();
+            for obs in observations {
+                if obs.mjd < mjd_min || obs.mjd > mjd_max {
+                    continue;
+                }
+                let in_fp = match footprint {
+                    FocalPlaneFootprint::Circular => {
+                        instance.coord.separation(&obs.coord) <= fov_radius_deg
+                    }
+                    FocalPlaneFootprint::Ztf64Quadrants => {
+                        crate::spatial::ztf_rcid_at(&obs.coord, &instance.coord).is_some()
+                    }
+                };
+                if !in_fp {
+                    continue;
+                }
+                if obs.five_sigma_depth.is_finite()
+                    && obs.five_sigma_depth > 0.0
+                    && obs.mjd >= t_lo_active
+                {
+                    has_active_visit = true;
+                }
+                matched_obs.push(obs);
+            }
+
+            if matched_obs.is_empty() || !has_active_visit {
+                return Some(Phase1Event::ZeroMatch(
+                    idx,
+                    TooEventResult {
+                        event: (*event).clone(),
+                        instance,
+                        detection: DetectionResult::non_detected(),
+                        n_observations,
+                    },
+                ));
+            }
+
+            Some(Phase1Event::NeedsEval(PreparedTooEvent {
+                idx,
                 event: (*event).clone(),
                 instance,
-                detection: DetectionResult {
-                    detected: false,
-                    n_detections: 0,
-                    n_detections_primary: 0,
-                    n_bands_detected: 0,
-                    first_detection_mjd: None,
-                    last_detection_mjd: None,
-                    detections_per_band: HashMap::new(),
-                    best_rise_rate: None,
-                    best_fade_rate: None,
-                    is_fast_transient: false,
-                    peak_mjd: None,
-                    peak_mag: None,
-                    n_pre_peak: 0,
-                    n_post_peak: 0,
-                    phase_min_days: None,
-                    phase_max_days: None,
-                },
+                matched_obs,
                 n_observations,
-            });
+            }))
+        })
+        .collect();
+
+    let mut ordered_results: Vec<(usize, TooEventResult)> = Vec::with_capacity(phase1.len());
+    let mut pending: Vec<PreparedTooEvent> = Vec::new();
+    for item in phase1 {
+        match item {
+            Phase1Event::ZeroMatch(idx, res) => ordered_results.push((idx, res)),
+            Phase1Event::NeedsEval(prep) => pending.push(prep),
         }
+    }
 
-        // Phase 2: Lightcurve evaluation.
-        let times: Vec<f64> = obs_indices.iter().map(|&oi| store.get(oi).mjd).collect();
-        let bands: Vec<_> = obs_indices
-            .iter()
-            .map(|&oi| store.get(oi).band.clone())
-            .collect();
+    // Phase 2 & 3: Chunked lightcurve evaluation (batched for GPU/JAX models, Rayon for Rust models)
+    // followed by Rayon-parallel detection evaluation.
+    const EVAL_CHUNK_SIZE: usize = 16_384;
+    for chunk in pending.chunks_mut(EVAL_CHUNK_SIZE) {
+        let mut evaluated: Vec<(usize, crate::lightcurve::LightcurveEvaluation)> = if supports_batch {
+            let inst_refs: Vec<&TransientInstance> =
+                chunk.iter().map(|p| &p.instance).collect();
+            let times_vecs: Vec<Vec<f64>> = chunk
+                .iter()
+                .map(|p| p.matched_obs.iter().map(|o| o.mjd).collect())
+                .collect();
+            let bands_vecs: Vec<Vec<Band>> = chunk
+                .iter()
+                .map(|p| p.matched_obs.iter().map(|o| o.band.clone()).collect())
+                .collect();
+            let times_refs: Vec<&[f64]> = times_vecs.iter().map(|t| t.as_slice()).collect();
+            let bands_refs: Vec<&[Band]> = bands_vecs.iter().map(|b| b.as_slice()).collect();
 
-        let eval = match model.evaluate(&instance, &times, &bands) {
-            Ok(e) => e,
-            Err(_) => return None,
+            let results = model.batch_evaluate(&inst_refs, &times_refs, &bands_refs);
+            results
+                .into_iter()
+                .enumerate()
+                .filter_map(|(pos, res)| res.ok().map(|eval| (pos, eval)))
+                .collect()
+        } else if uses_python {
+            chunk
+                .iter()
+                .enumerate()
+                .filter_map(|(pos, p)| {
+                    let times: Vec<f64> = p.matched_obs.iter().map(|o| o.mjd).collect();
+                    let bands: Vec<Band> = p.matched_obs.iter().map(|o| o.band.clone()).collect();
+                    model
+                        .evaluate(&p.instance, &times, &bands)
+                        .ok()
+                        .map(|eval| (pos, eval))
+                })
+                .collect()
+        } else {
+            chunk
+                .par_iter()
+                .enumerate()
+                .filter_map(|(pos, p)| {
+                    let times: Vec<f64> = p.matched_obs.iter().map(|o| o.mjd).collect();
+                    let bands: Vec<Band> = p.matched_obs.iter().map(|o| o.band.clone()).collect();
+                    model
+                        .evaluate(&p.instance, &times, &bands)
+                        .ok()
+                        .map(|eval| (pos, eval))
+                })
+                .collect()
         };
 
-        // Phase 3: Detection evaluation with explosion MJD context and position-dependent depth.
-        let obs_refs: Vec<_> = obs_indices.iter().map(|&oi| store.get(oi)).collect();
-        let depths: Vec<f64> = obs_indices
-            .iter()
-            .map(|&oi| store.depth_at(oi, &instance.coord))
+        let det_results: Vec<(usize, TooEventResult)> = evaluated
+            .par_drain(..)
+            .map(|(pos, eval)| {
+                let p = &chunk[pos];
+                let obs_refs: Vec<&SurveyObservation> = p.matched_obs.iter().collect();
+                let depths: Vec<f64> = p
+                    .matched_obs
+                    .iter()
+                    .map(|o| o.five_sigma_depth)
+                    .collect();
+                let sample_seed = instance_noise_seed(42, 0, p.idx);
+                let (mut detection, _, _) = evaluate_detection_seeded_with_photometry(
+                    &eval,
+                    &obs_refs,
+                    Some(&depths),
+                    criteria,
+                    Some(p.instance.t_exp),
+                    Some(sample_seed),
+                    false,
+                );
+                apply_post_detection_cuts(&mut detection, &p.instance.coord, criteria, sample_seed);
+                (
+                    p.idx,
+                    TooEventResult {
+                        event: p.event.clone(),
+                        instance: p.instance.clone(),
+                        detection,
+                        n_observations: p.n_observations,
+                    },
+                )
+            })
             .collect();
-        let sample_seed = instance_noise_seed(42, 0, idx);
-        let (mut detection, _, _) = evaluate_detection_seeded_with_photometry(
-            &eval,
-            &obs_refs,
-            Some(&depths),
-            criteria,
-            Some(instance.t_exp),
-            Some(sample_seed),
-            false,
-        );
-        apply_post_detection_cuts(&mut detection, &instance.coord, criteria, sample_seed);
 
-        Some(TooEventResult {
-            event: (*event).clone(),
-            instance,
-            detection,
-            n_observations,
-        })
-    };
+        ordered_results.extend(det_results);
+    }
 
-    let event_results: Vec<TooEventResult> = if uses_python {
-        relevant_events
-            .iter()
-            .enumerate()
-            .filter_map(|(i, e)| process_event(e, i))
-            .collect()
-    } else {
-        relevant_events
-            .par_iter()
-            .enumerate()
-            .filter_map(|(i, e)| process_event(e, i))
-            .collect()
-    };
+    ordered_results.sort_by_key(|(idx, _)| *idx);
+    let event_results: Vec<TooEventResult> =
+        ordered_results.into_iter().map(|(_, r)| r).collect();
 
     let n_events = event_results.len();
     let n_detected = event_results.iter().filter(|r| r.detection.detected).count();
