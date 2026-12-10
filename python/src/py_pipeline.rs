@@ -4,12 +4,10 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use survey_sim::detection::DetectionCriteria;
-use survey_sim::lightcurve::LightcurveModel;
 use survey_sim::efficiency::{
     rates::{compute_rate_with_evolution, estimate_survey_omega},
     EfficiencyGrid, GridAxis,
 };
-use survey_sim::types::Cosmology;
 
 use crate::py_detection::PyDetectionCriteria;
 use crate::py_lightcurve::{PyBlastwaveModel, PyMetzgerKNModel, PyParametricModel, PythonCallbackModel};
@@ -89,6 +87,207 @@ pub struct PySimulationPipeline {
     pre_survey_padding_days: f64,
 }
 
+fn extract_lightcurve_model(
+    py: Python<'_>,
+    model_obj: &PyObject,
+) -> PyResult<Box<dyn survey_sim::lightcurve::LightcurveModel>> {
+    if let Ok(kn_model) = model_obj.extract::<PyRef<PyMetzgerKNModel>>(py) {
+        Ok(Box::new(kn_model.to_model()))
+    } else if let Ok(bw_model) = model_obj.extract::<PyRef<PyBlastwaveModel>>(py) {
+        Ok(Box::new(bw_model.to_model()))
+    } else if let Ok(param_model) = model_obj.extract::<PyRef<PyParametricModel>>(py) {
+        Ok(Box::new(param_model.to_model()))
+    } else {
+        Ok(Box::new(PythonCallbackModel::new(model_obj.clone_ref(py))))
+    }
+}
+
+struct PreparedInputs {
+    rust_populations: Vec<Box<dyn survey_sim::population::PopulationGenerator>>,
+    pop_abs_mag_tables: Vec<Option<(f64, Vec<f64>)>>,
+    rust_models: HashMap<String, Box<dyn survey_sim::lightcurve::LightcurveModel>>,
+    pad_days: f64,
+}
+
+impl PySimulationPipeline {
+    fn prepare_inputs(&self, py: Python<'_>, mjd_min: f64, mjd_max: f64) -> PyResult<PreparedInputs> {
+        if let Some(ref labels) = self.population_labels {
+            if labels.len() != self.populations.len() {
+                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                    "population_labels length ({}) must match populations length ({})",
+                    labels.len(),
+                    self.populations.len()
+                )));
+            }
+        }
+
+        let mut rust_populations: Vec<Box<dyn survey_sim::population::PopulationGenerator>> =
+            Vec::new();
+        let mut pop_abs_mag_tables: Vec<Option<(f64, Vec<f64>)>> = Vec::with_capacity(self.populations.len());
+        let mut label_counts_init: HashMap<String, usize> = HashMap::new();
+
+        for (pop_idx, raw_entry) in self.populations.iter().enumerate() {
+            let (tuple_label, pop_obj): (Option<String>, PyObject) =
+                if let Ok((lbl, obj)) = raw_entry.extract::<(String, PyObject)>(py) {
+                    (Some(lbl), obj)
+                } else {
+                    (None, raw_entry.clone_ref(py))
+                };
+
+            let explicit_label = tuple_label.or_else(|| {
+                self.population_labels
+                    .as_ref()
+                    .and_then(|v| v.get(pop_idx).cloned())
+            });
+
+            let base_gen = extract_population_generator(py, &pop_obj, mjd_min, mjd_max)?;
+            let type_name = base_gen.transient_type().to_string();
+            let base_label = explicit_label.clone().unwrap_or_else(|| type_name.clone());
+            let cnt = label_counts_init.entry(base_label.clone()).or_insert(0);
+            *cnt += 1;
+            let pop_label = if *cnt == 1 {
+                base_label.clone()
+            } else {
+                format!("{}_{}", base_label, *cnt)
+            };
+
+            let mut mag_table: Option<(f64, Vec<f64>)> = None;
+            if let Ok(bu_fixed) = pop_obj.extract::<PyRef<PyFixedBu2026KilonovaPopulation>>(py) {
+                if let Some(model_obj) = self
+                    .models
+                    .get(&pop_label)
+                    .or_else(|| self.models.get(&base_label))
+                    .or_else(|| self.models.get(&type_name))
+                {
+                    if let Ok(table_fn) = model_obj.getattr(py, "min_abs_mag_table") {
+                        let d = PyDict::new(py);
+                        let _ = d.set_item("log10_mej_dyn", bu_fixed.log10_mej_dyn);
+                        let _ = d.set_item("v_ej_dyn", bu_fixed.v_ej_dyn);
+                        let _ = d.set_item("Ye_dyn", bu_fixed.ye_dyn);
+                        let _ = d.set_item("log10_mej_wind", bu_fixed.log10_mej_wind);
+                        let _ = d.set_item("v_ej_wind", bu_fixed.v_ej_wind);
+                        let _ = d.set_item("Ye_wind", bu_fixed.ye_wind);
+                        let _ = d.set_item("inclination_EM", bu_fixed.inclination_em);
+                        if let Ok(res_obj) = table_fn.call1(py, (d, bu_fixed.vary_inclination, bu_fixed.z_max)) {
+                            if let Ok(Some(tbl)) = res_obj.extract::<Option<(f64, Vec<f64>)>>(py) {
+                                mag_table = Some(tbl);
+                            }
+                        }
+                    }
+                }
+            }
+            pop_abs_mag_tables.push(mag_table);
+
+            if let Some(lbl) = explicit_label {
+                rust_populations.push(Box::new(
+                    survey_sim::population::TransientPopulation::new(&lbl, base_gen),
+                ));
+            } else {
+                rust_populations.push(base_gen);
+            }
+        }
+
+        let mut rust_models = HashMap::with_capacity(self.models.len());
+        for (name, model_obj) in &self.models {
+            rust_models.insert(name.clone(), extract_lightcurve_model(py, model_obj)?);
+        }
+
+        Ok(PreparedInputs {
+            rust_populations,
+            pop_abs_mag_tables,
+            rust_models,
+            pad_days: self.pre_survey_padding_days.max(0.0),
+        })
+    }
+
+    fn execute_multi(
+        &self,
+        py: Python<'_>,
+        criteria_list: &[DetectionCriteria],
+        include_undetected: bool,
+    ) -> PyResult<Vec<PySimulationResult>> {
+        let (mjd_min, mjd_max, survey_duration_years) = {
+            let survey_ref = self.survey.borrow(py);
+            let pad_days = self.pre_survey_padding_days.max(0.0);
+            (
+                survey_ref.inner.mjd_min - pad_days,
+                survey_ref.inner.mjd_max,
+                survey_ref.inner.duration_years,
+            )
+        };
+        let inputs = self.prepare_inputs(py, mjd_min, mjd_max)?;
+        let survey_ref = self.survey.borrow(py);
+        let survey = &survey_ref.inner;
+        let stack_windows_s = self.stack_windows_s.clone();
+        let time_window_days = self.time_window_days;
+        let skymap_ref = self.skymap.as_ref().map(|s| s.borrow(py));
+        let skymap = skymap_ref.as_ref().map(|s| &s.inner);
+        let trigger_mjd = self.trigger_mjd;
+        let results = py.allow_threads(|| {
+            run_pipeline_multi_borrowed(
+                survey,
+                &inputs.rust_populations,
+                &inputs.pop_abs_mag_tables,
+                &inputs.rust_models,
+                criteria_list,
+                self.n_transients,
+                self.seed,
+                stack_windows_s,
+                time_window_days,
+                include_undetected,
+                skymap,
+                trigger_mjd,
+                inputs.pad_days,
+            )
+        });
+        Ok(results
+            .into_iter()
+            .map(|r| pipeline_result_to_py(r, survey_duration_years))
+            .collect())
+    }
+}
+
+fn pipeline_result_to_py(result: PipelineResult, survey_duration_years: f64) -> PySimulationResult {
+    let per_type_extras = result.per_type_extras;
+    PySimulationResult {
+        n_simulated: result.n_simulated,
+        n_detected: result.n_detected,
+        n_undetected: result.n_undetected,
+        rate_summaries: result
+            .rate_summaries
+            .iter()
+            .enumerate()
+            .map(|(i, rs)| {
+                let (n_sim, n_det, eff_vt) = per_type_extras.get(i).copied().unwrap_or((0, 0, 0.0));
+                PyRateSummary {
+                    transient_type: rs.transient_type.clone(),
+                    volumetric_rate: rs.volumetric_rate,
+                    detections_per_year: rs.detections_per_year,
+                    detections_total: rs.detections_total,
+                    overall_efficiency: rs.overall_efficiency,
+                    n_simulated: n_sim,
+                    n_detected: n_det,
+                    z_max: rs.z_max,
+                    survey_omega_sr: rs.survey_omega_sr,
+                    survey_duration_years,
+                    effective_vt_gpc3_yr: eff_vt,
+                }
+            })
+            .collect(),
+        efficiency_grids: result.efficiency_grids,
+        detected_sources: result
+            .detected_sources
+            .into_iter()
+            .map(|ds| PyDetectedSource { data: ds })
+            .collect(),
+        undetected_sources: result
+            .undetected_sources
+            .into_iter()
+            .map(|ds| PyDetectedSource { data: ds })
+            .collect(),
+    }
+}
+
 #[pymethods]
 impl PySimulationPipeline {
     #[new]
@@ -127,170 +326,183 @@ impl PySimulationPipeline {
     /// Run the simulation pipeline.
     #[pyo3(signature = (include_undetected = false))]
     fn run(&self, py: Python<'_>, include_undetected: bool) -> PyResult<PySimulationResult> {
-        let survey_ref = self.survey.borrow(py);
-        let det_ref = self.detection.borrow(py);
+        let criteria = self.detection.borrow(py).inner.clone();
+        Ok(self.execute_multi(py, &[criteria], include_undetected)?.pop().unwrap())
+    }
 
-        // We need to build the Rust pipeline from the Python objects.
-        // First, reconstruct the survey store reference.
-        // Since SimulationPipeline takes ownership, we need to reload observations.
-        // For now, we'll build a simpler approach: re-extract from the Python objects.
-
-        // Build detection criteria.
-        let criteria = det_ref.inner.clone();
-
-        // Build pipeline (we need the survey's inner data).
-        // This requires the survey to be borrowed for the duration of the run.
-        if let Some(ref labels) = self.population_labels {
-            if labels.len() != self.populations.len() {
-                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                    "population_labels length ({}) must match populations length ({})",
-                    labels.len(),
-                    self.populations.len()
-                )));
+    /// Evaluate multiple `DetectionCriteria` in a single shared Phase 0/1/2 pass (0-ULP identical
+    /// to calling `run()` separately per regime). Accepts `dict[str, DetectionCriteria]` or `list`.
+    #[pyo3(signature = (criteria, include_undetected = false))]
+    fn run_multi(
+        &self,
+        py: Python<'_>,
+        criteria: &Bound<'_, PyAny>,
+        include_undetected: bool,
+    ) -> PyResult<PyObject> {
+        if let Ok(dict) = criteria.downcast::<PyDict>() {
+            let mut keys: Vec<PyObject> = Vec::with_capacity(dict.len());
+            let mut crits: Vec<DetectionCriteria> = Vec::with_capacity(dict.len());
+            for (k, v) in dict.iter() {
+                let c: PyRef<'_, PyDetectionCriteria> = v.extract()?;
+                keys.push(k.into_pyobject(py)?.into());
+                crits.push(c.inner.clone());
             }
-        }
-
-        let pad_days = self.pre_survey_padding_days.max(0.0);
-        let mjd_min = survey_ref.inner.mjd_min - pad_days;
-        let mjd_max = survey_ref.inner.mjd_max;
-
-        // Build populations (accepting either population objects directly or `(label, pop)` 2-tuples).
-        let mut rust_populations: Vec<Box<dyn survey_sim::population::PopulationGenerator>> =
-            Vec::new();
-
-        for (pop_idx, raw_entry) in self.populations.iter().enumerate() {
-            let (tuple_label, pop_obj): (Option<String>, PyObject) =
-                if let Ok((lbl, obj)) = raw_entry.extract::<(String, PyObject)>(py) {
-                    (Some(lbl), obj)
-                } else {
-                    (None, raw_entry.clone_ref(py))
-                };
-
-            let explicit_label = tuple_label.or_else(|| {
-                self.population_labels
-                    .as_ref()
-                    .and_then(|v| v.get(pop_idx).cloned())
-            });
-
-            let base_gen = extract_population_generator(py, &pop_obj, mjd_min, mjd_max)?;
-
-            if let Some(lbl) = explicit_label {
-                rust_populations.push(Box::new(
-                    survey_sim::population::TransientPopulation::new(&lbl, base_gen),
+            if crits.is_empty() || crits.len() > 128 {
+                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                    "run_multi requires between 1 and 128 DetectionCriteria regimes",
                 ));
-            } else {
-                rust_populations.push(base_gen);
             }
-        }
-
-        // Build models.
-        let mut rust_models: HashMap<String, Box<dyn survey_sim::lightcurve::LightcurveModel>> =
-            HashMap::new();
-
-        for (name, model_obj) in &self.models {
-            if let Ok(kn_model) = model_obj.extract::<PyRef<PyMetzgerKNModel>>(py) {
-                rust_models.insert(name.clone(), Box::new(kn_model.to_model()));
-            } else if let Ok(bw_model) = model_obj.extract::<PyRef<PyBlastwaveModel>>(py) {
-                rust_models.insert(name.clone(), Box::new(bw_model.to_model()));
-            } else if let Ok(param_model) = model_obj.extract::<PyRef<PyParametricModel>>(py) {
-                rust_models.insert(name.clone(), Box::new(param_model.to_model()));
-            } else {
-                // Assume it's a Python callback model (e.g., fiestaEM).
-                rust_models.insert(
-                    name.clone(),
-                    Box::new(PythonCallbackModel::new(model_obj.clone_ref(py))),
-                );
+            let out_results = self.execute_multi(py, &crits, include_undetected)?;
+            let out_dict = PyDict::new(py);
+            for (k, res) in keys.into_iter().zip(out_results.into_iter()) {
+                out_dict.set_item(k, res.into_pyobject(py)?)?;
             }
+            Ok(out_dict.into())
+        } else {
+            let items: Vec<PyRef<'_, PyDetectionCriteria>> = criteria.extract()?;
+            if items.is_empty() || items.len() > 128 {
+                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                    "run_multi requires between 1 and 128 DetectionCriteria regimes",
+                ));
+            }
+            let crits: Vec<DetectionCriteria> = items.iter().map(|c| c.inner.clone()).collect();
+            let out_results = self.execute_multi(py, &crits, include_undetected)?;
+            let py_list = pyo3::types::PyList::new(
+                py,
+                out_results
+                    .into_iter()
+                    .map(|r| r.into_pyobject(py))
+                    .collect::<PyResult<Vec<_>>>()?,
+            )?;
+            Ok(py_list.into())
         }
-
-        // We need to construct the pipeline, but it takes ownership of SurveyStore.
-        // For the Python binding, we'll reconstruct by loading observations again,
-        // or we can work around this by using the survey reference directly.
-        // For simplicity, let's reconstruct the observations from the borrow.
-        drop(survey_ref);
-        drop(det_ref);
-
-        // Unfortunately, SimulationPipeline takes ownership of SurveyStore.
-        // For the Python API, we need to reconstruct. Let's modify the approach:
-        // We'll run the pipeline phases manually using the borrowed survey.
-
-        let survey_ref = self.survey.borrow(py);
-        let survey = &survey_ref.inner;
-
-        // Run simulation manually (simplified version that borrows survey).
-        let stack_windows_s = self.stack_windows_s.clone();
-        let time_window_days = self.time_window_days;
-        let skymap_ref = self.skymap.as_ref().map(|s| s.borrow(py));
-        let skymap = skymap_ref.as_ref().map(|s| &s.inner);
-        let trigger_mjd = self.trigger_mjd;
-        let result = py.allow_threads(|| {
-            run_pipeline_borrowed(
-                survey,
-                &rust_populations,
-                &rust_models,
-                &criteria,
-                self.n_transients,
-                self.seed,
-                stack_windows_s,
-                time_window_days,
-                include_undetected,
-                skymap,
-                trigger_mjd,
-                pad_days,
-            )
-        });
-
-        let survey_duration_years = survey_ref.inner.duration_years;
-        let per_type_extras = result.per_type_extras.clone();
-        Ok(PySimulationResult {
-            n_simulated: result.n_simulated,
-            n_detected: result.n_detected,
-            n_undetected: result.n_undetected,
-            rate_summaries: result
-                .rate_summaries
-                .iter()
-                .enumerate()
-                .map(|(i, rs)| {
-                    let (n_sim, n_det, eff_vt) = per_type_extras
-                        .get(i)
-                        .copied()
-                        .unwrap_or((0, 0, 0.0));
-                    PyRateSummary {
-                        transient_type: rs.transient_type.clone(),
-                        volumetric_rate: rs.volumetric_rate,
-                        detections_per_year: rs.detections_per_year,
-                        detections_total: rs.detections_total,
-                        overall_efficiency: rs.overall_efficiency,
-                        n_simulated: n_sim,
-                        n_detected: n_det,
-                        z_max: rs.z_max,
-                        survey_omega_sr: rs.survey_omega_sr,
-                        survey_duration_years,
-                        effective_vt_gpc3_yr: eff_vt,
-                    }
-                })
-                .collect(),
-            efficiency_grids: result.efficiency_grids,
-            detected_sources: result
-                .detected_sources
-                .into_iter()
-                .map(|ds| PyDetectedSource { data: ds })
-                .collect(),
-            undetected_sources: result
-                .undetected_sources
-                .into_iter()
-                .map(|ds| PyDetectedSource { data: ds })
-                .collect(),
-        })
     }
 }
 
-/// Run the pipeline with a borrowed SurveyStore (avoids ownership issues).
-fn run_pipeline_borrowed(
+fn lookup_abs_mag_table(table: &(f64, Vec<f64>), z: f64) -> Option<f64> {
+    let (z_hi, ref bins) = *table;
+    if bins.is_empty() || z < 0.0 || z > z_hi || !z.is_finite() {
+        return None;
+    }
+    let idx = ((z / z_hi) * bins.len() as f64).floor() as usize;
+    Some(bins[idx.min(bins.len() - 1)])
+}
+
+#[derive(Default)]
+struct RegimeAcc {
+    total_simulated: usize,
+    total_detected: usize,
+    total_undetected: usize,
+    rate_summaries: Vec<survey_sim::efficiency::rates::RateSummary>,
+    per_type_extras: Vec<(usize, usize, f64)>,
+    efficiency_grids: HashMap<String, Vec<(f64, f64)>>,
+    detected_sources: Vec<DetectedSourceData>,
+    undetected_sources: Vec<DetectedSourceData>,
+}
+
+impl From<RegimeAcc> for PipelineResult {
+    fn from(r: RegimeAcc) -> Self {
+        Self {
+            n_simulated: r.total_simulated,
+            n_detected: r.total_detected,
+            n_undetected: r.total_undetected,
+            rate_summaries: r.rate_summaries,
+            per_type_extras: r.per_type_extras,
+            efficiency_grids: r.efficiency_grids,
+            detected_sources: r.detected_sources,
+            undetected_sources: r.undetected_sources,
+        }
+    }
+}
+
+fn align_eval_to_obs(
+    survey: &survey_sim::survey::SurveyStore,
+    inst: &survey_sim::types::TransientInstance,
+    obs_indices: &[usize],
+    mut eval: survey_sim::lightcurve::LightcurveEvaluation,
+    post_only_eval: bool,
+) -> survey_sim::lightcurve::LightcurveEvaluation {
+    if !post_only_eval {
+        return eval;
+    }
+    let n_total = obs_indices.len();
+    let first_post = eval.apparent_mags.values().next().map_or(0, |v| v.len());
+    if first_post == n_total {
+        return eval;
+    }
+    let mut aligned = HashMap::with_capacity(eval.apparent_mags.len());
+    for (band, post_mags) in eval.apparent_mags.drain() {
+        let mut full = vec![99.0; n_total];
+        let mut p_idx = 0usize;
+        for (pos, &oi) in obs_indices.iter().enumerate() {
+            if survey.get(oi).mjd >= inst.t_exp {
+                if let Some(&m) = post_mags.get(p_idx) {
+                    full[pos] = m;
+                }
+                p_idx += 1;
+            }
+        }
+        aligned.insert(band, full);
+    }
+    survey_sim::lightcurve::LightcurveEvaluation {
+        apparent_mags: aligned,
+        times_mjd: obs_indices.iter().map(|&oi| survey.get(oi).mjd).collect(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_non_batch_item<'a>(
+    item: &'a (usize, Vec<usize>, u128),
+    instances: &[survey_sim::types::TransientInstance],
+    survey: &survey_sim::survey::SurveyStore,
+    model: &dyn survey_sim::lightcurve::LightcurveModel,
+    all_post_only: bool,
+    filter_mask2: &(impl Fn(usize, &[usize], u128) -> u128 + Sync),
+) -> Option<(
+    usize,
+    &'a Vec<usize>,
+    u128,
+    survey_sim::lightcurve::LightcurveEvaluation,
+)> {
+    let (local_idx, obs_indices, mask1) = item;
+    let mask2 = filter_mask2(*local_idx, obs_indices, *mask1);
+    if mask2 == 0 {
+        return None;
+    }
+    let inst = &instances[*local_idx];
+    let mut times = Vec::with_capacity(obs_indices.len());
+    let mut bands = Vec::with_capacity(obs_indices.len());
+    for &oi in obs_indices {
+        let obs = survey.get(oi);
+        if !(all_post_only && obs.mjd < inst.t_exp) {
+            times.push(obs.mjd);
+            bands.push(obs.band.clone());
+        }
+    }
+    if times.is_empty() {
+        return Some((
+            *local_idx,
+            obs_indices,
+            mask2,
+            survey_sim::lightcurve::LightcurveEvaluation {
+                apparent_mags: HashMap::new(),
+                times_mjd: Vec::new(),
+            },
+        ));
+    }
+    model
+        .evaluate(inst, &times, &bands)
+        .ok()
+        .map(|ev| (*local_idx, obs_indices, mask2, ev))
+}
+
+/// Shared multi-regime / outer-chunked pipeline runner (`0`-ULP identical to separate `run()` calls).
+fn run_pipeline_multi_borrowed(
     survey: &survey_sim::survey::SurveyStore,
     populations: &[Box<dyn survey_sim::population::PopulationGenerator>],
+    pop_abs_mag_tables: &[Option<(f64, Vec<f64>)>],
     models: &HashMap<String, Box<dyn survey_sim::lightcurve::LightcurveModel>>,
-    criteria: &DetectionCriteria,
+    criteria_list: &[DetectionCriteria],
     n_transients: usize,
     seed: u64,
     stack_windows_s: Option<Vec<f64>>,
@@ -299,20 +511,32 @@ fn run_pipeline_borrowed(
     skymap: Option<&survey_sim::skymap::Skymap>,
     trigger_mjd: Option<f64>,
     pre_survey_padding_days: f64,
-) -> PipelineResult {
-    use rayon::prelude::*;
+) -> Vec<PipelineResult> {
     use rand::SeedableRng;
+    use rayon::prelude::*;
     use std::time::Instant;
+
+    const OUTER_CHUNK_SIZE: usize = 65_536;
+    const OUTER_MIN_TAIL: usize = 8_192;
+    const EVAL_CHUNK_SIZE: usize = 16_384;
+    const N_Z_BINS: usize = 20;
 
     let mut rng = rand::rngs::SmallRng::seed_from_u64(seed);
     let cosmo = survey_sim::types::Cosmology::default();
+    let n_reg = criteria_list.len();
 
-    let mut effective_criteria = criteria.clone();
-    if let Some(ref ws) = stack_windows_s {
-        if effective_criteria.stack_windows_s.is_empty() {
-            effective_criteria.stack_windows_s = ws.clone();
-        }
-    }
+    let eff_criteria: Vec<DetectionCriteria> = criteria_list
+        .iter()
+        .map(|c| {
+            let mut ec = c.clone();
+            if let Some(ref ws) = stack_windows_s {
+                if ec.stack_windows_s.is_empty() {
+                    ec.stack_windows_s = ws.clone();
+                }
+            }
+            ec
+        })
+        .collect();
 
     let pad_days = pre_survey_padding_days.max(0.0);
     let injection_duration_years = if survey.duration_years > 0.0 || pad_days > 0.0 {
@@ -321,25 +545,19 @@ fn run_pipeline_borrowed(
         0.0
     };
 
-    let mut total_simulated = 0usize;
-    let mut total_detected = 0usize;
-    let mut total_undetected = 0usize;
-    let mut rate_summaries = Vec::new();
-    // Parallel to `rate_summaries`: (n_simulated, n_detected, effective_vt_gpc3_yr).
-    let mut per_type_extras: Vec<(usize, usize, f64)> = Vec::new();
-    let mut efficiency_grids: HashMap<String, Vec<(f64, f64)>> = HashMap::new();
+    let all_post_only = eff_criteria.iter().all(|c| c.stack_windows_s.is_empty());
+    let min_gal_all = eff_criteria
+        .iter()
+        .map(|c| c.min_galactic_lat.max(0.0))
+        .fold(f64::INFINITY, f64::min);
+    let skip_low_b_all = !include_undetected && min_gal_all > 0.0;
+    let survey_omega_sr = estimate_survey_omega(survey.n_pixels(), survey.nside());
+    let omega_full_sky = 4.0 * std::f64::consts::PI;
+
+    let mut accs: Vec<RegimeAcc> = (0..n_reg).map(|_| RegimeAcc::default()).collect();
     let mut label_counts: HashMap<String, usize> = HashMap::new();
-    let mut all_detected_sources: Vec<DetectedSourceData> = Vec::new();
-    let mut all_undetected_sources: Vec<DetectedSourceData> = Vec::new();
 
     for (pop_idx, pop) in populations.iter().enumerate() {
-        let mut instances = pop.generate(n_transients, &mut rng);
-        if let Some(map) = skymap {
-            map.place_instances(&mut instances, &cosmo, &mut rng);
-        }
-        if let Some(t_exp) = trigger_mjd {
-            instances.iter_mut().for_each(|inst| inst.t_exp = t_exp);
-        }
         let type_name = pop.transient_type().to_string();
         let base_label = pop
             .population_label()
@@ -353,416 +571,521 @@ fn run_pipeline_borrowed(
             format!("{}_{}", base_label, *count)
         };
 
-        let model = match models
+        let model_opt = models
             .get(&pop_label)
             .or_else(|| models.get(&base_label))
-            .or_else(|| models.get(&type_name))
-        {
-            Some(m) => m,
-            None => continue,
+            .or_else(|| models.get(&type_name));
+
+        let use_unbinned_vt =
+            skymap.is_none() && n_transients > 0 && pop.unbinned_vt_weight(0.0, &cosmo).is_some();
+        let can_outer_stream = skymap.is_none()
+            && trigger_mjd.is_none()
+            && use_unbinned_vt
+            && pop.z_max() > 0.0
+            && n_transients > 73_728;
+
+        let outer_ranges: Vec<(usize, usize)> = if !can_outer_stream {
+            vec![(0, n_transients)]
+        } else {
+            let mut ranges = Vec::new();
+            let mut start = 0usize;
+            while start < n_transients {
+                let mut end = (start + OUTER_CHUNK_SIZE).min(n_transients);
+                if n_transients > end && (n_transients - end) < OUTER_MIN_TAIL {
+                    end = n_transients;
+                }
+                ranges.push((start, end));
+                start = end;
+            }
+            ranges
         };
 
         let pop_type = pop.transient_type();
-        let default_window = time_window_days.unwrap_or_else(|| model.max_phase_days_for_type(pop_type));
-        let t_phase1 = Instant::now();
+        let pop_table = pop_abs_mag_tables.get(pop_idx).and_then(|t| t.as_ref());
 
-        // Phase 1: Spatial matching (parallel).
-        let min_gal_lat = effective_criteria.min_galactic_lat;
-        let skip_low_b = !include_undetected && min_gal_lat > 0.0;
-        let matched: Vec<(usize, Vec<usize>)> = instances
-            .par_iter()
-            .enumerate()
-            .filter_map(|(i, inst)| {
-                if skip_low_b && inst.coord.galactic_lat().abs() < min_gal_lat {
-                    return None;
-                }
-                let time_window = if time_window_days.is_some() {
-                    default_window
-                } else {
-                    model.max_phase_days_for_instance(inst)
-                };
-                // Look back 30 days before explosion for non-detection upper limits
-                let mjd_min = inst.t_exp - 30.0;
-                let mjd_max = inst.t_exp + time_window * (1.0 + inst.z);
-                let obs_indices = survey.query(&inst.coord, mjd_min, mjd_max);
-                if obs_indices.is_empty() {
-                    None
-                } else {
-                    Some((i, obs_indices))
-                }
-            })
-            .collect();
-
-        eprintln!("[pipeline] Phase 1 spatial match: {:.1}s, {} matched of {} generated",
-            t_phase1.elapsed().as_secs_f64(), matched.len(), instances.len());
-        let t_phase2 = Instant::now();
-
-        // Pre-filter matched transients with model-aware zero-false-negative detectability gate
-        // unless saving undetected photometry. Parallelized over Rayon workers.
-        let surviving_matched: Vec<&(usize, Vec<usize>)> = if !include_undetected {
-            matched
-                .par_iter()
-                .filter(|(idx, obs_indices)| {
-                    let inst = &instances[*idx];
-                    survey_sim::detection::is_potentially_detectable_with_window(
-                        inst,
-                        obs_indices,
-                        survey,
-                        &effective_criteria,
-                        Some(model.as_ref()),
-                        time_window_days,
-                    )
-                })
-                .collect()
-        } else {
-            matched.iter().collect()
-        };
-
-        // Stream Phase 2 & Phase 3 in bounded chunks so large ensemble runs never materialize
-        // hundreds of thousands of `LightcurveEvaluation` HashMaps simultaneously in RAM.
-        const EVAL_CHUNK_SIZE: usize = 16_384;
-        let post_only_eval = effective_criteria.stack_windows_s.is_empty();
-        let use_unbinned_vt =
-            skymap.is_none() && n_transients > 0 && pop.unbinned_vt_weight(0.0, &cosmo).is_some();
-
+        let mut total_matched = 0usize;
+        let mut n_evaluations = 0usize;
+        let mut phase1_secs = 0.0_f64;
         let mut phase2_secs = 0.0_f64;
         let mut phase3_secs = 0.0_f64;
-        let mut n_evaluations = 0usize;
-        let mut det_flags = vec![false; instances.len()];
-        let mut n_detected = 0usize;
-        let mut sum_v_weights = 0.0_f64;
-
-        let build_eval_inputs = |inst: &survey_sim::types::TransientInstance,
-                                 obs_indices: &[usize]|
-         -> (Vec<f64>, Vec<survey_sim::types::Band>) {
-            let mut times = Vec::with_capacity(obs_indices.len());
-            let mut bands = Vec::with_capacity(obs_indices.len());
-            for &oi in obs_indices {
-                let obs = survey.get(oi);
-                if post_only_eval && obs.mjd < inst.t_exp {
-                    continue;
-                }
-                times.push(obs.mjd);
-                bands.push(obs.band.clone());
-            }
-            (times, bands)
+        let mut n_detected_pop = vec![0usize; n_reg];
+        let mut sum_v_weights_pop = vec![0.0_f64; n_reg];
+        let mut pop_z_max = pop.z_max();
+        let mut grids_pop: Option<Vec<EfficiencyGrid>> = if can_outer_stream {
+            let z_axis_max = (pop_z_max * 1.05).max(1e-6);
+            Some(
+                (0..n_reg)
+                    .map(|_| EfficiencyGrid::new(vec![GridAxis::uniform("z", 0.0, z_axis_max, N_Z_BINS)]))
+                    .collect(),
+            )
+        } else {
+            None
         };
 
-        let align_eval_to_obs = |inst: &survey_sim::types::TransientInstance,
-                                 obs_indices: &[usize],
-                                 mut eval: survey_sim::lightcurve::LightcurveEvaluation|
-         -> survey_sim::lightcurve::LightcurveEvaluation {
-            if !post_only_eval {
-                return eval;
+        for &(outer_start, outer_end) in &outer_ranges {
+            let chunk_n = outer_end - outer_start;
+            let mut instances = pop.generate(chunk_n, &mut rng);
+            if let Some(map) = skymap {
+                map.place_instances(&mut instances, &cosmo, &mut rng);
             }
-            let n_total = obs_indices.len();
-            let first_post = eval.apparent_mags.values().next().map_or(0, |v| v.len());
-            if first_post == n_total {
-                return eval;
+            if let Some(t_exp) = trigger_mjd {
+                instances.iter_mut().for_each(|inst| inst.t_exp = t_exp);
             }
-            let mut aligned = HashMap::with_capacity(eval.apparent_mags.len());
-            for (band, post_mags) in eval.apparent_mags.drain() {
-                let mut full = vec![99.0; n_total];
-                let mut p_idx = 0usize;
-                for (pos, &oi) in obs_indices.iter().enumerate() {
-                    if survey.get(oi).mjd >= inst.t_exp {
-                        if let Some(&m) = post_mags.get(p_idx) {
-                            full[pos] = m;
-                        }
-                        p_idx += 1;
+            if grids_pop.is_none() {
+                let actual_z_max = instances.iter().map(|i| i.z).fold(0.0f64, f64::max);
+                pop_z_max = pop.z_max().max(actual_z_max);
+                let z_axis_max = (pop_z_max * 1.05).max(1e-6);
+                grids_pop = Some(
+                    (0..n_reg)
+                        .map(|_| {
+                            EfficiencyGrid::new(vec![GridAxis::uniform("z", 0.0, z_axis_max, N_Z_BINS)])
+                        })
+                        .collect(),
+                );
+            }
+            let Some(model) = model_opt else {
+                continue;
+            };
+            let default_window =
+                time_window_days.unwrap_or_else(|| model.max_phase_days_for_type(pop_type));
+
+            let t_phase1 = Instant::now();
+            let matched: Vec<(usize, Vec<usize>)> = instances
+                .par_iter()
+                .enumerate()
+                .filter_map(|(i, inst)| {
+                    if skip_low_b_all && inst.coord.galactic_lat().abs() < min_gal_all {
+                        return None;
                     }
-                }
-                aligned.insert(band, full);
-            }
-            survey_sim::lightcurve::LightcurveEvaluation {
-                apparent_mags: aligned,
-                times_mjd: obs_indices.iter().map(|&oi| survey.get(oi).mjd).collect(),
-            }
-        };
+                    let time_window = if time_window_days.is_some() {
+                        default_window
+                    } else {
+                        model.max_phase_days_for_instance(inst)
+                    };
+                    let mjd_min = inst.t_exp - 30.0;
+                    let mjd_max = inst.t_exp + time_window * (1.0 + inst.z);
+                    let obs_indices = survey.query(&inst.coord, mjd_min, mjd_max);
+                    if obs_indices.is_empty() {
+                        None
+                    } else {
+                        Some((i, obs_indices))
+                    }
+                })
+                .collect();
+            phase1_secs += t_phase1.elapsed().as_secs_f64();
+            total_matched += matched.len();
 
-        for chunk in surviving_matched.chunks(EVAL_CHUNK_SIZE) {
-            let t_c2 = Instant::now();
-            let evaluations: Vec<(
-                usize,
-                &Vec<usize>,
-                survey_sim::lightcurve::LightcurveEvaluation,
-            )> = if model.supports_batch() {
-                let mut eval_items: Vec<(usize, &Vec<usize>, Vec<f64>, Vec<survey_sim::types::Band>)> =
-                    Vec::with_capacity(chunk.len());
+            // Filter 1 per candidate -> bitmask across active criteria regimes.
+            let surviving_matched: Vec<(usize, Vec<usize>, u128)> = matched
+                .into_par_iter()
+                .filter_map(|(local_idx, obs_indices)| {
+                    if include_undetected {
+                        let full_mask = if n_reg == 128 { u128::MAX } else { (1u128 << n_reg) - 1 };
+                        return Some((local_idx, obs_indices, full_mask));
+                    }
+                    let inst = &instances[local_idx];
+                    let gal_abs = inst.coord.galactic_lat().abs();
+                    let mut mask1 = 0u128;
+                    for (k, crit) in eff_criteria.iter().enumerate() {
+                        if (crit.min_galactic_lat <= 0.0 || gal_abs >= crit.min_galactic_lat)
+                            && survey_sim::detection::is_potentially_detectable_with_window(
+                                inst,
+                                &obs_indices,
+                                survey,
+                                crit,
+                                Some(model.as_ref()),
+                                time_window_days,
+                            )
+                        {
+                            mask1 |= 1u128 << k;
+                        }
+                    }
+                    if mask1 == 0 {
+                        None
+                    } else {
+                        Some((local_idx, obs_indices, mask1))
+                    }
+                })
+                .collect();
+
+            let mut local_det_flags = vec![vec![false; chunk_n]; n_reg];
+            let build_eval_inputs = |inst: &survey_sim::types::TransientInstance,
+                                     obs_indices: &[usize],
+                                     post_only: bool|
+             -> (Vec<f64>, Vec<survey_sim::types::Band>) {
+                let mut times = Vec::with_capacity(obs_indices.len());
+                let mut bands = Vec::with_capacity(obs_indices.len());
+                for &oi in obs_indices {
+                    let obs = survey.get(oi);
+                    if post_only && obs.mjd < inst.t_exp {
+                        continue;
+                    }
+                    times.push(obs.mjd);
+                    bands.push(obs.band.clone());
+                }
+                (times, bands)
+            };
+
+            for chunk in surviving_matched.chunks(EVAL_CHUNK_SIZE) {
+                let t_c2 = Instant::now();
+                let mut unpruned_k = vec![0usize; n_reg];
+                let mut eval_items: Vec<(
+                    usize,
+                    &Vec<usize>,
+                    u128,
+                    Vec<f64>,
+                    Vec<survey_sim::types::Band>,
+                )> = Vec::new();
                 let mut empty_evals: Vec<(
                     usize,
                     &Vec<usize>,
+                    u128,
                     survey_sim::lightcurve::LightcurveEvaluation,
                 )> = Vec::new();
-                for &&(idx, ref obs_indices) in chunk {
-                    let inst = &instances[idx];
-                    let (times, bands) = build_eval_inputs(inst, obs_indices);
-                    if times.is_empty() {
-                        empty_evals.push((
-                            idx,
-                            obs_indices,
-                            survey_sim::lightcurve::LightcurveEvaluation {
-                                apparent_mags: HashMap::new(),
-                                times_mjd: Vec::new(),
-                            },
-                        ));
-                    } else {
-                        eval_items.push((idx, obs_indices, times, bands));
+
+                if model.supports_batch() {
+                    for (local_idx, obs_indices, mask1) in chunk {
+                        let inst = &instances[*local_idx];
+                        let has_post = obs_indices.iter().any(|&oi| survey.get(oi).mjd >= inst.t_exp);
+                        for (k, crit) in eff_criteria.iter().enumerate() {
+                            if (mask1 & (1u128 << k)) != 0
+                                && (!crit.stack_windows_s.is_empty() || has_post)
+                            {
+                                unpruned_k[k] += 1;
+                            }
+                        }
+                        let (times, bands) = build_eval_inputs(inst, obs_indices, all_post_only);
+                        if times.is_empty() {
+                            empty_evals.push((
+                                *local_idx,
+                                obs_indices,
+                                *mask1,
+                                survey_sim::lightcurve::LightcurveEvaluation {
+                                    apparent_mags: HashMap::new(),
+                                    times_mjd: Vec::new(),
+                                },
+                            ));
+                        } else {
+                            eval_items.push((*local_idx, obs_indices, *mask1, times, bands));
+                        }
                     }
                 }
 
-                let batch_instances: Vec<&survey_sim::types::TransientInstance> =
-                    eval_items.iter().map(|(idx, _, _, _)| &instances[*idx]).collect();
-                let times_refs: Vec<&[f64]> =
-                    eval_items.iter().map(|(_, _, t, _)| t.as_slice()).collect();
-                let bands_refs: Vec<&[survey_sim::types::Band]> =
-                    eval_items.iter().map(|(_, _, _, b)| b.as_slice()).collect();
-
-                let results = if batch_instances.is_empty() {
-                    Vec::new()
-                } else {
-                    model.batch_evaluate(&batch_instances, &times_refs, &bands_refs)
+                let mut allow_f2 = vec![false; n_reg];
+                for (k, crit) in eff_criteria.iter().enumerate() {
+                    if !include_undetected && crit.stack_windows_s.is_empty() {
+                        allow_f2[k] = !model.supports_batch() || can_outer_stream || unpruned_k[k] >= 65;
+                    }
+                }
+                let filter_mask2 = |local_idx: usize, obs_indices: &[usize], mask1: u128| -> u128 {
+                    let needs_check = (0..n_reg)
+                        .any(|k| allow_f2[k] && (mask1 & (1u128 << k)) != 0);
+                    if !needs_check {
+                        return mask1;
+                    }
+                    let inst = &instances[local_idx];
+                    let lb_opt = pop_table
+                        .and_then(|t| lookup_abs_mag_table(t, inst.z))
+                        .or_else(|| model.strict_abs_mag_lower_bound(inst));
+                    let Some(lb) = lb_opt else {
+                        return mask1;
+                    };
+                    let sample_seed =
+                        survey_sim::detection::instance_noise_seed(seed, pop_idx, outer_start + local_idx);
+                    let mut mask2 = 0u128;
+                    for (k, crit) in eff_criteria.iter().enumerate() {
+                        if (mask1 & (1u128 << k)) == 0 {
+                            continue;
+                        }
+                        if !allow_f2[k]
+                            || survey_sim::detection::is_detectable_for_noise_seed(
+                                inst, obs_indices, survey, crit, lb, sample_seed,
+                            )
+                        {
+                            mask2 |= 1u128 << k;
+                        }
+                    }
+                    mask2
                 };
 
-                let mut out: Vec<(
+                let mut small_evals: HashMap<usize, HashMap<usize, survey_sim::lightcurve::LightcurveEvaluation>> =
+                    HashMap::new();
+
+                let evaluations: Vec<(
                     usize,
                     &Vec<usize>,
+                    u128,
                     survey_sim::lightcurve::LightcurveEvaluation,
-                )> = Vec::with_capacity(eval_items.len() + empty_evals.len());
-                for ((idx, obs_indices, _, _), result) in
-                    eval_items.into_iter().zip(results.into_iter())
-                {
-                    if let Ok(eval) = result {
-                        out.push((idx, obs_indices, eval));
-                    }
-                }
-                if !empty_evals.is_empty() {
-                    out.extend(empty_evals);
-                    out.sort_by_key(|(idx, _, _)| *idx);
-                }
-                out
-            } else if model.requires_gil() {
-                chunk
-                    .iter()
-                    .filter_map(|&&(idx, ref obs_indices)| {
-                        let inst = &instances[idx];
-                        let (times, bands) = build_eval_inputs(inst, obs_indices);
-                        if times.is_empty() {
-                            return Some((
-                                idx,
-                                obs_indices,
-                                survey_sim::lightcurve::LightcurveEvaluation {
-                                    apparent_mags: HashMap::new(),
-                                    times_mjd: Vec::new(),
-                                },
-                            ));
-                        }
-                        model
-                            .evaluate(inst, &times, &bands)
-                            .ok()
-                            .map(|eval| (idx, obs_indices, eval))
-                    })
-                    .collect()
-            } else {
-                chunk
-                    .par_iter()
-                    .filter_map(|&&(idx, ref obs_indices)| {
-                        let inst = &instances[idx];
-                        let (times, bands) = build_eval_inputs(inst, obs_indices);
-                        if times.is_empty() {
-                            return Some((
-                                idx,
-                                obs_indices,
-                                survey_sim::lightcurve::LightcurveEvaluation {
-                                    apparent_mags: HashMap::new(),
-                                    times_mjd: Vec::new(),
-                                },
-                            ));
-                        }
-                        model
-                            .evaluate(inst, &times, &bands)
-                            .ok()
-                            .map(|eval| (idx, obs_indices, eval))
-                    })
-                    .collect()
-            };
-            phase2_secs += t_c2.elapsed().as_secs_f64();
-            n_evaluations += evaluations.len();
+                )> = if model.supports_batch() {
+                    let unpruned_union = eval_items.len();
+                    let min_bucket = if can_outer_stream || unpruned_union >= 65 {
+                        256
+                    } else {
+                        64
+                    };
+                    let eval_items: Vec<_> = eval_items
+                        .into_par_iter()
+                        .filter_map(|(local_idx, obs_indices, mask1, times, bands)| {
+                            let m2 = filter_mask2(local_idx, obs_indices, mask1);
+                            if m2 == 0 {
+                                None
+                            } else {
+                                Some((local_idx, obs_indices, m2, times, bands))
+                            }
+                        })
+                        .collect();
 
-            let t_c3 = Instant::now();
-            let detection_results: Vec<(
-                usize,
-                survey_sim::detection::DetectionResult,
-                Vec<survey_sim::detection::PhotometryMeasurement>,
-                Vec<(f64, f64, String)>,
-            )> = evaluations
-                .into_par_iter()
-                .map(|(idx, obs_indices, eval)| {
-                    let inst = &instances[idx];
-                    let aligned_eval = align_eval_to_obs(inst, obs_indices, eval);
-                    let obs_refs: Vec<&survey_sim::survey::SurveyObservation> =
-                        obs_indices.iter().map(|&oi| survey.get(oi)).collect();
-                    let depths: Vec<f64> = obs_indices
+                    if n_reg > 1 && !can_outer_stream && min_bucket == 256 {
+                        for k in 0..n_reg {
+                            if unpruned_k[k] >= 1 && unpruned_k[k] <= 64 {
+                                let sub: Vec<_> = eval_items
+                                    .iter()
+                                    .filter(|(_, _, m2, _, _)| (m2 & (1u128 << k)) != 0)
+                                    .collect();
+                                if !sub.is_empty() {
+                                    let b_insts: Vec<_> =
+                                        sub.iter().map(|(i, _, _, _, _)| &instances[*i]).collect();
+                                    let b_times: Vec<_> =
+                                        sub.iter().map(|(_, _, _, t, _)| t.as_slice()).collect();
+                                    let b_bands: Vec<_> =
+                                        sub.iter().map(|(_, _, _, _, b)| b.as_slice()).collect();
+                                    let sub_res = model.batch_evaluate_with_min_bucket(
+                                        &b_insts, &b_times, &b_bands, 64,
+                                    );
+                                    let mut map_k = HashMap::with_capacity(sub.len());
+                                    for ((local_idx, _, _, _, _), res) in sub.into_iter().zip(sub_res) {
+                                        if let Ok(ev) = res {
+                                            map_k.insert(*local_idx, ev);
+                                        }
+                                    }
+                                    small_evals.insert(k, map_k);
+                                }
+                            }
+                        }
+                    }
+
+                    let batch_instances: Vec<_> =
+                        eval_items.iter().map(|(i, _, _, _, _)| &instances[*i]).collect();
+                    let times_refs: Vec<_> =
+                        eval_items.iter().map(|(_, _, _, t, _)| t.as_slice()).collect();
+                    let bands_refs: Vec<_> =
+                        eval_items.iter().map(|(_, _, _, _, b)| b.as_slice()).collect();
+                    let results = if batch_instances.is_empty() {
+                        Vec::new()
+                    } else {
+                        model.batch_evaluate_with_min_bucket(
+                            &batch_instances,
+                            &times_refs,
+                            &bands_refs,
+                            min_bucket,
+                        )
+                    };
+                    let mut out = Vec::with_capacity(eval_items.len() + empty_evals.len());
+                    for ((local_idx, obs_indices, mask2, _, _), res) in
+                        eval_items.into_iter().zip(results.into_iter())
+                    {
+                        if let Ok(ev) = res {
+                            out.push((local_idx, obs_indices, mask2, ev));
+                        }
+                    }
+                    if !empty_evals.is_empty() {
+                        out.extend(empty_evals);
+                        out.sort_by_key(|(local_idx, _, _, _)| *local_idx);
+                    }
+                    out
+                } else if model.requires_gil() {
+                    chunk
                         .iter()
-                        .map(|&oi| survey.depth_at(oi, &inst.coord))
-                        .collect();
-                    let sample_seed =
-                        survey_sim::detection::instance_noise_seed(seed, pop_idx, idx);
-                    let (mut result, phot, non_det) =
-                        survey_sim::detection::evaluate_detection_seeded_with_photometry(
-                            &aligned_eval,
-                            &obs_refs,
-                            Some(&depths),
-                            &effective_criteria,
-                            Some(inst.t_exp),
-                            Some(sample_seed),
-                            include_undetected,
-                        );
-                    survey_sim::detection::apply_post_detection_cuts(
-                        &mut result,
-                        &inst.coord,
-                        &effective_criteria,
-                        sample_seed,
-                    );
-                    (idx, result, phot, non_det)
-                })
-                .collect();
-            phase3_secs += t_c3.elapsed().as_secs_f64();
+                        .filter_map(|item| {
+                            eval_non_batch_item(
+                                item,
+                                &instances,
+                                survey,
+                                model.as_ref(),
+                                all_post_only,
+                                &filter_mask2,
+                            )
+                        })
+                        .collect()
+                } else {
+                    chunk
+                        .par_iter()
+                        .filter_map(|item| {
+                            eval_non_batch_item(
+                                item,
+                                &instances,
+                                survey,
+                                model.as_ref(),
+                                all_post_only,
+                                &filter_mask2,
+                            )
+                        })
+                        .collect()
+                };
+                phase2_secs += t_c2.elapsed().as_secs_f64();
+                n_evaluations += evaluations.len();
 
-            for (idx, result, phot, non_detections) in detection_results {
-                let inst = &instances[idx];
-                if result.detected {
-                    det_flags[idx] = true;
-                    n_detected += 1;
-                    if use_unbinned_vt {
-                        if let Some(w) = pop.unbinned_vt_weight(inst.z, &cosmo) {
-                            sum_v_weights += w;
+                let t_c3 = Instant::now();
+                let detection_results: Vec<(
+                    usize,
+                    Vec<(
+                        usize,
+                        survey_sim::detection::DetectionResult,
+                        Vec<survey_sim::detection::PhotometryMeasurement>,
+                        Vec<(f64, f64, String)>,
+                    )>,
+                )> = evaluations
+                    .into_par_iter()
+                    .map(|(local_idx, obs_indices, mask2, eval)| {
+                        let inst = &instances[local_idx];
+                        let aligned_eval =
+                            align_eval_to_obs(survey, inst, obs_indices, eval, all_post_only);
+                        let obs_refs: Vec<&survey_sim::survey::SurveyObservation> =
+                            obs_indices.iter().map(|&oi| survey.get(oi)).collect();
+                        let depths: Vec<f64> = obs_indices
+                            .iter()
+                            .map(|&oi| survey.depth_at(oi, &inst.coord))
+                            .collect();
+                        let sample_seed = survey_sim::detection::instance_noise_seed(
+                            seed,
+                            pop_idx,
+                            outer_start + local_idx,
+                        );
+                        let mut per_reg = Vec::new();
+                        for (k, crit) in eff_criteria.iter().enumerate() {
+                            if (mask2 & (1u128 << k)) == 0 {
+                                continue;
+                            }
+                            let ev_ref = small_evals
+                                .get(&k)
+                                .and_then(|m| m.get(&local_idx));
+                            let mut result_phot = survey_sim::detection::evaluate_detection_pipeline(
+                                ev_ref.unwrap_or(&aligned_eval),
+                                &obs_refs,
+                                Some(&depths),
+                                crit,
+                                Some(inst.t_exp),
+                                Some(sample_seed),
+                                include_undetected,
+                                false,
+                            );
+                            survey_sim::detection::apply_post_detection_cuts(
+                                &mut result_phot.0,
+                                &inst.coord,
+                                crit,
+                                sample_seed,
+                            );
+                            per_reg.push((k, result_phot.0, result_phot.1, result_phot.2));
+                        }
+                        (local_idx, per_reg)
+                    })
+                    .collect();
+                phase3_secs += t_c3.elapsed().as_secs_f64();
+
+                for (local_idx, per_reg) in detection_results {
+                    let inst = &instances[local_idx];
+                    for (k, result, phot, non_detections) in per_reg {
+                        if result.detected {
+                            local_det_flags[k][local_idx] = true;
+                            n_detected_pop[k] += 1;
+                            if use_unbinned_vt {
+                                if let Some(w) = pop.unbinned_vt_weight(inst.z, &cosmo) {
+                                    sum_v_weights_pop[k] += w;
+                                }
+                            }
+                            let photometry: Vec<(f64, f64, f64, f64, String)> = phot
+                                .into_iter()
+                                .filter(|p| p.is_detected)
+                                .map(|p| (p.mjd, p.observed_mag, p.mag_err, p.model_mag, p.band))
+                                .collect();
+                            if !photometry.is_empty() {
+                                accs[k].detected_sources.push(DetectedSourceData::from_instance(
+                                    inst, &pop_label, photometry, non_detections,
+                                ));
+                            }
+                        } else if include_undetected {
+                            let photometry: Vec<(f64, f64, f64, f64, String)> = phot
+                                .into_iter()
+                                .map(|p| (p.mjd, p.observed_mag, p.mag_err, p.model_mag, p.band))
+                                .collect();
+                            if !photometry.is_empty() || !non_detections.is_empty() {
+                                accs[k].undetected_sources.push(DetectedSourceData::from_instance(
+                                    inst, &pop_label, photometry, non_detections,
+                                ));
+                                accs[k].total_undetected += 1;
+                            }
                         }
                     }
-                    let photometry: Vec<(f64, f64, f64, f64, String)> = phot
-                        .into_iter()
-                        .filter(|p| p.is_detected)
-                        .map(|p| (p.mjd, p.observed_mag, p.mag_err, p.model_mag, p.band))
-                        .collect();
-                    if !photometry.is_empty() {
-                        all_detected_sources.push(DetectedSourceData {
-                            true_params: inst.model_params.clone(),
-                            z: inst.z,
-                            ra: inst.coord.ra,
-                            dec: inst.coord.dec,
-                            mw_extinction_av: inst.mw_extinction_av,
-                            host_extinction_av: inst.host_extinction_av,
-                            peak_abs_mag: inst.peak_abs_mag,
-                            t_exp: inst.t_exp,
-                            transient_type: pop_label.clone(),
-                            photometry,
-                            non_detections,
-                        });
-                    }
-                } else if include_undetected {
-                    let photometry: Vec<(f64, f64, f64, f64, String)> = phot
-                        .into_iter()
-                        .map(|p| (p.mjd, p.observed_mag, p.mag_err, p.model_mag, p.band))
-                        .collect();
-                    if !photometry.is_empty() || !non_detections.is_empty() {
-                        all_undetected_sources.push(DetectedSourceData {
-                            true_params: inst.model_params.clone(),
-                            z: inst.z,
-                            ra: inst.coord.ra,
-                            dec: inst.coord.dec,
-                            mw_extinction_av: inst.mw_extinction_av,
-                            host_extinction_av: inst.host_extinction_av,
-                            peak_abs_mag: inst.peak_abs_mag,
-                            t_exp: inst.t_exp,
-                            transient_type: pop_label.clone(),
-                            photometry,
-                            non_detections,
-                        });
-                        total_undetected += 1;
+                }
+            }
+
+            if let Some(ref mut grids) = grids_pop {
+                for (k, grid) in grids.iter_mut().enumerate() {
+                    for (local_idx, inst) in instances.iter().enumerate() {
+                        grid.record_1d(inst.z, local_det_flags[k][local_idx]);
                     }
                 }
             }
         }
 
+        if model_opt.is_none() {
+            continue;
+        }
+
+        eprintln!(
+            "[pipeline] Phase 1 spatial match: {:.1}s, {} matched of {} generated",
+            phase1_secs, total_matched, n_transients
+        );
         eprintln!(
             "[pipeline] Phase 2 lightcurve eval: {:.1}s, {} evaluations",
             phase2_secs, n_evaluations
         );
         eprintln!("[pipeline] Phase 3 detection: {:.1}s", phase3_secs);
-        let _ = t_phase2;
 
-        let overall_eff = n_detected as f64 / n_transients.max(1) as f64;
+        let grids = grids_pop.unwrap();
+        for (k, grid) in grids.into_iter().enumerate() {
+            let n_det = n_detected_pop[k];
+            let overall_eff = n_det as f64 / n_transients.max(1) as f64;
+            let eff_vs_z = grid.marginalize_over("z").unwrap_or_default();
+            accs[k].efficiency_grids.insert(pop_label.clone(), eff_vs_z.clone());
 
-        let actual_z_max = instances.iter().map(|i| i.z).fold(0.0f64, f64::max);
-        let pop_z_max = pop.z_max().max(actual_z_max);
+            let effective_vt_gpc3_yr = if skymap.is_some() {
+                0.0
+            } else if use_unbinned_vt {
+                injection_duration_years * sum_v_weights_pop[k] / n_transients as f64
+            } else {
+                compute_rate_with_evolution(&eff_vs_z, 1.0, omega_full_sky, &cosmo, |z| {
+                    pop.rate_evolution(z)
+                }) * injection_duration_years
+            };
+            let detections_total = if skymap.is_some() {
+                0.0
+            } else {
+                pop.volumetric_rate() * effective_vt_gpc3_yr
+            };
+            let detections_per_year = if skymap.is_none() && survey.duration_years > 0.0 {
+                detections_total / survey.duration_years
+            } else {
+                0.0
+            };
 
-        // Build a 1-D z efficiency grid for diagnostics and catalog/skymap fallback.
-        const N_Z_BINS: usize = 20;
-        let z_axis_max = (pop_z_max * 1.05).max(1e-6);
-        let mut grid = EfficiencyGrid::new(vec![GridAxis::uniform(
-            "z", 0.0, z_axis_max, N_Z_BINS,
-        )]);
-        for (i, inst) in instances.iter().enumerate() {
-            let mut vals = HashMap::new();
-            vals.insert("z".to_string(), inst.z);
-            grid.record(&vals, det_flags[i]);
+            accs[k].rate_summaries.push(survey_sim::efficiency::rates::RateSummary {
+                transient_type: pop_label.clone(),
+                volumetric_rate: pop.volumetric_rate(),
+                detections_per_year,
+                detections_total,
+                overall_efficiency: overall_eff,
+                survey_omega_sr,
+                z_max: pop_z_max,
+                recovery: None,
+            });
+            accs[k].per_type_extras.push((n_transients, n_det, effective_vt_gpc3_yr));
+            accs[k].total_simulated += n_transients;
+            accs[k].total_detected += n_det;
         }
-
-        let survey_omega_sr = estimate_survey_omega(survey.n_pixels(), survey.nside());
-        let omega_full_sky = 4.0 * std::f64::consts::PI;
-        let eff_vs_z = grid.marginalize_over("z").unwrap_or_default();
-        efficiency_grids.insert(pop_label.clone(), eff_vs_z.clone());
-
-        // Exact unbinned Horvitz-Thompson Monte Carlo <VT> estimator
-        // (Horvitz & Thompson 1952; Tiwari 2018) for isotropic comoving draws.
-        // Suppresses spurious 4*pi volumetric <VT> when a GW skymap localization overrides
-        // sky coordinates and luminosity distances (`effective_vt_gpc3_yr = 0.0`).
-        let effective_vt_gpc3_yr = if skymap.is_some() {
-            0.0
-        } else if use_unbinned_vt {
-            injection_duration_years * sum_v_weights / n_transients as f64
-        } else {
-            compute_rate_with_evolution(&eff_vs_z, 1.0, omega_full_sky, &cosmo, |z| {
-                pop.rate_evolution(z)
-            }) * injection_duration_years
-        };
-        let detections_total = if skymap.is_some() {
-            0.0
-        } else {
-            pop.volumetric_rate() * effective_vt_gpc3_yr
-        };
-        let detections_per_year = if skymap.is_none() && survey.duration_years > 0.0 {
-            detections_total / survey.duration_years
-        } else {
-            0.0
-        };
-
-        rate_summaries.push(survey_sim::efficiency::rates::RateSummary {
-            transient_type: pop_label.clone(),
-            volumetric_rate: pop.volumetric_rate(),
-            detections_per_year,
-            detections_total,
-            overall_efficiency: overall_eff,
-            survey_omega_sr,
-            z_max: pop_z_max,
-            recovery: None,
-        });
-        per_type_extras.push((n_transients, n_detected, effective_vt_gpc3_yr));
-
-        total_simulated += n_transients;
-        total_detected += n_detected;
     }
 
-    PipelineResult {
-        n_simulated: total_simulated,
-        n_detected: total_detected,
-        n_undetected: total_undetected,
-        rate_summaries,
-        per_type_extras,
-        efficiency_grids,
-        detected_sources: all_detected_sources,
-        undetected_sources: all_undetected_sources,
-    }
+    accs.into_iter().map(PipelineResult::from).collect()
 }
 
 struct PipelineResult {
@@ -803,6 +1126,29 @@ struct DetectedSourceData {
     photometry: Vec<(f64, f64, f64, f64, String)>,
     /// Non-detections (upper limits): (mjd, depth_mag, band_name).
     non_detections: Vec<(f64, f64, String)>,
+}
+
+impl DetectedSourceData {
+    fn from_instance(
+        inst: &survey_sim::types::TransientInstance,
+        pop_label: &str,
+        photometry: Vec<(f64, f64, f64, f64, String)>,
+        non_detections: Vec<(f64, f64, String)>,
+    ) -> Self {
+        Self {
+            true_params: inst.model_params.clone(),
+            z: inst.z,
+            ra: inst.coord.ra,
+            dec: inst.coord.dec,
+            mw_extinction_av: inst.mw_extinction_av,
+            host_extinction_av: inst.host_extinction_av,
+            peak_abs_mag: inst.peak_abs_mag,
+            t_exp: inst.t_exp,
+            transient_type: pop_label.to_string(),
+            photometry,
+            non_detections,
+        }
+    }
 }
 
 /// Python-visible detected source with photometry and truth.
@@ -1308,17 +1654,7 @@ pub fn run_too_simulation(
     let mjd_max = trigger_mjd + 365.25;
     let rust_pop = extract_population_generator(py, &population, mjd_min, mjd_max)?;
 
-    // Build Rust model.
-    let rust_model: Box<dyn survey_sim::lightcurve::LightcurveModel> =
-        if let Ok(kn_model) = model.extract::<PyRef<PyMetzgerKNModel>>(py) {
-            Box::new(kn_model.to_model())
-        } else if let Ok(bw_model) = model.extract::<PyRef<PyBlastwaveModel>>(py) {
-            Box::new(bw_model.to_model())
-        } else if let Ok(param_model) = model.extract::<PyRef<PyParametricModel>>(py) {
-            Box::new(param_model.to_model())
-        } else {
-            Box::new(PythonCallbackModel::new(model.clone_ref(py)))
-        };
+    let rust_model = extract_lightcurve_model(py, &model)?;
 
     let criteria = detection.inner.clone();
 

@@ -46,6 +46,72 @@ def _widen_analytical_nu_grid(analytical_model, max_one_plus_z: float = 6.0, n_n
     )
 
 
+class FiestaAnalyticalAdapter:
+    """Shared base adapter for single-component analytical fiestaEM models."""
+
+    apply_host_extinction = True
+    _model_cls = None
+    _import_error = None
+    _default_params: dict[str, float] = {}
+
+    def __init__(self, survey=None, filters=None, band_map=None, max_phase_days=None):
+        if self._model_cls is None:
+            raise ImportError(
+                f"{type(self).__name__} requires fiesta to be installed. "
+                f"Original import error: {self._import_error}"
+            )
+        self.band_map = resolve_band_map(
+            survey=survey, band_map=band_map, filters=filters, default_survey="ztf"
+        )
+        self.reverse_map = {v: k for k, v in self.band_map.items()}
+        fiesta_filters = list(self.band_map.values())
+        self.filters = fiesta_filters
+        self.model = self._model_cls(filters=fiesta_filters)
+        _widen_analytical_nu_grid(self.model)
+        self.max_phase_days = (
+            float(max_phase_days)
+            if max_phase_days is not None
+            else float(self.model.times[-1])
+        )
+        self.min_phase_days = 0.0
+
+    def predict(self, params):
+        """Evaluate the analytical model at observation times."""
+        raw_obs_times = list(params["_obs_times_mjd"])
+        obs_times_mjd = np.asarray(raw_obs_times, dtype=np.float64)
+        obs_bands = list(params["_obs_bands"])
+        if len(obs_times_mjd) == 0:
+            return [], {b: [] for b in set(obs_bands)}
+        t_exp = float(params["_t_exp"])
+        redshift = float(params["redshift"])
+        d_l = float(params.get("luminosity_distance", params.get("d_l", 100.0)))
+        obs_rest_days = (obs_times_mjd - t_exp) / (1.0 + redshift)
+
+        fiesta_params = {
+            k: jnp.float32(float(params.get(k, default)))
+            for k, default in self._default_params.items()
+        }
+        fiesta_params["luminosity_distance"] = jnp.float32(d_l)
+        fiesta_params["redshift"] = jnp.float32(redshift)
+
+        model_times, model_mags = self.model.predict(fiesta_params)
+        model_times = np.asarray(model_times, dtype=np.float64)
+
+        result_mags = {}
+        for fiesta_filt, short_band in self.reverse_map.items():
+            if fiesta_filt in model_mags:
+                grid_m = np.asarray(model_mags[fiesta_filt], dtype=np.float64)
+                interp_all = np.interp(obs_rest_days, model_times, grid_m, left=99.0, right=99.0)
+                interp_all = np.where((obs_rest_days <= 0.0) | (obs_rest_days > self.max_phase_days), 99.0, interp_all)
+                result_mags[short_band] = interp_all.tolist()
+
+        for band in set(obs_bands):
+            if band not in result_mags:
+                result_mags[band] = [99.0] * len(obs_times_mjd)
+
+        return [float(t) for t in raw_obs_times], result_mags
+
+
 if ArnettModel is not None:
     class _ModifiedArnettWithFloor(ArnettModel):
         """Modified Arnett (1982) 56Ni/56Co model with gamma-ray escape and T_floor."""

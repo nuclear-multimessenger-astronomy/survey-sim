@@ -8,8 +8,8 @@
 use rayon::prelude::*;
 
 use crate::detection::{
-    apply_post_detection_cuts, evaluate_detection_seeded_with_photometry, instance_noise_seed,
-    DetectionCriteria, DetectionResult,
+    apply_post_detection_cuts, evaluate_detection_pipeline, instance_noise_seed, DetectionCriteria,
+    DetectionResult,
 };
 use crate::lightcurve::cosmology::mw_extinction_av;
 use crate::lightcurve::LightcurveModel;
@@ -331,13 +331,14 @@ pub fn run_too_simulation(
                     .map(|o| o.five_sigma_depth)
                     .collect();
                 let sample_seed = instance_noise_seed(42, 0, p.idx);
-                let (mut detection, _, _) = evaluate_detection_seeded_with_photometry(
+                let (mut detection, _, _) = evaluate_detection_pipeline(
                     &eval,
                     &obs_refs,
                     Some(&depths),
                     criteria,
                     Some(p.instance.t_exp),
                     Some(sample_seed),
+                    false,
                     false,
                 );
                 apply_post_detection_cuts(&mut detection, &p.instance.coord, criteria, sample_seed);

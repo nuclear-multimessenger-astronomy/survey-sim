@@ -116,3 +116,54 @@ def resolve_band_map(
         return mapping
 
     return base_map
+
+
+def columnar_batch_predict(adapter, params_list, default_peak_mag: float = -16.0):
+    """Delegate dict-list ``batch_predict`` calls to ``adapter.batch_evaluate_arrays``.
+
+    Unpacks per-transient parameter dictionaries into flat columnar arrays,
+    separating reserved context keys (``redshift``, ``luminosity_distance``,
+    ``peak_abs_mag``, ``_obs_times_mjd``, ``_obs_bands``, ``_t_exp``) from model
+    parameters (filling ``0.0`` when a model parameter is absent from a dict in a
+    heterogeneous batch), and splits the returned flat band arrays back into
+    ``(times_list, {band: mags_list})`` tuples aligned with ``params_list``.
+    """
+    if not params_list:
+        return []
+    import numpy as np
+
+    reserved = {
+        "redshift",
+        "luminosity_distance",
+        "peak_abs_mag",
+        "_obs_times_mjd",
+        "_obs_bands",
+        "_t_exp",
+    }
+    param_names = list({k: None for p in params_list for k in p if k not in reserved})
+    redshifts = [float(p["redshift"]) for p in params_list]
+    d_ls = [float(p["luminosity_distance"]) for p in params_list]
+    peak_mags = [float(p.get("peak_abs_mag", default_peak_mag)) for p in params_list]
+    param_arrays = [[float(p.get(k, 0.0)) for p in params_list] for k in param_names]
+    obs_lists = [list(p["_obs_times_mjd"]) for p in params_list]
+    obs_counts = [len(t) for t in obs_lists]
+    obs_times_flat = [float(t) for sub in obs_lists for t in sub]
+    unique_bands = list({str(b): None for p in params_list for b in p["_obs_bands"]})
+    t_exps = [float(p["_t_exp"]) for p in params_list]
+
+    _, out_mags, _ = adapter.batch_evaluate_arrays(
+        redshifts, d_ls, peak_mags, param_names, param_arrays,
+        obs_times_flat, unique_bands, obs_counts, t_exps,
+    )
+    out_np = {str(b): np.asarray(vals, dtype=np.float64) for b, vals in out_mags.items()}
+    results = []
+    off = 0
+    for i, obs_t in enumerate(obs_lists):
+        ni = obs_counts[i]
+        mags_i = {b: arr[off : off + ni].tolist() for b, arr in out_np.items()}
+        for b in params_list[i]["_obs_bands"]:
+            if b not in mags_i:
+                mags_i[b] = [99.0] * ni
+        results.append(([float(t) for t in obs_t], mags_i))
+        off += ni
+    return results

@@ -710,6 +710,108 @@ pub fn is_potentially_detectable_with_window(
     m_brightest <= det_limit
 }
 
+/// Exact-seed zero-false-negative Filter 2 for unstacked runs.
+///
+/// Uses the candidate's actual `noise_seed` Gaussian sky-noise prefix (`<= k_post` draws),
+/// a strict physical absolute-magnitude lower bound, and `survey.min_mw_av_factor()`.
+/// Bypasses pruning when stacking is enabled or extinction (`host_extinction_av` / `mw_extinction_av`) is negative.
+pub fn is_detectable_for_noise_seed(
+    instance: &TransientInstance,
+    obs_indices: &[usize],
+    survey: &SurveyStore,
+    criteria: &DetectionCriteria,
+    abs_mag_lower_bound: f64,
+    noise_seed: u64,
+) -> bool {
+    use rand::SeedableRng;
+
+    if !criteria.stack_windows_s.is_empty()
+        || instance.host_extinction_av < 0.0
+        || instance.mw_extinction_av < 0.0
+    {
+        return true;
+    }
+    let need_total = criteria.min_detections;
+    let need_prim = criteria.min_detections_primary;
+    if need_total == 0 && need_prim == 0 {
+        return true;
+    }
+
+    let mut k_post = 0usize;
+    let mut deepest_post = f64::NEG_INFINITY;
+    for &oi in obs_indices {
+        let obs = survey.get(oi);
+        if obs.mjd >= instance.t_exp {
+            let d = survey.depth_at(oi, &instance.coord);
+            if d.is_finite() && d > 0.0 {
+                k_post += 1;
+                if d > deepest_post {
+                    deepest_post = d;
+                }
+            }
+        }
+    }
+
+    if k_post < need_total.max(need_prim) || !(deepest_post > 0.0 && deepest_post.is_finite()) {
+        return false;
+    }
+
+    // Track top m order statistics (up to 8) of the noise draws; any active subset of
+    // length <= k_post has its j-th highest draw bounded above by the global j-th highest.
+    let m_max = need_total.max(need_prim).min(8);
+    let mut top = [f64::NEG_INFINITY; 8];
+    if criteria.noiseless {
+        top[..m_max].fill(0.0);
+    } else {
+        let mut rng = rand::rngs::SmallRng::seed_from_u64(noise_seed);
+        for _ in 0..k_post {
+            let g = sample_standard_normal(&mut rng);
+            if g > top[m_max - 1] {
+                top[m_max - 1] = g;
+                for j in (1..m_max).rev() {
+                    if top[j] > top[j - 1] {
+                        top.swap(j, j - 1);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let snr_sec = if criteria.snr_threshold_secondary > 0.0 {
+        criteria.snr_threshold.min(criteria.snr_threshold_secondary)
+    } else {
+        criteria.snr_threshold
+    };
+
+    let mut req = f64::NEG_INFINITY;
+    if need_total >= 1 && need_total <= m_max {
+        req = req.max(snr_sec - top[need_total - 1]);
+    } else if need_total >= 1 {
+        req = req.max(snr_sec - top[m_max - 1]);
+    }
+    if need_prim >= 1 && need_prim <= m_max {
+        req = req.max(criteria.snr_threshold - top[need_prim - 1]);
+    } else if need_prim >= 1 {
+        req = req.max(criteria.snr_threshold - top[m_max - 1]);
+    }
+
+    // Noise alone reaches threshold; cannot prune without risking a false negative.
+    if !(req > 1e-9) {
+        return true;
+    }
+
+    let det_limit = deepest_post + 2.5 * (5.0 / (req - 1e-9)).log10() + 1e-6;
+    let dist_mod = if instance.d_l > 0.0 {
+        5.0 * (instance.d_l * 1e5).log10()
+    } else {
+        0.0
+    };
+    let min_mw_ext = instance.mw_extinction_av.max(0.0) * survey.min_mw_av_factor();
+    abs_mag_lower_bound + dist_mod + min_mw_ext <= det_limit
+}
+
 /// Evaluate detection for a transient given its lightcurve and overlapping observations.
 ///
 /// For each observation, checks if `apparent_mag < five_sigma_depth`.
@@ -761,11 +863,38 @@ pub fn evaluate_detection_seeded_with_photometry(
     Vec<PhotometryMeasurement>,
     Vec<(f64, f64, String)>,
 ) {
+    evaluate_detection_pipeline(
+        evaluation,
+        observations,
+        depths_override,
+        criteria,
+        explosion_mjd,
+        noise_seed,
+        save_sub_threshold,
+        true,
+    )
+}
+
+/// Core pipeline detection evaluator. Set `collect_undetected_non_det = false` to skip
+/// materializing `non_detections` Strings for rejected sources when `save_sub_threshold` is false.
+pub fn evaluate_detection_pipeline(
+    evaluation: &LightcurveEvaluation,
+    observations: &[&SurveyObservation],
+    depths_override: Option<&[f64]>,
+    criteria: &DetectionCriteria,
+    explosion_mjd: Option<f64>,
+    noise_seed: Option<u64>,
+    save_sub_threshold: bool,
+    collect_undetected_non_det: bool,
+) -> (
+    DetectionResult,
+    Vec<PhotometryMeasurement>,
+    Vec<(f64, f64, String)>,
+) {
     use rand::SeedableRng;
 
     let mut raw_detections: Vec<DetectionPoint> = Vec::new();
     let mut raw_photometry: Vec<PhotometryMeasurement> = Vec::new();
-    let mut non_detections: Vec<(f64, f64, String)> = Vec::new();
 
     let mut rng_opt = if !criteria.noiseless {
         noise_seed.map(rand::rngs::SmallRng::seed_from_u64)
@@ -818,7 +947,6 @@ pub fn evaluate_detection_seeded_with_photometry(
         let band_name = &obs.band.0;
         if let Some(t0) = explosion_mjd {
             if obs.mjd < t0 {
-                non_detections.push((obs.mjd, depth, band_name.clone()));
                 continue;
             }
         }
@@ -827,11 +955,9 @@ pub fn evaluate_detection_seeded_with_photometry(
             .get(band_name)
             .and_then(|mags| mags.get(i).copied())
         else {
-            non_detections.push((obs.mjd, depth, band_name.clone()));
             continue;
         };
         if !model_mag.is_finite() || model_mag >= 90.0 {
-            non_detections.push((obs.mjd, depth, band_name.clone()));
             if !criteria.stack_windows_s.is_empty() && active_bands.contains(band_name.as_str()) {
                 inactive_post_indices.push((i, depth));
             }
@@ -906,7 +1032,6 @@ pub fn evaluate_detection_seeded_with_photometry(
                 is_detected: true,
             });
         } else {
-            non_detections.push((obs.mjd, vf.depth, band_name.clone()));
             if save_sub_threshold && vf.f_obs > 0.0 && snr > 0.0 {
                 let obs_mag = 23.9 - 2.5 * vf.f_obs.log10();
                 if (0.0..=30.0).contains(&obs_mag) {
@@ -1076,6 +1201,33 @@ pub fn evaluate_detection_seeded_with_photometry(
             }
         }
     }
+
+    let non_detections = if best_result.detected || save_sub_threshold || collect_undetected_non_det {
+        let mut nd = Vec::new();
+        for (i, obs) in observations.iter().enumerate() {
+            if !visit_fluxes[i].map_or(false, |vf| vf.is_active) {
+                let depth = depths_override
+                    .and_then(|d| d.get(i).copied())
+                    .unwrap_or(obs.five_sigma_depth);
+                if depth.is_finite() && depth > 0.0 {
+                    nd.push((obs.mjd, depth, obs.band.0.clone()));
+                }
+            }
+        }
+        for (i, obs) in observations.iter().enumerate() {
+            if let Some(vf) = visit_fluxes[i] {
+                if vf.is_active {
+                    let snr = if vf.sigma_f > 0.0 { vf.f_obs / vf.sigma_f } else { 0.0 };
+                    if !(snr >= snr_thresh_secondary && vf.f_obs > 0.0) {
+                        nd.push((obs.mjd, vf.depth, obs.band.0.clone()));
+                    }
+                }
+            }
+        }
+        nd
+    } else {
+        Vec::new()
+    };
 
     (best_result, best_photometry, non_detections)
 }

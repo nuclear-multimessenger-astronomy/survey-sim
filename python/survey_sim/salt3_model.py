@@ -207,23 +207,47 @@ class FiestaSALT3Model:
                                model_param_names, model_param_arrays,
                                obs_times_flat, obs_bands_flat,
                                obs_counts, t_exps):
-        """Fast columnar batch evaluation — avoids per-transient dict overhead.
+        """Columnar batch evaluation of SALT3 Type Ia supernova light curves.
+
+        Called by ``PythonCallbackModel.batch_evaluate_columnar`` and
+        :meth:`batch_predict`. Computes ``log10_x0`` from ``peak_mags``, ``x1``,
+        and ``c`` via the Tripp (1998) relation (``alpha = +0.14``,
+        ``beta = 3.15``), groups transients into ``round(z, 2)`` redshift bins,
+        evaluates padded JAX ``vmap`` chunks of size ``_batch_size``, and
+        linearly interpolates rest-frame phases shifted by ``t0_offset``
+        (default ``17.0`` days). Phases out of model/``max_phase_days`` bounds or
+        affected by the SALT3 UV floor (``>= 70.0`` mag) are masked to ``99.0``.
 
         Parameters
         ----------
-        redshifts : 1D array (N,)
-        d_ls : 1D array (N,) — luminosity distances in Mpc
-        peak_mags : 1D array (N,) — peak absolute magnitudes
-        model_param_names : list of str — parameter names
-        model_param_arrays : list of 1D arrays (N,) — one per param name
-        obs_times_flat : 1D array — all obs times concatenated
-        obs_bands_flat : list of str — all obs bands concatenated
-        obs_counts : 1D int array (N,) — number of obs per transient
-        t_exps : 1D array (N,) — explosion times
+        redshifts : array-like of float, shape (N,)
+            Source redshifts (binned at ``round(z, 2)`` for ``sncosmo``/Fiesta
+            filter transmission).
+        d_ls : array-like of float, shape (N,)
+            Luminosity distances in Mpc.
+        peak_mags : array-like of float, shape (N,)
+            Rest-frame B-band peak absolute magnitudes.
+        model_param_names : sequence of str, length P
+            Optional parameter column names (recognizes ``x1``, ``c``, and
+            ``t0_offset``; ``x1`` and ``c`` default to ``0.0`` and ``t0_offset``
+            defaults to ``17.0`` rest-frame days when omitted).
+        model_param_arrays : sequence of array-like of float, length P
+            One length-``N`` array per entry in ``model_param_names``.
+        obs_times_flat : array-like of float, shape (M,)
+            Concatenated observer-frame MJD observation times (``M = sum(obs_counts)``).
+        obs_bands_flat : sequence of str, length M
+            Observer-frame filter/band names aligned with ``obs_times_flat``.
+        obs_counts : array-like of int, shape (N,)
+            Number of observations belonging to each transient.
+        t_exps : array-like of float, shape (N,)
+            Explosion times in MJD.
 
         Returns
         -------
-        list of (times_list, {band: mags_list}) — one per transient
+        tuple[numpy.ndarray, dict[str, numpy.ndarray | list[float]], numpy.ndarray]
+            ``(obs_times_flat, out_mags, obs_counts)`` where ``out_mags`` maps
+            each short survey band name to a length-``M`` flat magnitude array
+            (with ``99.0`` for out-of-range/UV-floor visits or unmodeled bands).
         """
         import jax
 
@@ -362,125 +386,14 @@ class FiestaSALT3Model:
         return (obs_times_flat, out_mags, obs_counts)
 
     def batch_predict(self, params_list, chunk_size=4096):
-        """Batch evaluate multiple SNe Ia using vectorized JAX evaluation.
+        """Evaluate a list of parameter dicts by delegating to :meth:`batch_evaluate_arrays`.
 
-        Groups transients by redshift bin, evaluates each group with vmap,
-        then interpolates to per-transient observation times.
+        Delegates via :func:`survey_sim.survey_config.columnar_batch_predict` with
+        ``default_peak_mag=-19.3`` (and honoring optional ``t0_offset`` if present)
+        so dict-list and columnar pipeline paths produce identical magnitudes.
+        ``chunk_size`` is accepted for signature compatibility; internal chunking
+        uses ``self._batch_size``.
         """
-        if not params_list:
-            return []
+        from survey_sim.survey_config import columnar_batch_predict
 
-        import jax
-
-        N = len(params_list)
-
-        # Pre-extract all parameters
-        redshifts = np.array([float(p["redshift"]) for p in params_list])
-        d_ls = np.array([float(p["luminosity_distance"]) for p in params_list])
-        x1s = np.array([float(p.get("x1", 0.0)) for p in params_list])
-        cs = np.array([float(p.get("c", 0.0)) for p in params_list])
-        t_exps = np.array([float(p["_t_exp"]) for p in params_list])
-        obs_times_list = [np.asarray(p["_obs_times_mjd"], dtype=np.float64) for p in params_list]
-        obs_bands_list = [list(p["_obs_bands"]) for p in params_list]
-
-        # Compute log10_x0 for all transients (Tripp 1998: alpha = +0.14)
-        peak_mags = np.array([float(p.get("peak_abs_mag", -19.3)) for p in params_list])
-        mus = 5.0 * np.log10(d_ls * 1e6 / 10.0)
-        m_Bs = peak_mags + mus - 0.14 * x1s + 3.15 * cs
-        log10_x0s = -(m_Bs - 10.682) / 2.5
-
-        # Group by redshift bin
-        z_keys = np.round(redshifts, 2)
-        unique_z = np.unique(z_keys)
-
-        # Pre-allocate results
-        results = [None] * N
-
-        batch_size = getattr(self, '_batch_size', 1024)
-
-        for z_bin in unique_z:
-            mask = z_keys == z_bin
-            indices = np.where(mask)[0]
-            n_bin = len(indices)
-
-            model = self._get_model(z_bin)
-            vpredict = getattr(self, '_vpredicts', {}).get(z_bin)
-            if vpredict is None:
-                vpredict = jax.vmap(model.predict)
-
-            # Process in chunks of batch_size
-            for chunk_start in range(0, n_bin, batch_size):
-                chunk_end = min(chunk_start + batch_size, n_bin)
-                chunk_indices = indices[chunk_start:chunk_end]
-                n_chunk = len(chunk_indices)
-
-                # Pad to batch_size for stable JIT shapes
-                def _pad(arr):
-                    a = jnp.array(arr, dtype=jnp.float32)
-                    if len(a) >= batch_size:
-                        return a
-                    return jnp.concatenate([a, jnp.zeros(batch_size - len(a), dtype=jnp.float32)])
-
-                batched_params = {
-                    "log10_x0": _pad(log10_x0s[chunk_indices]),
-                    "x1": _pad(x1s[chunk_indices]),
-                    "c": _pad(cs[chunk_indices]),
-                    "t0": jnp.zeros(batch_size, dtype=jnp.float32),
-                }
-
-                model_times_batch, model_mags_batch = vpredict(batched_params)
-
-                grid_t = np.asarray(model_times_batch[0], dtype=np.float64) / (1.0 + float(z_bin))
-                T = len(grid_t)
-
-                model_mags_np = {k: np.asarray(v[:n_chunk], dtype=np.float64)
-                                 for k, v in model_mags_batch.items()}
-
-                # Vectorized interpolation for this chunk
-                n_obs_chunk = np.array([len(obs_times_list[gi]) for gi in chunk_indices])
-                max_obs = int(n_obs_chunk.max()) if n_chunk > 0 else 0
-
-                obs_rest_padded = np.full((n_chunk, max_obs), np.nan, dtype=np.float64)
-                for local_idx, global_idx in enumerate(chunk_indices):
-                    obs_t = obs_times_list[global_idx]
-                    ni = len(obs_t)
-                    obs_rest_padded[local_idx, :ni] = (
-                        (obs_t - t_exps[global_idx]) / (1.0 + redshifts[global_idx]) - 17.0
-                    )
-
-                t_max_rel = min(float(grid_t[-1]), self.max_phase_days - 17.0)
-                obs_clamped = np.clip(obs_rest_padded, grid_t[0], grid_t[-1])
-                idx = np.clip(np.searchsorted(grid_t, obs_clamped) - 1, 0, T - 2)
-                t0_vals = grid_t[idx]
-                t1_vals = grid_t[np.minimum(idx + 1, T - 1)]
-                dt = np.where((t1_vals - t0_vals) == 0, 1.0, t1_vals - t0_vals)
-                w = (obs_clamped - t0_vals) / dt
-                out_of_range = (
-                    np.isnan(obs_rest_padded)
-                    | (obs_rest_padded < float(grid_t[0]))
-                    | (obs_rest_padded > t_max_rel)
-                )
-
-                interp_results = {}
-                for salt3_filt, survey_band in zip(self.salt3_filters, self.survey_filters):
-                    if salt3_filt not in model_mags_np:
-                        continue
-                    grid_mags = model_mags_np[salt3_filt]
-                    m0 = np.take_along_axis(grid_mags, idx, axis=1)
-                    m1 = np.take_along_axis(grid_mags, np.minimum(idx + 1, T - 1), axis=1)
-                    interp_m = m0 + w * (m1 - m0)
-                    uv_floor = (m0 >= 70.0) | (m1 >= 70.0) | (interp_m >= 70.0)
-                    interp_m = np.where(out_of_range | uv_floor, 99.0, interp_m)
-                    interp_results[survey_band] = interp_m
-
-                for local_idx, global_idx in enumerate(chunk_indices):
-                    ni = n_obs_chunk[local_idx]
-                    result_mags = {}
-                    for band, mags_arr in interp_results.items():
-                        result_mags[band] = mags_arr[local_idx, :ni].tolist()
-                    for band in set(obs_bands_list[global_idx]):
-                        if band not in result_mags:
-                            result_mags[band] = [99.0] * ni
-                    results[global_idx] = (obs_times_list[global_idx].tolist(), result_mags)
-
-        return results
+        return columnar_batch_predict(self, params_list, default_peak_mag=-19.3)

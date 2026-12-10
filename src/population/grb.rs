@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use rand::Rng;
@@ -7,7 +6,7 @@ use serde::{Deserialize, Deserializer};
 use crate::lightcurve::cosmology::mw_extinction_av;
 use crate::types::{Cosmology, SkyCoord, TransientInstance, TransientType};
 
-use super::distributions::{self, sample_explosion_time, sample_isotropic_sky, sample_redshift_volumetric};
+use super::distributions::{self, sample_explosion_time, sample_isotropic_sky};
 use super::PopulationGenerator;
 
 /// Deserialize Python-style booleans (True/False) as well as standard true/false.
@@ -130,53 +129,68 @@ impl GrbPopulation {
     }
 }
 
+fn build_grb_instance(
+    row: &GrbRow,
+    theta_v: f64,
+    z: f64,
+    d_l: f64,
+    ra: f64,
+    dec: f64,
+    t_exp: f64,
+    peak_abs_mag: f64,
+) -> TransientInstance {
+    let model_params = [
+        ("Eiso", row.eiso),
+        ("Gamma_0", row.gamma_0),
+        ("theta_v", theta_v),
+        ("logthc", row.logthc),
+        ("logn0", row.logn0),
+        ("logepse", row.logepse),
+        ("logepsB", row.logepsb),
+        ("p", row.p),
+        ("av", row.av),
+        ("p_rvs", row.p_rvs),
+        ("logepse_rvs", row.logepse_rvs),
+        ("logepsB_rvs", row.logepsb_rvs),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    TransientInstance {
+        coord: SkyCoord::new(ra, dec),
+        z,
+        d_l,
+        t_exp,
+        peak_abs_mag,
+        transient_type: TransientType::Afterglow,
+        model_params,
+        mw_extinction_av: mw_extinction_av(ra, dec),
+        host_extinction_av: row.av,
+    }
+}
+
 impl PopulationGenerator for GrbPopulation {
     fn generate(&self, n: usize, rng: &mut dyn rand::RngCore) -> Vec<TransientInstance> {
         let nrows = self.catalog.rows.len();
         if nrows == 0 {
             return Vec::new();
         }
-
         let mut instances = Vec::with_capacity(n);
         for _ in 0..n {
-            // Sample a random row with replacement.
             let idx: usize = rng.random_range(0..nrows);
             let row = &self.catalog.rows[idx];
-
-            // Use the row's redshift and luminosity distance.
-            let z = row.z;
-            let d_l = row.d_l_cm / MPC_CM; // convert cm -> Mpc
-
-            // Random sky position and explosion time.
             let (ra, dec) = sample_isotropic_sky(rng);
             let t_exp = sample_explosion_time(self.mjd_min, self.mjd_max, rng);
-
-            // Build model parameters from the catalog row.
-            let mut params = HashMap::new();
-            params.insert("Eiso".to_string(), row.eiso);
-            params.insert("Gamma_0".to_string(), row.gamma_0);
-            params.insert("theta_v".to_string(), row.thv);
-            params.insert("logthc".to_string(), row.logthc);
-            params.insert("logn0".to_string(), row.logn0);
-            params.insert("logepse".to_string(), row.logepse);
-            params.insert("logepsB".to_string(), row.logepsb);
-            params.insert("p".to_string(), row.p);
-            params.insert("av".to_string(), row.av);
-            params.insert("p_rvs".to_string(), row.p_rvs);
-            params.insert("logepse_rvs".to_string(), row.logepse_rvs);
-            params.insert("logepsB_rvs".to_string(), row.logepsb_rvs);
-
-            instances.push(TransientInstance {
-                coord: SkyCoord::new(ra, dec),
-                z,
-                d_l,
+            instances.push(build_grb_instance(
+                row,
+                row.thv,
+                row.z,
+                row.d_l_cm / MPC_CM,
+                ra,
+                dec,
                 t_exp,
-                peak_abs_mag: row.peak_mag, // informational; blastwave computes mags from physics
-                transient_type: TransientType::Afterglow,
-                model_params: params,
-                mw_extinction_av: mw_extinction_av(ra, dec),
-                host_extinction_av: row.av,
-            });
+                row.peak_mag,
+            ));
         }
         instances
     }
@@ -287,44 +301,22 @@ impl PopulationGenerator for OnAxisGrbPopulation {
         for _ in 0..n {
             let pick: usize = rng.random_range(0..n_eligible);
             let row = &self.catalog.rows[self.eligible_indices[pick]];
-
-            let z = row.z;
-            let d_l = row.d_l_cm / MPC_CM;
             let (ra, dec) = if let Some((ra, dec)) = self.fixed_coord {
                 (ra, dec)
             } else {
                 sample_isotropic_sky(rng)
             };
             let t_exp = sample_explosion_time(self.mjd_min, self.mjd_max, rng);
-
-            let mut params = HashMap::new();
-            params.insert("Eiso".to_string(), row.eiso);
-            params.insert("Gamma_0".to_string(), row.gamma_0);
-            // Freeburn et al.: afterglow computed with θ_v=0 (on-axis).
-            // The catalog thv is the viewing angle relative to the γ-ray jet,
-            // not the afterglow jet. θ_c (afterglow) is decoupled from θ_γ,j.
-            params.insert("theta_v".to_string(), 0.0);
-            params.insert("logthc".to_string(), row.logthc);
-            params.insert("logn0".to_string(), row.logn0);
-            params.insert("logepse".to_string(), row.logepse);
-            params.insert("logepsB".to_string(), row.logepsb);
-            params.insert("p".to_string(), row.p);
-            params.insert("av".to_string(), row.av);
-            params.insert("p_rvs".to_string(), row.p_rvs);
-            params.insert("logepse_rvs".to_string(), row.logepse_rvs);
-            params.insert("logepsB_rvs".to_string(), row.logepsb_rvs);
-
-            instances.push(TransientInstance {
-                coord: SkyCoord::new(ra, dec),
-                z,
-                d_l,
+            instances.push(build_grb_instance(
+                row,
+                0.0,
+                row.z,
+                row.d_l_cm / MPC_CM,
+                ra,
+                dec,
                 t_exp,
-                peak_abs_mag: row.peak_mag,
-                transient_type: TransientType::Afterglow,
-                model_params: params,
-                mw_extinction_av: mw_extinction_av(ra, dec),
-                host_extinction_av: row.av,
-            });
+                row.peak_mag,
+            ));
         }
         instances
     }
@@ -405,46 +397,18 @@ impl PopulationGenerator for OffAxisGrbPopulation {
         let mut instances = Vec::with_capacity(n);
 
         for _ in 0..n {
-            // Sample jet properties from a random catalog row.
             let idx: usize = rng.random_range(0..nrows);
             let row = &self.catalog.rows[idx];
-
-            // Volumetric redshift (uniform in comoving volume).
-            let z = sample_redshift_volumetric(self.z_max, &self.cosmology, envelope, rng);
-            let d_l = self.cosmology.luminosity_distance(z);
-
-            // Isotropic viewing angle, constrained to off-axis.
+            let (z, d_c) =
+                distributions::sample_redshift_volumetric_dc(self.z_max, &self.cosmology, envelope, rng);
+            let d_l = d_c * (1.0 + z);
             let theta_j = 10.0_f64.powf(row.logthc);
             let theta_v = sample_offaxis_viewing_angle(theta_j, rng);
-
             let (ra, dec) = sample_isotropic_sky(rng);
             let t_exp = sample_explosion_time(self.mjd_min, self.mjd_max, rng);
-
-            let mut params = HashMap::new();
-            params.insert("Eiso".to_string(), row.eiso);
-            params.insert("Gamma_0".to_string(), row.gamma_0);
-            params.insert("theta_v".to_string(), theta_v);
-            params.insert("logthc".to_string(), row.logthc);
-            params.insert("logn0".to_string(), row.logn0);
-            params.insert("logepse".to_string(), row.logepse);
-            params.insert("logepsB".to_string(), row.logepsb);
-            params.insert("p".to_string(), row.p);
-            params.insert("av".to_string(), row.av);
-            params.insert("p_rvs".to_string(), row.p_rvs);
-            params.insert("logepse_rvs".to_string(), row.logepse_rvs);
-            params.insert("logepsB_rvs".to_string(), row.logepsb_rvs);
-
-            instances.push(TransientInstance {
-                coord: SkyCoord::new(ra, dec),
-                z,
-                d_l,
-                t_exp,
-                peak_abs_mag: -99.0, // not meaningful for off-axis; computed by blastwave
-                transient_type: TransientType::Afterglow,
-                model_params: params,
-                mw_extinction_av: mw_extinction_av(ra, dec),
-                host_extinction_av: row.av,
-            });
+            instances.push(build_grb_instance(
+                row, theta_v, z, d_l, ra, dec, t_exp, -99.0,
+            ));
         }
         instances
     }

@@ -108,6 +108,23 @@ pub trait LightcurveModel: Send + Sync {
         ceiling - 7.5 * (1.0 + instance.z.max(0.0)).log10()
     }
 
+    /// Optional strict per-instance absolute magnitude lower bound (zero false negatives)
+    /// used exclusively by the secondary seeded Filter 2 pass.
+    fn strict_abs_mag_lower_bound(&self, _instance: &TransientInstance) -> Option<f64> {
+        None
+    }
+
+    /// Batch evaluate with an optional minimum JAX/XLA padding bucket (`>= min_bucket`).
+    fn batch_evaluate_with_min_bucket(
+        &self,
+        instances: &[&TransientInstance],
+        times_mjd: &[&[f64]],
+        bands_mjd: &[&[Band]],
+        _min_bucket: usize,
+    ) -> Vec<Result<LightcurveEvaluation>> {
+        self.batch_evaluate(instances, times_mjd, bands_mjd)
+    }
+
     /// Evaluate multiple transients in a single batch call.
     ///
     /// Default implementation falls back to sequential `evaluate()` calls.

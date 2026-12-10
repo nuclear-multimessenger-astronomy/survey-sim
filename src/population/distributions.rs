@@ -17,6 +17,23 @@ pub fn max_dvdz(z_max: f64, cosmo: &Cosmology) -> f64 {
     max_val
 }
 
+/// Sample `(z, d_c)` from the volumetric rate distribution `dN/dz ~ dV/dz`.
+pub fn sample_redshift_volumetric_dc(
+    z_max: f64,
+    cosmo: &Cosmology,
+    envelope: f64,
+    rng: &mut (impl Rng + ?Sized),
+) -> (f64, f64) {
+    loop {
+        let z: f64 = rng.random::<f64>() * z_max;
+        let (dvdz, d_c) = cosmo.dv_dz_with_dc(z);
+        let accept_prob = dvdz / envelope;
+        if rng.random::<f64>() < accept_prob {
+            return (z, d_c);
+        }
+    }
+}
+
 /// Sample a redshift from the volumetric rate distribution dN/dz ~ dV/dz.
 ///
 /// Uses rejection sampling with dV/dz as the weight.
@@ -27,14 +44,7 @@ pub fn sample_redshift_volumetric(
     envelope: f64,
     rng: &mut (impl Rng + ?Sized),
 ) -> f64 {
-    loop {
-        let z: f64 = rng.random::<f64>() * z_max;
-        let dvdz = cosmo.dv_dz(z);
-        let accept_prob = dvdz / envelope;
-        if rng.random::<f64>() < accept_prob {
-            return z;
-        }
-    }
+    sample_redshift_volumetric_dc(z_max, cosmo, envelope, rng).0
 }
 
 /// Compute the maximum of dV/dz × W(z) over [0, z_max] for evolved rejection sampling.
@@ -65,6 +75,30 @@ pub fn max_dvdz_evolved(
     max_val
 }
 
+/// Sample `(z, d_c)` from the evolved TDE rate distribution.
+pub fn sample_redshift_evolved_dc(
+    z_max: f64,
+    cosmo: &Cosmology,
+    bhmf: &BhmfModel,
+    e_factor: f64,
+    density_alpha: f64,
+    envelope: f64,
+    rng: &mut (impl Rng + ?Sized),
+) -> (f64, f64) {
+    loop {
+        let z: f64 = rng.random::<f64>() * z_max;
+        let (dvdz, d_c) = cosmo.dv_dz_with_dc(z);
+        let w = tde::galaxy_effects(z, e_factor, density_alpha)
+            * bhmf.evolution(z)
+            * tde::dust_obscuration(z)
+            / (1.0 + z);
+        let accept_prob = dvdz * w / envelope;
+        if rng.random::<f64>() < accept_prob {
+            return (z, d_c);
+        }
+    }
+}
+
 /// Sample a redshift from the evolved TDE rate distribution.
 ///
 /// dN/dz ∝ dV/dz × F(z) × N_BH(z) × O(z) / (1+z)
@@ -78,18 +112,7 @@ pub fn sample_redshift_evolved(
     envelope: f64,
     rng: &mut (impl Rng + ?Sized),
 ) -> f64 {
-    loop {
-        let z: f64 = rng.random::<f64>() * z_max;
-        let dvdz = cosmo.dv_dz(z);
-        let w = tde::galaxy_effects(z, e_factor, density_alpha)
-            * bhmf.evolution(z)
-            * tde::dust_obscuration(z)
-            / (1.0 + z);
-        let accept_prob = dvdz * w / envelope;
-        if rng.random::<f64>() < accept_prob {
-            return z;
-        }
-    }
+    sample_redshift_evolved_dc(z_max, cosmo, bhmf, e_factor, density_alpha, envelope, rng).0
 }
 
 /// Sample an isotropic sky position (uniform on the sphere).

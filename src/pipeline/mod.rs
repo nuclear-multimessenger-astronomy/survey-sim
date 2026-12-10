@@ -5,8 +5,9 @@ use std::collections::HashMap;
 use rayon::prelude::*;
 
 use crate::detection::{
-    apply_post_detection_cuts, evaluate_detection_seeded_with_photometry, instance_noise_seed,
-    is_potentially_detectable_with_model, DetectionCriteria, DetectionResult,
+    apply_post_detection_cuts, evaluate_detection_pipeline, instance_noise_seed,
+    is_detectable_for_noise_seed, is_potentially_detectable_with_model, DetectionCriteria,
+    DetectionResult,
 };
 use crate::efficiency::rates::{
     compute_rate_with_evolution, estimate_survey_omega, recover_rate_from_vt, RateSummary,
@@ -53,7 +54,7 @@ pub struct SimulationResult {
     pub efficiency_grid: EfficiencyGrid,
     /// Per-population efficiency grids keyed by resolved population label.
     pub efficiency_grids: HashMap<String, EfficiencyGrid>,
-    /// All detection results (for detailed analysis).
+    /// Detection results for all evaluated (post-prefilter) transients, always including every detected transient.
     pub detection_results: Vec<(TransientInstance, DetectionResult)>,
     /// Total transients simulated.
     pub n_simulated: usize,
@@ -282,13 +283,27 @@ impl SimulationPipeline {
                     .iter()
                     .filter(|(inst_idx, obs_indices)| {
                         let inst = &instances[*inst_idx];
-                        is_potentially_detectable_with_model(
+                        if !is_potentially_detectable_with_model(
                             inst,
                             obs_indices,
                             &self.survey,
                             criteria,
                             Some(model.as_ref()),
-                        )
+                        ) {
+                            return false;
+                        }
+                        if let Some(lb) = model.strict_abs_mag_lower_bound(inst) {
+                            let sample_seed = instance_noise_seed(pipeline_seed, pop_idx, *inst_idx);
+                            return is_detectable_for_noise_seed(
+                                inst,
+                                obs_indices,
+                                &self.survey,
+                                criteria,
+                                lb,
+                                sample_seed,
+                            );
+                        }
+                        true
                     })
                     .filter_map(|(inst_idx, obs_indices)| {
                         let inst = &instances[*inst_idx];
@@ -324,13 +339,14 @@ impl SimulationPipeline {
                             .map(|&oi| self.survey.depth_at(oi, &inst.coord))
                             .collect();
                         let sample_seed = instance_noise_seed(pipeline_seed, pop_idx, inst_idx);
-                        let (mut result, _, _) = evaluate_detection_seeded_with_photometry(
+                        let (mut result, _, _) = evaluate_detection_pipeline(
                             &eval,
                             &obs_refs,
                             Some(&depths),
                             criteria,
                             Some(inst.t_exp),
                             Some(sample_seed),
+                            false,
                             false,
                         );
                         apply_post_detection_cuts(&mut result, &inst.coord, criteria, sample_seed);
@@ -343,13 +359,27 @@ impl SimulationPipeline {
                     .par_iter()
                     .filter(|(inst_idx, obs_indices)| {
                         let inst = &instances[*inst_idx];
-                        is_potentially_detectable_with_model(
+                        if !is_potentially_detectable_with_model(
                             inst,
                             obs_indices,
                             &self.survey,
                             criteria,
                             Some(model.as_ref()),
-                        )
+                        ) {
+                            return false;
+                        }
+                        if let Some(lb) = model.strict_abs_mag_lower_bound(inst) {
+                            let sample_seed = instance_noise_seed(pipeline_seed, pop_idx, *inst_idx);
+                            return is_detectable_for_noise_seed(
+                                inst,
+                                obs_indices,
+                                &self.survey,
+                                criteria,
+                                lb,
+                                sample_seed,
+                            );
+                        }
+                        true
                     })
                     .filter_map(|(inst_idx, obs_indices)| {
                         let inst = &instances[*inst_idx];
@@ -369,13 +399,14 @@ impl SimulationPipeline {
                                 let sample_seed =
                                     instance_noise_seed(pipeline_seed, pop_idx, *inst_idx);
                                 let (mut result, _, _) =
-                                    evaluate_detection_seeded_with_photometry(
+                                    evaluate_detection_pipeline(
                                         &eval,
                                         &obs_refs,
                                         Some(&depths),
                                         criteria,
                                         Some(inst.t_exp),
                                         Some(sample_seed),
+                                        false,
                                         false,
                                     );
                                 apply_post_detection_cuts(
@@ -395,28 +426,17 @@ impl SimulationPipeline {
                     .collect()
             };
 
-            // Accumulate into efficiency grid.
+            // Accumulate into efficiency grid without per-instance HashMap allocations.
             let mut n_detected = 0usize;
+            let mut det_flags = vec![false; instances.len()];
             for (inst_idx, det) in &detection_results {
-                let inst = &instances[*inst_idx];
-                let mut vals = HashMap::new();
-                vals.insert("z".to_string(), inst.z);
-                grid.record(&vals, det.detected);
                 if det.detected {
+                    det_flags[*inst_idx] = true;
                     n_detected += 1;
                 }
             }
-
-            // Also record un-evaluated transients (unmatched or pruned by detectability gate) as non-detections.
-            let evaluated_set: std::collections::HashSet<usize> =
-                detection_results.iter().map(|(i, _)| *i).collect();
-            for i in 0..instances.len() {
-                if !evaluated_set.contains(&i) {
-                    let inst = &instances[i];
-                    let mut vals = HashMap::new();
-                    vals.insert("z".to_string(), inst.z);
-                    grid.record(&vals, false);
-                }
+            for (i, inst) in instances.iter().enumerate() {
+                grid.record_1d(inst.z, det_flags[i]);
             }
 
             // Compute rate & effective <VT> via exact unbinned Horvitz-Thompson Monte Carlo

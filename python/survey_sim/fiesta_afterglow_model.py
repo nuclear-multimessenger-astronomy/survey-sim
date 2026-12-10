@@ -10,7 +10,8 @@ import jax
 import jax.numpy as jnp
 
 from fiesta.inference.lightcurve_model import FluxModel
-from survey_sim.survey_config import ZTF_BAND_MAP, LSST_BAND_MAP, resolve_band_map
+from survey_sim.survey_config import ZTF_BAND_MAP, LSST_BAND_MAP, columnar_batch_predict, resolve_band_map
+from survey_sim.survey_sim import interpolate_batch_grids
 
 # Gamma-ray efficiency for converting E_gamma_iso -> E_kinetic_iso.
 ETA_GAMMA = 0.15
@@ -201,27 +202,57 @@ class FiestaAfterglowModel:
         return (obs_times_mjd.tolist(), result_mags)
 
     def batch_predict(self, params_list, chunk_size=4096):
-        """Batch evaluate using JAX vmap (legacy dict-based path)."""
-        if not params_list:
-            return []
-        results = []
-        for start in range(0, len(params_list), chunk_size):
-            chunk = params_list[start : start + chunk_size]
-            chunk_results = self._vpredict_chunk(chunk)
-            results.extend(chunk_results)
-        return results
+        """Evaluate a list of parameter dicts by delegating to :meth:`batch_evaluate_arrays`.
+
+        Delegates via :func:`survey_sim.survey_config.columnar_batch_predict` so
+        the dict-list and columnar pipeline paths share identical vectorized
+        parameter mapping, JAX ``vmap`` evaluation, and Rust interpolation.
+        ``chunk_size`` is retained for signature compatibility; internal JAX
+        chunks scale with filter count as ``max(512, 4096 // n_bands)``.
+        """
+        return columnar_batch_predict(self, params_list)
 
     def batch_evaluate_arrays(self, redshifts, d_ls, peak_mags,
                               param_names, param_arrays,
                               obs_times_flat, obs_bands_flat, obs_counts,
                               t_exps):
-        """Fast columnar batch evaluation — avoids per-transient Python dicts.
+        """Columnar batch evaluation of Fiesta GRB afterglow light curves.
 
-        Called by PythonCallbackModel.batch_evaluate_columnar() on the Rust side.
+        Called by ``PythonCallbackModel.batch_evaluate_columnar`` and
+        :meth:`batch_predict`. Maps CSV/simulation parameters vectorized via
+        ``_map_params_vectorized``, runs ``model.vpredict`` in filter-scaled
+        chunks (``max(512, 4096 // max(n_bands, 1))``), and interpolates
+        observer-frame grids onto visit times in parallel via Rust
+        ``interpolate_batch_grids``.
+
+        Parameters
+        ----------
+        redshifts : array-like of float, shape (N,)
+            Source redshifts.
+        d_ls : array-like of float, shape (N,)
+            Luminosity distances in Mpc.
+        peak_mags : array-like of float, shape (N,)
+            Unused placeholder for the columnar interface (afterglows compute
+            physical fluxes directly from burst and microphysical parameters).
+        param_names : sequence of str, length P
+            Names of the input parameter columns passed to ``_map_params_vectorized``.
+        param_arrays : sequence of array-like of float, length P
+            One length-``N`` array per entry in ``param_names``.
+        obs_times_flat : array-like of float, shape (M,)
+            Concatenated observer-frame MJD observation times (``M = sum(obs_counts)``).
+        obs_bands_flat : sequence of str, length M
+            Observer-frame filter/band names aligned with ``obs_times_flat``.
+        obs_counts : array-like of int, shape (N,)
+            Number of observations belonging to each transient.
+        t_exps : array-like of float, shape (N,)
+            Burst/explosion times in MJD.
 
         Returns
         -------
-        (obs_times_flat, {band: flat_mags}, obs_counts)
+        tuple[numpy.ndarray, dict[str, numpy.ndarray | list[float]], numpy.ndarray]
+            ``(obs_times_flat, result_mags, obs_counts)`` where ``result_mags``
+            maps each short survey band name to a length-``M`` flat magnitude
+            array (with ``99.0`` for out-of-range phases or unmodeled bands).
         """
         N = len(redshifts)
         if N == 0:
@@ -259,149 +290,23 @@ class FiestaAfterglowModel:
                          for filt, chunks in mag_chunks.items() if chunks}
         del mag_chunks, X_all
 
-        T = model_times_batch.shape[1]
-
-        # Build flat rest-frame times for all observations.
-        # obs_times_flat has sum(obs_counts) entries.
-        # For each transient i, obs indices are [offset:offset+count].
-        offsets = np.zeros(N + 1, dtype=np.int64)
-        np.cumsum(obs_counts, out=offsets[1:])
-        total_obs = int(offsets[-1])
-
-        if total_obs == 0:
-            result_mags = {
-                short_band: np.empty(0, dtype=np.float64)
-                for fiesta_filt, short_band in self.reverse_map.items()
-                if fiesta_filt in model_mags_np
-            }
-            for band in set(obs_bands_flat):
-                if band not in result_mags:
-                    result_mags[band] = []
-            return (obs_times_flat, result_mags, obs_counts)
-
-        # Repeat redshift/t_exp per observation for vectorized rest-frame conversion.
-        trans_idx = np.repeat(np.arange(N), obs_counts)  # which transient each obs belongs to
-        z_per_obs = redshifts[trans_idx]
-        texp_per_obs = t_exps[trans_idx]
-        obs_elapsed_flat = obs_times_flat - texp_per_obs
-
-        # For each observation, interpolate from the observer-frame model grid of its transient.
-        t_min_per_obs = model_times_batch[trans_idx, 0]
-        t_max_per_obs = model_times_batch[trans_idx, -1]
-        t_upper_per_obs = np.minimum(t_max_per_obs, self.max_phase_days * (1.0 + z_per_obs))
-        t_lower_per_obs = np.maximum(0.0, t_min_per_obs)
-        out_of_bounds_flat = (obs_elapsed_flat < t_lower_per_obs) | (obs_elapsed_flat > t_upper_per_obs)
-        obs_clamped = np.clip(obs_elapsed_flat, t_min_per_obs, t_max_per_obs)
-        del t_min_per_obs, t_max_per_obs, t_upper_per_obs, t_lower_per_obs
-
-        # Searchsorted per-transient to find interpolation index.
-        idx = np.empty(total_obs, dtype=np.int64)
-        for i in range(N):
-            s, e = offsets[i], offsets[i + 1]
-            if s < e:
-                idx[s:e] = np.clip(
-                    np.searchsorted(model_times_batch[i], obs_clamped[s:e]) - 1, 0, T - 2
-                )
-
-        idx1 = np.minimum(idx + 1, T - 1)
-
-        # Gather only the two grid values needed (avoids (total_obs, T) expansion).
-        t0 = model_times_batch[trans_idx, idx]
-        t1 = model_times_batch[trans_idx, idx1]
-        dt = np.where((t1 - t0) == 0, 1.0, t1 - t0)
-        w = (obs_clamped - t0) / dt
-        del t0, t1, dt, obs_clamped
-
-        # Interpolate per band using direct 2D indexing.
-        result_mags = {}
-        for fiesta_filt, short_band in self.reverse_map.items():
-            if fiesta_filt not in model_mags_np:
-                continue
-            grid_mags = model_mags_np[fiesta_filt]  # (N, T)
-            m0 = grid_mags[trans_idx, idx]
-            m1 = grid_mags[trans_idx, idx1]
-            result_mags[short_band] = np.where(out_of_bounds_flat, 99.0, m0 + w * (m1 - m0))
-
-        # Fill missing bands with 99.
-        all_bands = set(obs_bands_flat)
-        for band in all_bands:
+        total_obs = int(obs_counts.sum())
+        band_pairs = [
+            (short_band, np.ascontiguousarray(model_mags_np[fiesta_filt], dtype=np.float64))
+            for fiesta_filt, short_band in self.reverse_map.items()
+            if fiesta_filt in model_mags_np
+        ]
+        result_mags = interpolate_batch_grids(
+            np.ascontiguousarray(model_times_batch, dtype=np.float64),
+            band_pairs,
+            obs_times_flat,
+            obs_counts,
+            redshifts,
+            t_exps,
+            self.max_phase_days,
+        )
+        for band in set(obs_bands_flat):
             if band not in result_mags:
                 result_mags[band] = [99.0] * total_obs
 
         return (obs_times_flat, result_mags, obs_counts)
-
-    def _vpredict_chunk(self, params_list):
-        """Legacy dict-based chunk evaluation via vpredict."""
-        N = len(params_list)
-
-        # Extract CSV param names/values from first dict, build arrays.
-        csv_keys = [k for k in params_list[0] if k not in (
-            "luminosity_distance", "redshift", "peak_abs_mag",
-            "_obs_times_mjd", "_obs_bands", "_t_exp")]
-        param_names = csv_keys
-        param_arrays = [np.array([float(p.get(k, 0.0)) for p in params_list]) for k in csv_keys]
-
-        X = self._map_params_vectorized(param_names, param_arrays, N)
-        X["luminosity_distance"] = jnp.array(
-            [float(p["luminosity_distance"]) for p in params_list], dtype=jnp.float32
-        )
-        X["redshift"] = jnp.array(
-            [float(p["redshift"]) for p in params_list], dtype=jnp.float32
-        )
-
-        model_times_batch, model_mags_batch = self.model.vpredict(X)
-        model_times_batch = np.asarray(model_times_batch, dtype=np.float64)
-        model_mags_np = {k: np.asarray(v, dtype=np.float64) for k, v in model_mags_batch.items()}
-
-        obs_times_list = [np.asarray(p["_obs_times_mjd"], dtype=np.float64) for p in params_list]
-        t_exps = np.array([float(p["_t_exp"]) for p in params_list])
-        redshifts = np.array([float(p["redshift"]) for p in params_list])
-        obs_bands_list = [list(p["_obs_bands"]) for p in params_list]
-
-        n_obs = np.array([len(t) for t in obs_times_list])
-        max_obs = int(n_obs.max()) if N > 0 else 0
-        T = model_times_batch.shape[1]
-
-        obs_elapsed_padded = np.full((N, max_obs), np.nan, dtype=np.float64)
-        for i in range(N):
-            obs_elapsed_padded[i, : n_obs[i]] = obs_times_list[i] - t_exps[i]
-
-        t_min = model_times_batch[:, 0:1]
-        t_max = model_times_batch[:, -1:]
-        t_upper = np.minimum(t_max, self.max_phase_days * (1.0 + redshifts[:, None]))
-        t_lower = np.maximum(0.0, t_min)
-        out_of_bounds = (
-            np.isnan(obs_elapsed_padded)
-            | (obs_elapsed_padded < t_lower)
-            | (obs_elapsed_padded > t_upper)
-        )
-        obs_clamped = np.clip(obs_elapsed_padded, t_min, t_max)
-
-        idx = np.empty((N, max_obs), dtype=np.int64)
-        for i in range(N):
-            idx[i] = np.clip(np.searchsorted(model_times_batch[i], obs_clamped[i]) - 1, 0, T - 2)
-
-        t0 = np.take_along_axis(model_times_batch, idx, axis=1)
-        t1 = np.take_along_axis(model_times_batch, np.minimum(idx + 1, T - 1), axis=1)
-        dt = np.where((t1 - t0) == 0, 1.0, t1 - t0)
-        w = (obs_clamped - t0) / dt
-
-        interp_results = {}
-        for fiesta_filt, short_band in self.reverse_map.items():
-            if fiesta_filt not in model_mags_np:
-                continue
-            grid_mags = model_mags_np[fiesta_filt]
-            m0 = np.take_along_axis(grid_mags, idx, axis=1)
-            m1 = np.take_along_axis(grid_mags, np.minimum(idx + 1, T - 1), axis=1)
-            interp_results[short_band] = np.where(out_of_bounds, 99.0, m0 + w * (m1 - m0))
-
-        results = []
-        for i in range(N):
-            ni = n_obs[i]
-            result_mags = {band: arr[i, :ni].tolist() for band, arr in interp_results.items()}
-            for band in set(obs_bands_list[i]):
-                if band not in result_mags:
-                    result_mags[band] = [99.0] * ni
-            results.append((obs_times_list[i].tolist(), result_mags))
-
-        return results

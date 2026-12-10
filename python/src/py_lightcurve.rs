@@ -1,7 +1,10 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use numpy::{PyArray1, PyReadonlyArray1};
+use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
+use rayon::prelude::*;
 
 use survey_sim::lightcurve::blastwave_model::BlastwaveModel;
 use survey_sim::lightcurve::cosmology::{extinction_in_band, host_extinction_in_band};
@@ -141,6 +144,7 @@ pub struct PythonCallbackModel {
     callback: PyObject,
     has_batch: bool,
     has_columnar: bool,
+    has_min_pad_bucket: bool,
     min_phase_days: f64,
     max_phase_days: f64,
     apply_host_extinction: bool,
@@ -148,10 +152,17 @@ pub struct PythonCallbackModel {
 
 impl PythonCallbackModel {
     pub fn new(callback: PyObject) -> Self {
-        let (has_batch, has_columnar, min_phase_days, max_phase_days, apply_host_extinction) =
+        let (has_batch, has_columnar, has_min_pad_bucket, min_phase_days, max_phase_days, apply_host_extinction) =
             Python::with_gil(|py| {
                 let batch = callback.getattr(py, "batch_predict").is_ok();
-                let columnar = callback.getattr(py, "batch_evaluate_arrays").is_ok();
+                let batch_fn = callback.getattr(py, "batch_evaluate_arrays");
+                let columnar = batch_fn.is_ok();
+                let min_bucket_arg = batch_fn
+                    .and_then(|f| f.getattr(py, "__code__"))
+                    .and_then(|c| c.getattr(py, "co_argcount"))
+                    .and_then(|n| n.extract::<usize>(py))
+                    .map(|c| c >= 11)
+                    .unwrap_or(false);
                 let min_phase = callback
                     .getattr(py, "min_phase_days")
                     .and_then(|v| v.extract::<f64>(py))
@@ -164,16 +175,60 @@ impl PythonCallbackModel {
                     .getattr(py, "apply_host_extinction")
                     .and_then(|v| v.extract::<bool>(py))
                     .unwrap_or(true);
-                (batch, columnar, min_phase, max_phase, apply_host)
+                (batch, columnar, min_bucket_arg, min_phase, max_phase, apply_host)
             });
         Self {
             callback,
             has_batch,
             has_columnar,
+            has_min_pad_bucket,
             min_phase_days,
             max_phase_days,
             apply_host_extinction,
         }
+    }
+
+    fn build_instance_params_dict<'py>(
+        py: Python<'py>,
+        instance: &TransientInstance,
+        times_mjd: &[f64],
+        bands: &[Band],
+    ) -> survey_sim::lightcurve::Result<Bound<'py, pyo3::types::PyDict>> {
+        let params_dict = pyo3::types::PyDict::new(py);
+        let err = |e: pyo3::PyErr| LightcurveError::PythonError(e.to_string());
+        for (key, val) in &instance.model_params {
+            params_dict.set_item(key, val).map_err(err)?;
+        }
+        params_dict.set_item("luminosity_distance", instance.d_l).map_err(err)?;
+        params_dict.set_item("redshift", instance.z).map_err(err)?;
+        params_dict.set_item("peak_abs_mag", instance.peak_abs_mag).map_err(err)?;
+        params_dict.set_item("_obs_times_mjd", times_mjd.to_vec()).map_err(err)?;
+        let obs_bands: Vec<String> = bands.iter().map(|b| b.to_string()).collect();
+        params_dict.set_item("_obs_bands", obs_bands).map_err(err)?;
+        params_dict.set_item("_t_exp", instance.t_exp).map_err(err)?;
+        Ok(params_dict)
+    }
+
+    fn unpack_predict_tuple(
+        &self,
+        instance: &TransientInstance,
+        tuple: &Bound<'_, pyo3::types::PyTuple>,
+    ) -> survey_sim::lightcurve::Result<LightcurveEvaluation> {
+        let err = |e: pyo3::PyErr| LightcurveError::PythonError(e.to_string());
+        let py_times: Vec<f64> = tuple.get_item(0).map_err(err)?.extract().map_err(err)?;
+        let py_mags_obj = tuple.get_item(1).map_err(err)?;
+        let py_mags_dict = py_mags_obj
+            .downcast::<pyo3::types::PyDict>()
+            .map_err(|e| LightcurveError::PythonError(format!("Expected dict: {}", e)))?;
+        let mut mags_per_band = HashMap::new();
+        for (key, val) in py_mags_dict.iter() {
+            mags_per_band.insert(
+                key.extract::<String>().map_err(err)?,
+                val.extract::<Vec<f64>>().map_err(err)?,
+            );
+        }
+        self.apply_extinction(instance, &mut mags_per_band);
+        Ok(python_result_to_evaluation(py_times, mags_per_band))
     }
 
     fn apply_extinction(
@@ -213,75 +268,15 @@ impl LightcurveModel for PythonCallbackModel {
         _bands: &[Band],
     ) -> survey_sim::lightcurve::Result<LightcurveEvaluation> {
         Python::with_gil(|py| {
-            // Build params dict from instance.model_params.
-            let params_dict = pyo3::types::PyDict::new(py);
-            for (key, val) in &instance.model_params {
-                params_dict
-                    .set_item(key, val)
-                    .map_err(|e| LightcurveError::PythonError(e.to_string()))?;
-            }
-
-            // Add standard parameters.
-            params_dict
-                .set_item("luminosity_distance", instance.d_l)
-                .map_err(|e| LightcurveError::PythonError(e.to_string()))?;
-            params_dict
-                .set_item("redshift", instance.z)
-                .map_err(|e| LightcurveError::PythonError(e.to_string()))?;
-            params_dict
-                .set_item("peak_abs_mag", instance.peak_abs_mag)
-                .map_err(|e| LightcurveError::PythonError(e.to_string()))?;
-
-            // Pass observation context so adapters can interpolate to obs times.
-            let obs_times: Vec<f64> = _times_mjd.to_vec();
-            let obs_bands: Vec<String> = _bands.iter().map(|b| b.to_string()).collect();
-            params_dict
-                .set_item("_obs_times_mjd", obs_times)
-                .map_err(|e| LightcurveError::PythonError(e.to_string()))?;
-            params_dict
-                .set_item("_obs_bands", obs_bands)
-                .map_err(|e| LightcurveError::PythonError(e.to_string()))?;
-            params_dict
-                .set_item("_t_exp", instance.t_exp)
-                .map_err(|e| LightcurveError::PythonError(e.to_string()))?;
-
-            // Call model.predict(params).
+            let params_dict = Self::build_instance_params_dict(py, instance, _times_mjd, _bands)?;
             let result = self
                 .callback
                 .call_method1(py, "predict", (params_dict,))
                 .map_err(|e| LightcurveError::PythonError(e.to_string()))?;
-
-            // Unpack (times, {band: mags}).
             let tuple = result
                 .downcast_bound::<pyo3::types::PyTuple>(py)
                 .map_err(|e| LightcurveError::PythonError(format!("Expected tuple: {}", e)))?;
-
-            let py_times: Vec<f64> = tuple
-                .get_item(0)
-                .map_err(|e| LightcurveError::PythonError(e.to_string()))?
-                .extract()
-                .map_err(|e| LightcurveError::PythonError(e.to_string()))?;
-
-            let py_mags_dict = tuple
-                .get_item(1)
-                .map_err(|e| LightcurveError::PythonError(e.to_string()))?;
-            let py_mags_dict = py_mags_dict
-                .downcast::<pyo3::types::PyDict>()
-                .map_err(|e| LightcurveError::PythonError(format!("Expected dict: {}", e)))?;
-
-            let mut mags_per_band = HashMap::new();
-            for (key, val) in py_mags_dict.iter() {
-                let band_name: String = key
-                    .extract()
-                    .map_err(|e| LightcurveError::PythonError(e.to_string()))?;
-                let mags: Vec<f64> = val
-                    .extract()
-                    .map_err(|e| LightcurveError::PythonError(e.to_string()))?;
-                mags_per_band.insert(band_name, mags);
-            }
-
-            self.apply_extinction(instance, &mut mags_per_band);
-            Ok(python_result_to_evaluation(py_times, mags_per_band))
+            self.unpack_predict_tuple(instance, tuple)
         })
     }
 
@@ -307,6 +302,16 @@ impl LightcurveModel for PythonCallbackModel {
         times_mjd: &[&[f64]],
         bands: &[&[Band]],
     ) -> Vec<survey_sim::lightcurve::Result<LightcurveEvaluation>> {
+        self.batch_evaluate_with_min_bucket(instances, times_mjd, bands, 64)
+    }
+
+    fn batch_evaluate_with_min_bucket(
+        &self,
+        instances: &[&TransientInstance],
+        times_mjd: &[&[f64]],
+        bands: &[&[Band]],
+        min_bucket: usize,
+    ) -> Vec<survey_sim::lightcurve::Result<LightcurveEvaluation>> {
         if !self.has_batch {
             return instances
                 .iter()
@@ -318,7 +323,7 @@ impl LightcurveModel for PythonCallbackModel {
 
         // Fast columnar path: pass arrays instead of 66K dicts.
         if self.has_columnar {
-            return self.batch_evaluate_columnar(instances, times_mjd, bands);
+            return self.batch_evaluate_columnar(instances, times_mjd, bands, min_bucket);
         }
 
         // Legacy dict-based path.
@@ -333,6 +338,7 @@ impl PythonCallbackModel {
         instances: &[&TransientInstance],
         times_mjd: &[&[f64]],
         bands: &[&[Band]],
+        min_bucket: usize,
     ) -> Vec<survey_sim::lightcurve::Result<LightcurveEvaluation>> {
         Python::with_gil(|py| {
             let n = instances.len();
@@ -391,22 +397,43 @@ impl PythonCallbackModel {
             let py_obs_counts = PyArray1::from_vec(py, obs_counts);
             let py_t_exps = PyArray1::from_vec(py, t_exps);
 
-            let result = match self.callback.call_method(
-                py,
-                "batch_evaluate_arrays",
-                (
-                    py_redshifts,
-                    py_dls,
-                    py_peak_mags,
-                    py_param_names,
-                    py_param_arrays,
-                    py_obs_times,
-                    unique_bands,
-                    py_obs_counts,
-                    py_t_exps,
-                ),
-                None,
-            ) {
+            let result = if self.has_min_pad_bucket && min_bucket > 64 {
+                self.callback.call_method(
+                    py,
+                    "batch_evaluate_arrays",
+                    (
+                        py_redshifts,
+                        py_dls,
+                        py_peak_mags,
+                        py_param_names,
+                        py_param_arrays,
+                        py_obs_times,
+                        unique_bands,
+                        py_obs_counts,
+                        py_t_exps,
+                        min_bucket,
+                    ),
+                    None,
+                )
+            } else {
+                self.callback.call_method(
+                    py,
+                    "batch_evaluate_arrays",
+                    (
+                        py_redshifts,
+                        py_dls,
+                        py_peak_mags,
+                        py_param_names,
+                        py_param_arrays,
+                        py_obs_times,
+                        unique_bands,
+                        py_obs_counts,
+                        py_t_exps,
+                    ),
+                    None,
+                )
+            };
+            let result = match result {
                 Ok(r) => r,
                 Err(e) => {
                     let msg = format!("batch_evaluate_arrays failed: {}", e);
@@ -517,19 +544,9 @@ impl PythonCallbackModel {
         Python::with_gil(|py| {
             let params_list = pyo3::types::PyList::empty(py);
             for (i, inst) in instances.iter().enumerate() {
-                let params_dict = pyo3::types::PyDict::new(py);
-                for (key, val) in &inst.model_params {
-                    let _ = params_dict.set_item(key, val);
+                if let Ok(params_dict) = Self::build_instance_params_dict(py, inst, times_mjd[i], bands[i]) {
+                    let _ = params_list.append(params_dict);
                 }
-                let _ = params_dict.set_item("luminosity_distance", inst.d_l);
-                let _ = params_dict.set_item("redshift", inst.z);
-                let _ = params_dict.set_item("peak_abs_mag", inst.peak_abs_mag);
-                let obs_times: Vec<f64> = times_mjd[i].to_vec();
-                let obs_bands: Vec<String> = bands[i].iter().map(|b| b.to_string()).collect();
-                let _ = params_dict.set_item("_obs_times_mjd", obs_times);
-                let _ = params_dict.set_item("_obs_bands", obs_bands);
-                let _ = params_dict.set_item("_t_exp", inst.t_exp);
-                let _ = params_list.append(params_dict);
             }
 
             let result = match self
@@ -562,31 +579,7 @@ impl PythonCallbackModel {
                     let tuple = item
                         .downcast::<pyo3::types::PyTuple>()
                         .map_err(|e| LightcurveError::PythonError(format!("Expected tuple: {}", e)))?;
-                    let py_times: Vec<f64> = tuple
-                        .get_item(0)
-                        .map_err(|e| LightcurveError::PythonError(e.to_string()))?
-                        .extract()
-                        .map_err(|e| LightcurveError::PythonError(e.to_string()))?;
-                    let py_mags_dict = tuple
-                        .get_item(1)
-                        .map_err(|e| LightcurveError::PythonError(e.to_string()))?;
-                    let py_mags_dict = py_mags_dict
-                        .downcast::<pyo3::types::PyDict>()
-                        .map_err(|e| LightcurveError::PythonError(format!("Expected dict: {}", e)))?;
-
-                    let mut mags_per_band = HashMap::new();
-                    for (key, val) in py_mags_dict.iter() {
-                        let band_name: String = key
-                            .extract()
-                            .map_err(|e| LightcurveError::PythonError(e.to_string()))?;
-                        let mags: Vec<f64> = val
-                            .extract()
-                            .map_err(|e| LightcurveError::PythonError(e.to_string()))?;
-                        mags_per_band.insert(band_name, mags);
-                    }
-
-                    self.apply_extinction(instances[idx], &mut mags_per_band);
-                    Ok(python_result_to_evaluation(py_times, mags_per_band))
+                    self.unpack_predict_tuple(instances[idx], tuple)
                 })
                 .collect()
         })
@@ -666,7 +659,7 @@ impl PyBlastwaveModel {
         use blastwave::afterglow::afterglow::Afterglow;
         use blastwave::afterglow::eats::EATS;
         use blastwave::afterglow::models::{Dict, get_radiation_model};
-        use blastwave::constants::{C_SPEED, MASS_P, MPC};
+        use blastwave::constants::MPC;
         use blastwave::hydro::sim_box::SimBox;
 
         let freq = *self.band_frequencies.get(&band).ok_or_else(|| {
@@ -733,7 +726,7 @@ impl PyBlastwaveModel {
         let eats = EATS::new(theta_data, t_data);
         let tool = sim_box.tool();
 
-        let radiation_model = get_radiation_model(&self.radiation_model).ok_or_else(|| {
+        let _radiation_model = get_radiation_model(&self.radiation_model).ok_or_else(|| {
             PyErr::new::<pyo3::exceptions::PyValueError, _>(
                 format!("Unknown radiation model: {}", self.radiation_model),
             )
@@ -786,9 +779,111 @@ impl PyBlastwaveModel {
     }
 }
 
+/// Interpolate per-transient observer-frame magnitude grids onto flattened survey visit times in parallel.
+#[pyfunction]
+fn interpolate_batch_grids<'py>(
+    py: Python<'py>,
+    model_times_batch: PyReadonlyArray2<'py, f64>,
+    model_mags_list: Vec<(String, PyReadonlyArray2<'py, f64>)>,
+    obs_times_flat: PyReadonlyArray1<'py, f64>,
+    obs_counts: PyReadonlyArray1<'py, i64>,
+    redshifts: PyReadonlyArray1<'py, f64>,
+    t_exps: PyReadonlyArray1<'py, f64>,
+    max_phase_days: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let t_view = model_times_batch.as_array();
+    let (n, t_len) = t_view.dim();
+    let times_flat: Cow<'_, [f64]> = model_times_batch
+        .as_slice()
+        .map(Cow::Borrowed)
+        .unwrap_or_else(|_| Cow::Owned(model_times_batch.as_array().iter().copied().collect()));
+    let obs_t: Cow<'_, [f64]> = obs_times_flat
+        .as_slice()
+        .map(Cow::Borrowed)
+        .unwrap_or_else(|_| Cow::Owned(obs_times_flat.as_array().iter().copied().collect()));
+    let zs: Cow<'_, [f64]> = redshifts
+        .as_slice()
+        .map(Cow::Borrowed)
+        .unwrap_or_else(|_| Cow::Owned(redshifts.as_array().iter().copied().collect()));
+    let texps: Cow<'_, [f64]> = t_exps
+        .as_slice()
+        .map(Cow::Borrowed)
+        .unwrap_or_else(|_| Cow::Owned(t_exps.as_array().iter().copied().collect()));
+    let counts_view = obs_counts.as_array();
+    let mut trans_idx = Vec::with_capacity(obs_t.len());
+    for i in 0..n {
+        let c = counts_view[i].max(0) as usize;
+        trans_idx.resize(trans_idx.len() + c, i);
+    }
+    let total_obs = trans_idx.len();
+    let bands: Vec<(String, Cow<'_, [f64]>)> = model_mags_list
+        .iter()
+        .map(|(b, arr)| {
+            let cow = arr
+                .as_slice()
+                .map(Cow::Borrowed)
+                .unwrap_or_else(|_| Cow::Owned(arr.as_array().iter().copied().collect()));
+            (b.clone(), cow)
+        })
+        .collect();
+
+    let interpolated: Vec<(&str, Vec<f64>)> = py.allow_threads(|| {
+        if total_obs == 0 || n == 0 || t_len < 2 {
+            return bands.iter().map(|(b, _)| (b.as_str(), Vec::new())).collect();
+        }
+        let interp_meta: Vec<(usize, usize, f64, bool)> = (0..total_obs)
+            .into_par_iter()
+            .map(|k| {
+                let ti = trans_idx[k];
+                let row_off = ti * t_len;
+                let row_t = &times_flat[row_off..row_off + t_len];
+                let obs_el = obs_t[k] - texps[ti];
+                let t_min = row_t[0];
+                let t_max = row_t[t_len - 1];
+                let t_upper = t_max.min(max_phase_days * (1.0 + zs[ti]));
+                let t_lower = 0.0_f64.max(t_min);
+                let oob = obs_el < t_lower || obs_el > t_upper;
+                let obs_c = if obs_el < t_min { t_min } else if obs_el > t_max { t_max } else { obs_el };
+                let pos = row_t.partition_point(|&g| g < obs_c);
+                let idx = (pos as isize - 1).clamp(0, (t_len as isize) - 2) as usize;
+                let idx1 = (idx + 1).min(t_len - 1);
+                let diff = row_t[idx1] - row_t[idx];
+                let dt = if diff == 0.0 { 1.0 } else { diff };
+                let w = (obs_c - row_t[idx]) / dt;
+                (row_off + idx, row_off + idx1, w, oob)
+            })
+            .collect();
+
+        bands
+            .par_iter()
+            .map(|(b, m_slice)| {
+                let vals = interp_meta
+                    .iter()
+                    .map(|&(i0, i1, w, oob)| {
+                        if oob {
+                            99.0
+                        } else {
+                            let m0 = m_slice[i0];
+                            m0 + w * (m_slice[i1] - m0)
+                        }
+                    })
+                    .collect();
+                (b.as_str(), vals)
+            })
+            .collect()
+    });
+
+    let out = PyDict::new(py);
+    for (b, vals) in interpolated {
+        out.set_item(b, PyArray1::from_vec(py, vals))?;
+    }
+    Ok(out)
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyMetzgerKNModel>()?;
     m.add_class::<PyBlastwaveModel>()?;
     m.add_class::<PyParametricModel>()?;
+    m.add_function(wrap_pyfunction!(interpolate_batch_grids, m)?)?;
     Ok(())
 }
