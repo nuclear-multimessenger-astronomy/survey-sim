@@ -207,23 +207,47 @@ class FiestaSALT3Model:
                                model_param_names, model_param_arrays,
                                obs_times_flat, obs_bands_flat,
                                obs_counts, t_exps):
-        """Fast columnar batch evaluation — avoids per-transient dict overhead.
+        """Columnar batch evaluation of SALT3 Type Ia supernova light curves.
+
+        Called by ``PythonCallbackModel.batch_evaluate_columnar`` and
+        :meth:`batch_predict`. Computes ``log10_x0`` from ``peak_mags``, ``x1``,
+        and ``c`` via the Tripp (1998) relation (``alpha = +0.14``,
+        ``beta = 3.15``), groups transients into ``round(z, 2)`` redshift bins,
+        evaluates padded JAX ``vmap`` chunks of size ``_batch_size``, and
+        linearly interpolates rest-frame phases shifted by ``t0_offset``
+        (default ``17.0`` days). Phases out of model/``max_phase_days`` bounds or
+        affected by the SALT3 UV floor (``>= 70.0`` mag) are masked to ``99.0``.
 
         Parameters
         ----------
-        redshifts : 1D array (N,)
-        d_ls : 1D array (N,) — luminosity distances in Mpc
-        peak_mags : 1D array (N,) — peak absolute magnitudes
-        model_param_names : list of str — parameter names
-        model_param_arrays : list of 1D arrays (N,) — one per param name
-        obs_times_flat : 1D array — all obs times concatenated
-        obs_bands_flat : list of str — all obs bands concatenated
-        obs_counts : 1D int array (N,) — number of obs per transient
-        t_exps : 1D array (N,) — explosion times
+        redshifts : array-like of float, shape (N,)
+            Source redshifts (binned at ``round(z, 2)`` for ``sncosmo``/Fiesta
+            filter transmission).
+        d_ls : array-like of float, shape (N,)
+            Luminosity distances in Mpc.
+        peak_mags : array-like of float, shape (N,)
+            Rest-frame B-band peak absolute magnitudes.
+        model_param_names : sequence of str, length P
+            Optional parameter column names (recognizes ``x1``, ``c``, and
+            ``t0_offset``; ``x1`` and ``c`` default to ``0.0`` and ``t0_offset``
+            defaults to ``17.0`` rest-frame days when omitted).
+        model_param_arrays : sequence of array-like of float, length P
+            One length-``N`` array per entry in ``model_param_names``.
+        obs_times_flat : array-like of float, shape (M,)
+            Concatenated observer-frame MJD observation times (``M = sum(obs_counts)``).
+        obs_bands_flat : sequence of str, length M
+            Observer-frame filter/band names aligned with ``obs_times_flat``.
+        obs_counts : array-like of int, shape (N,)
+            Number of observations belonging to each transient.
+        t_exps : array-like of float, shape (N,)
+            Explosion times in MJD.
 
         Returns
         -------
-        list of (times_list, {band: mags_list}) — one per transient
+        tuple[numpy.ndarray, dict[str, numpy.ndarray | list[float]], numpy.ndarray]
+            ``(obs_times_flat, out_mags, obs_counts)`` where ``out_mags`` maps
+            each short survey band name to a length-``M`` flat magnitude array
+            (with ``99.0`` for out-of-range/UV-floor visits or unmodeled bands).
         """
         import jax
 
@@ -362,7 +386,14 @@ class FiestaSALT3Model:
         return (obs_times_flat, out_mags, obs_counts)
 
     def batch_predict(self, params_list, chunk_size=4096):
-        """Batch evaluate multiple SNe Ia using columnar vectorized JAX evaluation."""
+        """Evaluate a list of parameter dicts by delegating to :meth:`batch_evaluate_arrays`.
+
+        Delegates via :func:`survey_sim.survey_config.columnar_batch_predict` with
+        ``default_peak_mag=-19.3`` (and honoring optional ``t0_offset`` if present)
+        so dict-list and columnar pipeline paths produce identical magnitudes.
+        ``chunk_size`` is accepted for signature compatibility; internal chunking
+        uses ``self._batch_size``.
+        """
         from survey_sim.survey_config import columnar_batch_predict
 
         return columnar_batch_predict(self, params_list, default_peak_mag=-19.3)

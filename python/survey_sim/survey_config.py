@@ -119,7 +119,15 @@ def resolve_band_map(
 
 
 def columnar_batch_predict(adapter, params_list, default_peak_mag: float = -16.0):
-    """Delegate dict-based `batch_predict` calls to `adapter.batch_evaluate_arrays`."""
+    """Delegate dict-list ``batch_predict`` calls to ``adapter.batch_evaluate_arrays``.
+
+    Unpacks per-transient parameter dictionaries into flat columnar arrays,
+    separating reserved context keys (``redshift``, ``luminosity_distance``,
+    ``peak_abs_mag``, ``_obs_times_mjd``, ``_obs_bands``, ``_t_exp``) from model
+    parameters (filling ``0.0`` when a model parameter is absent from a dict in a
+    heterogeneous batch), and splits the returned flat band arrays back into
+    ``(times_list, {band: mags_list})`` tuples aligned with ``params_list``.
+    """
     if not params_list:
         return []
     import numpy as np

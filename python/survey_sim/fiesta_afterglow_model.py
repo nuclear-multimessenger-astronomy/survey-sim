@@ -202,20 +202,57 @@ class FiestaAfterglowModel:
         return (obs_times_mjd.tolist(), result_mags)
 
     def batch_predict(self, params_list, chunk_size=4096):
-        """Batch evaluate using JAX vmap and Rust batch interpolation."""
+        """Evaluate a list of parameter dicts by delegating to :meth:`batch_evaluate_arrays`.
+
+        Delegates via :func:`survey_sim.survey_config.columnar_batch_predict` so
+        the dict-list and columnar pipeline paths share identical vectorized
+        parameter mapping, JAX ``vmap`` evaluation, and Rust interpolation.
+        ``chunk_size`` is retained for signature compatibility; internal JAX
+        chunks scale with filter count as ``max(512, 4096 // n_bands)``.
+        """
         return columnar_batch_predict(self, params_list)
 
     def batch_evaluate_arrays(self, redshifts, d_ls, peak_mags,
                               param_names, param_arrays,
                               obs_times_flat, obs_bands_flat, obs_counts,
                               t_exps):
-        """Fast columnar batch evaluation — avoids per-transient Python dicts.
+        """Columnar batch evaluation of Fiesta GRB afterglow light curves.
 
-        Called by PythonCallbackModel.batch_evaluate_columnar() on the Rust side.
+        Called by ``PythonCallbackModel.batch_evaluate_columnar`` and
+        :meth:`batch_predict`. Maps CSV/simulation parameters vectorized via
+        ``_map_params_vectorized``, runs ``model.vpredict`` in filter-scaled
+        chunks (``max(512, 4096 // max(n_bands, 1))``), and interpolates
+        observer-frame grids onto visit times in parallel via Rust
+        ``interpolate_batch_grids``.
+
+        Parameters
+        ----------
+        redshifts : array-like of float, shape (N,)
+            Source redshifts.
+        d_ls : array-like of float, shape (N,)
+            Luminosity distances in Mpc.
+        peak_mags : array-like of float, shape (N,)
+            Unused placeholder for the columnar interface (afterglows compute
+            physical fluxes directly from burst and microphysical parameters).
+        param_names : sequence of str, length P
+            Names of the input parameter columns passed to ``_map_params_vectorized``.
+        param_arrays : sequence of array-like of float, length P
+            One length-``N`` array per entry in ``param_names``.
+        obs_times_flat : array-like of float, shape (M,)
+            Concatenated observer-frame MJD observation times (``M = sum(obs_counts)``).
+        obs_bands_flat : sequence of str, length M
+            Observer-frame filter/band names aligned with ``obs_times_flat``.
+        obs_counts : array-like of int, shape (N,)
+            Number of observations belonging to each transient.
+        t_exps : array-like of float, shape (N,)
+            Burst/explosion times in MJD.
 
         Returns
         -------
-        (obs_times_flat, {band: flat_mags}, obs_counts)
+        tuple[numpy.ndarray, dict[str, numpy.ndarray | list[float]], numpy.ndarray]
+            ``(obs_times_flat, result_mags, obs_counts)`` where ``result_mags``
+            maps each short survey band name to a length-``M`` flat magnitude
+            array (with ``99.0`` for out-of-range phases or unmodeled bands).
         """
         N = len(redshifts)
         if N == 0:

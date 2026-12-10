@@ -54,7 +54,7 @@ pub struct SimulationResult {
     pub efficiency_grid: EfficiencyGrid,
     /// Per-population efficiency grids keyed by resolved population label.
     pub efficiency_grids: HashMap<String, EfficiencyGrid>,
-    /// All detection results (for detailed analysis).
+    /// Detection results for all evaluated (post-prefilter) transients, always including every detected transient.
     pub detection_results: Vec<(TransientInstance, DetectionResult)>,
     /// Total transients simulated.
     pub n_simulated: usize,

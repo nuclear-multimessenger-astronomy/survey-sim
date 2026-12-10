@@ -231,20 +231,65 @@ class FiestaKNModel:
         return (obs_times_mjd.tolist(), result_mags)
 
     def batch_predict(self, params_list, chunk_size=2048):
-        """Batch evaluate multiple transients using JAX vmap and Rust batch interpolation."""
+        """Evaluate a list of parameter dicts by delegating to :meth:`batch_evaluate_arrays`.
+
+        Delegates via :func:`survey_sim.survey_config.columnar_batch_predict` so
+        the dict-list and columnar pipeline paths share identical JAX evaluation
+        and Rust interpolation semantics. ``chunk_size`` is accepted for
+        backwards-compatible signatures; internal evaluation chunks use ``2048``
+        rows padded to static XLA buckets.
+        """
         return columnar_batch_predict(self, params_list)
 
     def batch_evaluate_arrays(self, redshifts, d_ls, peak_mags,
                               param_names, param_arrays,
                               obs_times_flat, obs_bands_flat, obs_counts,
                               t_exps, min_pad_bucket=64):
-        """Fast columnar batch evaluation — avoids per-transient Python dicts.
+        """Columnar batch evaluation of Bu2026 kilonova light curves.
 
-        Called by PythonCallbackModel.batch_evaluate_columnar() on the Rust side.
+        Called by ``PythonCallbackModel.batch_evaluate_columnar`` and
+        :meth:`batch_predict` to avoid per-transient Python dict overhead. Uses
+        optical frequency slicing for ``z <= 2.0``, static XLA padding buckets
+        ``(64, 256, 512, 2048)`` constrained by ``min_pad_bucket``, fixed-7D
+        neural-network output reuse (``_jit_nn_tile_256`` + ``_jit_conv_only``)
+        when all transients share identical physical parameters and
+        ``max(N, min_pad_bucket) >= 256``, and parallel Rust linear
+        interpolation via ``interpolate_batch_grids``.
+
+        Parameters
+        ----------
+        redshifts : array-like of float, shape (N,)
+            Source redshifts.
+        d_ls : array-like of float, shape (N,)
+            Luminosity distances in Mpc.
+        peak_mags : array-like of float, shape (N,)
+            Unused placeholder for the columnar interface (Bu2026 predicts
+            physical apparent magnitudes directly from ejecta parameters).
+        param_names : sequence of str, length P
+            Names of the model parameter columns (e.g. ``log10_mej_dyn``,
+            ``v_ej_dyn``, ``Ye_dyn``, ``log10_mej_wind``, ``v_ej_wind``,
+            ``Ye_wind``, ``inclination_EM``). Missing model keys default to
+            ``0.0``.
+        param_arrays : sequence of array-like of float, length P
+            One length-``N`` array per entry in ``param_names``.
+        obs_times_flat : array-like of float, shape (M,)
+            Concatenated observer-frame MJD observation times (``M = sum(obs_counts)``).
+        obs_bands_flat : sequence of str, length M
+            Observer-frame filter/band names aligned with ``obs_times_flat``.
+        obs_counts : array-like of int, shape (N,)
+            Number of observations belonging to each transient.
+        t_exps : array-like of float, shape (N,)
+            Explosion/merger times in MJD.
+        min_pad_bucket : int, default 64
+            Minimum static XLA padding bucket size selected from
+            ``(64, 256, 512, 2048)`` for ``N < 2048``.
 
         Returns
         -------
-        (obs_times_flat, {band: flat_mags}, obs_counts)
+        tuple[numpy.ndarray, dict[str, numpy.ndarray | list[float]], numpy.ndarray]
+            ``(obs_times_flat, result_mags, obs_counts)`` where ``result_mags``
+            maps each short survey band name to a length-``M`` flat magnitude
+            array (with ``99.0`` for out-of-range phases or unmodeled bands).
         """
         N = len(redshifts)
         if N == 0:

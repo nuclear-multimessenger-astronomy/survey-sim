@@ -714,6 +714,7 @@ pub fn is_potentially_detectable_with_window(
 ///
 /// Uses the candidate's actual `noise_seed` Gaussian sky-noise prefix (`<= k_post` draws),
 /// a strict physical absolute-magnitude lower bound, and `survey.min_mw_av_factor()`.
+/// Bypasses pruning when stacking is enabled or extinction (`host_extinction_av` / `mw_extinction_av`) is negative.
 pub fn is_detectable_for_noise_seed(
     instance: &TransientInstance,
     obs_indices: &[usize],
@@ -724,7 +725,10 @@ pub fn is_detectable_for_noise_seed(
 ) -> bool {
     use rand::SeedableRng;
 
-    if !criteria.stack_windows_s.is_empty() || instance.host_extinction_av < 0.0 {
+    if !criteria.stack_windows_s.is_empty()
+        || instance.host_extinction_av < 0.0
+        || instance.mw_extinction_av < 0.0
+    {
         return true;
     }
     let need_total = criteria.min_detections;
