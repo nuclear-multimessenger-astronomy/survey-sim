@@ -66,6 +66,7 @@ macro_rules! impl_std_pop_new {
     ($($ty:ty),+ $(,)?) => {
         $(
             impl $ty {
+                /// Construct a population generator over redshift `[0, z_max]` and explosion window `[mjd_min, mjd_max]`.
                 pub fn new(rate: f64, z_max: f64, peak_abs_mag: f64, mjd_min: f64, mjd_max: f64) -> Self {
                     Self {
                         rate,
@@ -231,24 +232,28 @@ fn generate_volumetric_uniform_parallel(
 
 /// Kilonova population generator.
 pub struct KilonovaPopulation {
-    /// Volumetric rate in Gpc^-3 yr^-1.
+    /// Volumetric rate in `Gpc^-3 yr^-1`.
     pub rate: f64,
-    /// Maximum redshift.
+    /// Maximum redshift `z_max`.
     pub z_max: f64,
-    /// Peak absolute magnitude (default: -16.0).
+    /// Peak absolute magnitude (default: `-16.0`).
     pub peak_abs_mag: f64,
-    /// MJD range for explosion times.
+    /// Earliest allowed explosion time (MJD).
     pub mjd_min: f64,
+    /// Latest allowed explosion time (MJD).
     pub mjd_max: f64,
-    /// Cosmology.
+    /// Cosmology used for volume sampling and `d_L(z)`.
     pub cosmology: Cosmology,
-    /// Truncated-Gaussian BNS/sGRB host-galaxy dust prior `A_V` (Fong et al. 2015, 2022; Nugent et al. 2022).
+    /// Mean of the truncated-Gaussian BNS/sGRB host-galaxy dust prior `A_V` (Fong et al. 2015, 2022; Nugent et al. 2022).
     pub host_av_mean: f64,
+    /// Standard deviation of the host-galaxy dust prior `A_V` (mag).
     pub host_av_std: f64,
+    /// Upper clamp of the host-galaxy dust prior `A_V` in mag (`<= 0.0` disables host extinction).
     pub host_av_max: f64,
 }
 
 impl KilonovaPopulation {
+    /// Construct a Metzger-parameterized kilonova population over `[0, z_max]` and `[mjd_min, mjd_max]`.
     pub fn new(rate: f64, z_max: f64, peak_abs_mag: f64, mjd_min: f64, mjd_max: f64) -> Self {
         Self {
             rate,
@@ -263,6 +268,7 @@ impl KilonovaPopulation {
         }
     }
 
+    /// Configure a truncated-Gaussian `[0, max_av]` host-galaxy `A_V` extinction prior (mag).
     pub fn with_host_extinction(mut self, mean_av: f64, std_av: f64, max_av: f64) -> Self {
         self.host_av_mean = mean_av;
         self.host_av_std = std_av;
@@ -310,20 +316,32 @@ impl PopulationGenerator for KilonovaPopulation {
 /// Only redshift, sky position, explosion time, and extinction are randomized.
 /// The Metzger model computes per-band magnitudes via blackbody emission.
 pub struct FixedMetzgerKilonovaPopulation {
+    /// Volumetric rate in `Gpc^-3 yr^-1`.
     pub rate: f64,
+    /// Maximum redshift `z_max`.
     pub z_max: f64,
+    /// Earliest allowed explosion time (MJD).
     pub mjd_min: f64,
+    /// Latest allowed explosion time (MJD).
     pub mjd_max: f64,
+    /// Cosmology used for volume sampling and `d_L(z)`.
     pub cosmology: Cosmology,
+    /// Fixed kilonova ejecta mass in solar masses.
     pub mej: f64,
+    /// Fixed kilonova ejecta velocity as a fraction of `c`.
     pub vej: f64,
+    /// Fixed gray ejecta opacity in `cm^2 / g`.
     pub kappa: f64,
+    /// Mean host-galaxy `A_V` extinction (mag).
     pub host_av_mean: f64,
+    /// Standard deviation of host-galaxy `A_V` (mag).
     pub host_av_std: f64,
+    /// Upper clamp of host-galaxy `A_V` in mag (`<= 0.0` disables host extinction).
     pub host_av_max: f64,
 }
 
 impl FixedMetzgerKilonovaPopulation {
+    /// Construct a fixed-parameter 1-zone Metzger kilonova population.
     pub fn new(
         rate: f64, z_max: f64, mjd_min: f64, mjd_max: f64,
         mej: f64, vej: f64, kappa: f64,
@@ -338,6 +356,7 @@ impl FixedMetzgerKilonovaPopulation {
         }
     }
 
+    /// Configure a truncated-Gaussian `[0, max_av]` host-galaxy `A_V` extinction prior (mag).
     pub fn with_host_extinction(mut self, mean_av: f64, std_av: f64, max_av: f64) -> Self {
         self.host_av_mean = mean_av;
         self.host_av_std = std_av;
@@ -385,22 +404,26 @@ impl PopulationGenerator for FixedMetzgerKilonovaPopulation {
 
 /// Bu2026 two-component kilonova population generator (for fiesta surrogate).
 pub struct Bu2026KilonovaPopulation {
-    /// Volumetric rate in Gpc^-3 yr^-1.
+    /// Volumetric rate in `Gpc^-3 yr^-1`.
     pub rate: f64,
-    /// Maximum redshift.
+    /// Maximum redshift `z_max`.
     pub z_max: f64,
-    /// MJD range for explosion times.
+    /// Earliest allowed explosion time (MJD).
     pub mjd_min: f64,
+    /// Latest allowed explosion time (MJD).
     pub mjd_max: f64,
-    /// Cosmology.
+    /// Cosmology used for volume sampling and `d_L(z)`.
     pub cosmology: Cosmology,
-    /// Truncated-Gaussian BNS/sGRB host-galaxy dust prior `A_V` (Fong et al. 2015, 2022; Nugent et al. 2022).
+    /// Mean host-galaxy `A_V` extinction (mag).
     pub host_av_mean: f64,
+    /// Standard deviation of host-galaxy `A_V` (mag).
     pub host_av_std: f64,
+    /// Upper clamp of host-galaxy `A_V` in mag (`<= 0.0` disables host extinction).
     pub host_av_max: f64,
 }
 
 impl Bu2026KilonovaPopulation {
+    /// Construct a Bu2026 two-component kilonova population sampling across the surrogate parameter bounds.
     pub fn new(rate: f64, z_max: f64, mjd_min: f64, mjd_max: f64) -> Self {
         Self {
             rate,
@@ -414,6 +437,7 @@ impl Bu2026KilonovaPopulation {
         }
     }
 
+    /// Configure a truncated-Gaussian `[0, max_av]` host-galaxy `A_V` extinction prior (mag).
     pub fn with_host_extinction(mut self, mean_av: f64, std_av: f64, max_av: f64) -> Self {
         self.host_av_mean = mean_av;
         self.host_av_std = std_av;
@@ -471,26 +495,42 @@ impl PopulationGenerator for Bu2026KilonovaPopulation {
 /// If `vary_inclination` is true, inclination is drawn as uniform in cos(iota)
 /// instead of using the fixed value.
 pub struct FixedBu2026KilonovaPopulation {
+    /// Volumetric rate in `Gpc^-3 yr^-1`.
     pub rate: f64,
+    /// Maximum redshift `z_max`.
     pub z_max: f64,
+    /// Earliest allowed explosion time (MJD).
     pub mjd_min: f64,
+    /// Latest allowed explosion time (MJD).
     pub mjd_max: f64,
+    /// Cosmology used for volume sampling and `d_L(z)`.
     pub cosmology: Cosmology,
-    // Fixed Bu2026 parameters.
+    /// `log10` dynamical ejecta mass in solar masses.
     pub log10_mej_dyn: f64,
+    /// Dynamical ejecta velocity as a fraction of `c`.
     pub v_ej_dyn: f64,
+    /// Dynamical ejecta electron fraction `Y_e`.
     pub ye_dyn: f64,
+    /// `log10` post-merger disk-wind ejecta mass in solar masses.
     pub log10_mej_wind: f64,
+    /// Disk-wind ejecta velocity as a fraction of `c`.
     pub v_ej_wind: f64,
+    /// Disk-wind ejecta electron fraction `Y_e`.
     pub ye_wind: f64,
+    /// Viewing inclination angle in radians (`0` = face-on/polar, `π/2` = edge-on/equatorial).
     pub inclination_em: f64,
+    /// If true, sample inclination isotropically (`cos ι ~ U(0, 1)`) instead of using `inclination_em`.
     pub vary_inclination: bool,
+    /// Mean host-galaxy `A_V` extinction (mag).
     pub host_av_mean: f64,
+    /// Standard deviation of host-galaxy `A_V` (mag).
     pub host_av_std: f64,
+    /// Upper clamp of host-galaxy `A_V` in mag (`<= 0.0` disables host extinction).
     pub host_av_max: f64,
 }
 
 impl FixedBu2026KilonovaPopulation {
+    /// Construct a fixed-ejecta Bu2026 two-component kilonova population.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         rate: f64, z_max: f64, mjd_min: f64, mjd_max: f64,
@@ -511,6 +551,7 @@ impl FixedBu2026KilonovaPopulation {
         }
     }
 
+    /// Configure a truncated-Gaussian `[0, max_av]` host-galaxy `A_V` extinction prior (mag).
     pub fn with_host_extinction(mut self, mean_av: f64, std_av: f64, max_av: f64) -> Self {
         self.host_av_mean = mean_av;
         self.host_av_std = std_av;
@@ -570,11 +611,17 @@ impl PopulationGenerator for FixedBu2026KilonovaPopulation {
 
 /// Type Ia Supernova population generator.
 pub struct SupernovaIaPopulation {
+    /// Volumetric rate in `Gpc^-3 yr^-1`.
     pub rate: f64,
+    /// Maximum redshift `z_max`.
     pub z_max: f64,
+    /// Mean rest-frame B-band peak absolute magnitude (AB).
     pub peak_abs_mag: f64,
+    /// Earliest allowed explosion time (MJD).
     pub mjd_min: f64,
+    /// Latest allowed explosion time (MJD).
     pub mjd_max: f64,
+    /// Cosmology used for volume sampling and `d_L(z)`.
     pub cosmology: Cosmology,
 }
 
@@ -625,11 +672,17 @@ impl PopulationGenerator for SupernovaIaPopulation {
 
 /// Type II Supernova population generator.
 pub struct SupernovaIIPopulation {
+    /// Volumetric rate in `Gpc^-3 yr^-1`.
     pub rate: f64,
+    /// Maximum redshift `z_max`.
     pub z_max: f64,
+    /// Mean peak absolute magnitude (AB).
     pub peak_abs_mag: f64,
+    /// Earliest allowed explosion time (MJD).
     pub mjd_min: f64,
+    /// Latest allowed explosion time (MJD).
     pub mjd_max: f64,
+    /// Cosmology used for volume sampling and `d_L(z)`.
     pub cosmology: Cosmology,
 }
 
@@ -673,11 +726,17 @@ impl PopulationGenerator for SupernovaIIPopulation {
 
 /// Type Ibc Supernova population generator.
 pub struct SupernovaIbcPopulation {
+    /// Volumetric rate in `Gpc^-3 yr^-1`.
     pub rate: f64,
+    /// Maximum redshift `z_max`.
     pub z_max: f64,
+    /// Mean peak absolute magnitude (AB).
     pub peak_abs_mag: f64,
+    /// Earliest allowed explosion time (MJD).
     pub mjd_min: f64,
+    /// Latest allowed explosion time (MJD).
     pub mjd_max: f64,
+    /// Cosmology used for volume sampling and `d_L(z)`.
     pub cosmology: Cosmology,
 }
 
@@ -734,8 +793,9 @@ pub struct SupernovaIIbPopulation {
     pub z_max: f64,
     /// Peak absolute magnitude of early shock cooling emission (default: -16.5).
     pub peak_abs_mag: f64,
-    /// MJD range for explosion times.
+    /// Earliest allowed explosion time (MJD).
     pub mjd_min: f64,
+    /// Latest allowed explosion time (MJD).
     pub mjd_max: f64,
     /// Cosmology.
     pub cosmology: Cosmology,
@@ -791,27 +851,39 @@ impl PopulationGenerator for SupernovaIIbPopulation {
 /// population parameters for any survey — only the survey depth determines
 /// which TDEs are detected.
 pub struct TdePopulation {
+    /// Baseline volumetric rate in `Gpc^-3 yr^-1` (integrated automatically when `use_luminosity_function` is true).
     pub rate: f64,
+    /// Maximum redshift `z_max`.
     pub z_max: f64,
+    /// Mean peak absolute magnitude when `use_luminosity_function` is false (AB).
     pub peak_abs_mag: f64,
+    /// If true, sample rest-frame g-band luminosity from the Yao+2023 broken power-law LF.
     pub use_luminosity_function: bool,
-    /// Yao+2023 broken power-law LF: ϕ(Lg) = N0 / [(Lg/Lbk)^γ1 + (Lg/Lbk)^γ2]
+    /// Yao+2023 broken power-law LF: ϕ(Lg) = N0 / `[(Lg/Lbk)^γ1 + (Lg/Lbk)^γ2]`.
     pub lf_log_lbk: f64,
+    /// Faint-end power-law slope `γ1` of the Yao+2023 TDE luminosity function.
     pub lf_gamma1: f64,
+    /// Bright-end power-law slope `γ2` of the Yao+2023 TDE luminosity function.
     pub lf_gamma2: f64,
-    pub lf_n0: f64,       // Mpc^-3 yr^-1 dex^-1
-    pub lf_mag_min: f64,  // brightest (most negative M_g)
-    pub lf_mag_max: f64,  // faintest (least negative M_g)
-    /// Whether to apply Karmen+2026 rate evolution factors: F(z) × N_BH(z) × O(z).
+    /// Break normalization `N0` in `Mpc^-3 yr^-1 dex^-1`.
+    pub lf_n0: f64,
+    /// Brightest sampled absolute g-band magnitude `M_g` bound.
+    pub lf_mag_min: f64,
+    /// Faintest sampled absolute g-band magnitude `M_g` bound.
+    pub lf_mag_max: f64,
+    /// Whether to apply Karmen+2026 rate evolution factors: `F(z) × N_BH(z) × O(z)`.
     pub use_rate_evolution: bool,
     /// BHMF model for rate evolution (Illustris or Shankar).
     pub bhmf_model: crate::efficiency::tde::BhmfModel,
-    /// Merger enhancement E factor (median of U[10,100] = 30).
+    /// Merger enhancement E factor (median of `U[10, 100]` = 30).
     pub evolution_e_factor: f64,
-    /// Density evolution slope α (median of U[1,2] = 1.5).
+    /// Density evolution slope α (median of `U[1, 2]` = 1.5).
     pub evolution_density_alpha: f64,
+    /// Earliest allowed disruption epoch (MJD).
     pub mjd_min: f64,
+    /// Latest allowed disruption epoch (MJD).
     pub mjd_max: f64,
+    /// Cosmology used for volume sampling and `d_L(z)`.
     pub cosmology: Cosmology,
 }
 
@@ -1062,8 +1134,9 @@ pub struct FbotPopulation {
     pub z_max: f64,
     /// Peak absolute magnitude (mean of Gaussian draw).
     pub peak_abs_mag: f64,
-    /// MJD range for explosion times.
+    /// Earliest allowed explosion time (MJD).
     pub mjd_min: f64,
+    /// Latest allowed explosion time (MJD).
     pub mjd_max: f64,
     /// Cosmology.
     pub cosmology: Cosmology,
@@ -1104,11 +1177,17 @@ impl PopulationGenerator for FbotPopulation {
 
 /// GRB Afterglow population generator.
 pub struct AfterglowPopulation {
+    /// Volumetric rate in `Gpc^-3 yr^-1`.
     pub rate: f64,
+    /// Maximum redshift `z_max`.
     pub z_max: f64,
+    /// Mean peak absolute magnitude (AB).
     pub peak_abs_mag: f64,
+    /// Earliest allowed burst epoch (MJD).
     pub mjd_min: f64,
+    /// Latest allowed burst epoch (MJD).
     pub mjd_max: f64,
+    /// Cosmology used for volume sampling and `d_L(z)`.
     pub cosmology: Cosmology,
 }
 
@@ -1164,8 +1243,9 @@ pub struct ShockedCocoonPopulation {
     pub z_max: f64,
     /// Peak absolute magnitude (default: -16.0).
     pub peak_abs_mag: f64,
-    /// MJD range for explosion times.
+    /// Earliest allowed explosion time (MJD).
     pub mjd_min: f64,
+    /// Latest allowed explosion time (MJD).
     pub mjd_max: f64,
     /// Cosmology.
     pub cosmology: Cosmology,
@@ -1231,8 +1311,9 @@ pub struct SupernovaIaxPopulation {
     pub z_max: f64,
     /// Peak absolute magnitude (default: -15.0).
     pub peak_abs_mag: f64,
-    /// MJD range for explosion times.
+    /// Earliest allowed explosion time (MJD).
     pub mjd_min: f64,
+    /// Latest allowed explosion time (MJD).
     pub mjd_max: f64,
     /// Cosmology.
     pub cosmology: Cosmology,
@@ -1289,8 +1370,9 @@ pub struct CsmInteractionPopulation {
     pub z_max: f64,
     /// Peak absolute magnitude (default: -17.5).
     pub peak_abs_mag: f64,
-    /// MJD range for explosion times.
+    /// Earliest allowed explosion time (MJD).
     pub mjd_min: f64,
+    /// Latest allowed explosion time (MJD).
     pub mjd_max: f64,
     /// Cosmology.
     pub cosmology: Cosmology,
@@ -1300,6 +1382,7 @@ pub struct CsmInteractionPopulation {
 }
 
 impl CsmInteractionPopulation {
+    /// Construct a CSM-interaction supernova population over `[0, z_max]` and `[mjd_min, mjd_max]`.
     pub fn new(rate: f64, z_max: f64, peak_abs_mag: f64, mjd_min: f64, mjd_max: f64) -> Self {
         Self {
             rate,

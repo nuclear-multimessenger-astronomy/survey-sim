@@ -724,6 +724,7 @@ pub struct ParametricModel {
 }
 
 impl ParametricModel {
+    /// Create a default `ParametricModel` selecting the template automatically per `TransientType`.
     pub fn new() -> Self {
         Self {
             model_override: None,
@@ -733,21 +734,25 @@ impl ParametricModel {
         }
     }
 
+    /// Override the automatic `TransientType` template selection with an explicit `SviModelName`.
     pub fn with_model(mut self, model: SviModelName) -> Self {
         self.model_override = Some(model);
         self
     }
 
+    /// Add a constant rest/observer AB magnitude color offset (mag) for a specific band.
     pub fn with_color_offset(mut self, band: &str, offset: f64) -> Self {
         self.color_offsets.insert(band.to_string(), offset);
         self
     }
 
+    /// Override the default rest-frame active phase cutoff in days before returning `99.0` mag.
     pub fn with_max_phase(mut self, max_phase_days: f64) -> Self {
         self.max_phase_days = Some(max_phase_days);
         self
     }
 
+    /// Default active rest-frame phase window (days) for each parametric light-curve shape.
     pub fn default_max_phase_for_model(model: SviModelName) -> f64 {
         match model {
             SviModelName::MetzgerKN => 25.0,
@@ -758,15 +763,18 @@ impl ParametricModel {
         }
     }
 
+    /// Default active rest-frame phase window (days) for the template mapped to `transient_type`.
     pub fn default_max_phase_for_type(transient_type: TransientType) -> f64 {
         Self::default_max_phase_for_model(default_model_for_type(transient_type))
     }
 
+    /// Return the configured `max_phase_days` or fall back to [`Self::default_max_phase_for_model`].
     pub fn resolved_max_phase(&self, model: SviModelName) -> f64 {
         self.max_phase_days
             .unwrap_or_else(|| Self::default_max_phase_for_model(model))
     }
 
+    /// Resolve the active rest-frame phase window (days) for `transient_type`.
     pub fn resolved_max_phase_for_type(&self, transient_type: TransientType) -> f64 {
         let model = self
             .model_override

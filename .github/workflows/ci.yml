@@ -34,6 +34,12 @@ jobs:
           cargo test -p survey-sim --lib
           cargo test -p survey-sim --test test_population_regression
 
+      # `#![warn(missing_docs)]` in src/lib.rs becomes a hard error under `-D warnings`.
+      - name: Check Rust docs and missing_docs without warnings
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc -p survey-sim --no-deps
+
   python-build:
     name: Python Build
     runs-on: ubuntu-latest
@@ -76,3 +82,8 @@ jobs:
         run: |
           source .venv/bin/activate
           python -c "from survey_sim import SurveyStore, KilonovaPopulation, GrbPopulation, BlastwaveModel, MetzgerKNModel, DetectionCriteria, SimulationPipeline, SimulationResult, RateSummary; print('All imports OK')"
+
+      - name: Verify Python docstrings and type stubs
+        run: |
+          source .venv/bin/activate
+          python python/tests/test_documentation_coverage.py

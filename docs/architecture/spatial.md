@@ -1,14 +1,13 @@
 # Spatial Indexing
 
-survey-sim uses HEALPix (Hierarchical Equal Area isoLatitude Pixelization) to spatially index all survey observations for fast sky-position queries.
+`survey-sim` uses [HEALPix](https://healpix.sourceforge.io/) (Hierarchical Equal Area isoLatitude Pixelization; [Gorski et al. 2005, ApJ 622, 759](https://ui.adsabs.harvard.edu/abs/2005ApJ...622..759G/abstract)) to partition the celestial sphere into \(12 \times \mathrm{NSIDE}^2\) equal-area cells for fast sky-position queries.
 
-## HEALPix Index
+## HEALPix & Exact Focal-Plane Footprints
 
-The `SpatialIndex` maps each observation to its HEALPix pixel at a configurable NSIDE resolution (default 64, corresponding to ~0.9 deg pixel scale). Queries return all observations in the same pixel and its neighbors.
+The `SpatialIndex` maps each observation to its HEALPix pixel at a configurable NSIDE resolution (default 64, corresponding to ~0.9 deg pixel scale). Because a square HEALPix cell is only a fast spatial pre-index, `SurveyStore.query()` refines candidates against the instrument's true focal-plane geometry:
 
-### Cone Search
-
-For instruments with a well-defined field of view (e.g., Rubin at 1.75 deg radius, ZTF at 3.5 deg), the `query_cone()` method uses the `cdshealpix` Multi-Order Coverage (MOC) algorithm to find all pixels overlapping the FoV circle. This is exact and handles edge cases at the poles.
+- **Circular FoV** (e.g. Rubin LSST at \(1.75^\circ\) radius / \(9.62\;\mathrm{deg}^2\), Argus): uses `cdshealpix`'s [IVOA Multi-Order Coverage (MOC)](https://www.ivoa.net/documents/MOC/) cone search to return all pixels intersecting the FoV circle without coordinate singularities at the poles or \(\mathrm{RA}=0/360^\circ\).
+- **ZTF 64-Quadrant Camera Geometry**: projects sky positions into the gnomonic tangent plane of the 16-CCD / 64-readout-channel camera (\(\sim 47\;\mathrm{deg}^2\) active silicon; [Bellm et al. 2019](https://ui.adsabs.harvard.edu/abs/2019PASP..131a8002B/abstract); [Masci et al. 2019](https://ui.adsabs.harvard.edu/abs/2019PASP..131a8003M/abstract)), masking inter-CCD chip gaps and per-quadrant `diffmaglim`. For [BOOM](https://github.com/boom-astro/boom) HDF5 catalogs, unalerted active quadrants are imputed via hardware-liveness tracking (`impute_unalerted_quadrants=True`).
 
 ### Query Flow
 

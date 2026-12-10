@@ -152,8 +152,8 @@ from survey_sim.fiesta_csm_model import FiestaCsmModel
 model = FiestaCsmModel(filters=["g", "r", "i"])
 ```
 
-!!! warning "Performance"
-    Python callback models run sequentially because they require the GIL. For large simulations (>1000 transients), prefer Rust-native models.
+!!! note "Performance & JAX/XLA Batching"
+    Custom Python callbacks that only implement `.predict()` execute sequentially because CPython's [Global Interpreter Lock (GIL)](https://docs.python.org/3/glossary.html#term-global-interpreter-lock) allows only one Python thread at a time. The built-in `FiestaKNModel`, `FiestaAfterglowModel`, and `FiestaSALT3Model` adapters instead expose `batch_evaluate_arrays()`, passing contiguous NumPy columns into [JAX](https://docs.jax.dev/en/latest/) `jax.vmap`. Because [XLA](https://openxla.org/xla) compiles a separate kernel for every distinct array shape, `FiestaKNModel` pads batches to fixed power/tier buckets (`64, 256, 512, 2048`), evaluates spectral slices for `z <= 2.0`, and runs linear visit-time interpolation in GIL-free parallel Rust (`interpolate_batch_grids`). For maximum CPU throughput without JAX, prefer the native Rust models (`MetzgerKNModel`, `ParametricModel`, `BlastwaveModel`).
 
 ## Extinction
 

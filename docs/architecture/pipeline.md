@@ -22,25 +22,30 @@ For each transient instance, find all survey observations that overlap in both s
 
 This phase runs fully parallel via Rayon. Transients with zero matching observations are immediately discarded.
 
-### Phase 2: Lightcurve Evaluation
+### Phase 2: Pre-Filtering & Lightcurve Evaluation
 
-For each transient with matching observations, evaluate the lightcurve model at the observed times and bands to produce apparent magnitudes:
+Matched transients first pass two **zero-false-negative pre-filters** before evaluating the full light curve:
 
-- **Rust-native models** (`MetzgerKNModel`, `BlastwaveModel`): run in parallel via Rayon
-- **Python callback models** (fiestaEM, custom `.predict()`): run sequentially due to the Python GIL
+- **Filter 1 (Deterministic ceiling)**: prunes candidates that lack enough post-explosion visits or cannot reach threshold even at the transient's brightest possible absolute magnitude, deepest overlapping pointing, and zero noise.
+- **Filter 2 (Exact-seed noise bound)**: for unstacked runs (`include_undetected=False`), draws the candidate's exact deterministic per-source sky-noise sequence to obtain an exact upper-order-statistic boost without affecting any surviving source's RNG stream.
 
-The model returns a `LightcurveEvaluation` containing apparent magnitudes per band at each observation time.
+For surviving candidates, apparent magnitudes are evaluated at the observed times and bands:
 
-### Phase 3: Detection Evaluation
+- **Rust-native models** (`MetzgerKNModel`, `BlastwaveModel`, `ParametricModel`): run in parallel across CPU cores via [Rayon](https://docs.rs/rayon/latest/rayon/) with CPython's [Global Interpreter Lock (GIL)](https://docs.python.org/3/glossary.html#term-global-interpreter-lock) released (the GIL is CPython's mutex that ordinarily allows only one thread to execute Python bytecode at a time).
+- **Columnar batched Python/JAX models** (`FiestaKNModel`, `FiestaAfterglowModel`, `FiestaSALT3Model`): avoid per-object Python dicts by passing contiguous NumPy arrays across PyO3 into [JAX](https://docs.jax.dev/en/latest/) `vmap` + XLA static shape buckets, followed by multi-threaded GIL-free Rust grid interpolation (`interpolate_batch_grids`).
+- **Custom scalar `.predict()` Python callbacks**: run sequentially while holding the Python GIL.
 
-Apply detection criteria to each transient's lightcurve+observation pairs:
+The model returns a `LightcurveEvaluation` containing apparent AB magnitudes per band at each observation time.
 
-- Compare apparent magnitude to observation limiting magnitude (SNR check)
-- Count detections across bands
-- Evaluate rise/fade rate constraints (fast-transient criteria)
-- Check minimum band and timespan requirements
+### Phase 3: Detection Evaluation & `run_multi()`
 
-This phase runs fully parallel via Rayon.
+Apply detection criteria independently to each transient using linear flux density sky noise (\(\sigma_F = F_{5\sigma} / 5\) from the [Oke & Gunn 1983](https://ui.adsabs.harvard.edu/abs/1983ApJ...266..713O/abstract) \(23.9\;\mathrm{mag}\) \(\mu\mathrm{Jy}\) zero point) and per-transient deterministic PRNG seeds:
+
+- Compare linear-flux SNR against primary/secondary thresholds (and optional flux co-add `stack_windows_s`)
+- Count detections and distinct bands within `max_timespan_days` or sliding `rolling_window_days`
+- Evaluate rise/fade rate constraints and pre/post-peak phase cuts
+
+When sweeping up to 128 detection criteria on the same survey and populations, `SimulationPipeline.run_multi()` shares Phases 0–2 across regimes for bit-identical outputs in a single pass. This phase runs fully parallel via Rayon.
 
 ## Population Generation
 
@@ -55,19 +60,20 @@ Before the pipeline runs, each `PopulationGenerator` draws \(N\) transient insta
 
 ## Rate Recovery
 
-After the pipeline completes, detection efficiency is computed as:
+For analytical volumetric populations (all populations with an exact sampling probability \(p(z)\)), `survey-sim` computes sensitive spacetime volume \(\langle VT \rangle\) via the **unbinned Horvitz-Thompson Monte Carlo estimator** ([Horvitz & Thompson 1952](https://doi.org/10.1080/01621459.1952.10483446); [Tiwari 2018, CQG 35, 145009](https://ui.adsabs.harvard.edu/abs/2018CQGra..35n5009T/abstract)), eliminating redshift-bin discretization bias:
 
 \[
-\epsilon(z) = \frac{N_\mathrm{det}(z)}{N_\mathrm{sim}(z)}
+\langle VT \rangle = \frac{T_\mathrm{inj}}{N_\mathrm{sim}} \sum_{i \in \mathrm{det}} V(z_\mathrm{max}) \, \frac{R(z_i)}{R(0)} \, \frac{1}{1 + z_i},
+\qquad \dot{N}_\mathrm{det} = \mathcal{R} \cdot \frac{\langle VT \rangle}{T_\mathrm{survey}}
 \]
 
-The all-sky detection rate is then:
+For empirical catalog-sampled populations without an analytical \(p(z)\), `survey-sim` falls back to integrating the binned 1D redshift efficiency \(\epsilon(z) = N_\mathrm{det}(z)/N_\mathrm{sim}(z)\):
 
 \[
-\dot{N}_\mathrm{det} = \mathcal{R} \cdot \frac{\Omega_\mathrm{survey}}{4\pi} \cdot \int_0^{z_\mathrm{max}} \epsilon(z) \cdot \frac{dV}{dz} \cdot \frac{1}{1+z} \, dz
+\dot{N}_\mathrm{det} = \mathcal{R} \cdot \int_0^{z_\mathrm{max}} \epsilon(z) \cdot 4\pi \frac{dV}{dz} \cdot \frac{R(z)}{R(0)} \cdot \frac{1}{1+z} \, dz
 \]
 
-where \(\mathcal{R}\) is the volumetric rate (Gpc\(^{-3}\) yr\(^{-1}\)), \(\Omega_\mathrm{survey}\) is the survey solid angle, and the \(1/(1+z)\) factor accounts for cosmological time dilation.
+where \(\mathcal{R}\) is the volumetric rate (Gpc\(^{-3}\) yr\(^{-1}\)) and the \(1/(1+z)\) factor accounts for cosmological time dilation. Non-detection rate limits use exact one-sided Garwood Poisson bounds ([Garwood 1936](https://doi.org/10.2307/2333958); [Gehrels 1986](https://ui.adsabs.harvard.edu/abs/1986ApJ...303..336G/abstract)).
 
 ## Multi-Population Simulations & Imposter Analysis
 

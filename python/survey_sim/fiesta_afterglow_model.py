@@ -45,6 +45,7 @@ class FiestaAfterglowModel:
 
     def __init__(self, name="blastwave_gaussian_CVAE", survey=None, filters=None, band_map=None,
                  eta=ETA_GAMMA, default_duration=4.0, max_phase_days=100.0):
+        """Load the fiesta afterglow surrogate and warm up scalar and batched JAX ``vmap`` predictors."""
         self.band_map = resolve_band_map(
             survey=survey, band_map=band_map, filters=filters, default_survey="ztf"
         )

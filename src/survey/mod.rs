@@ -1,7 +1,14 @@
+//! Spatially-indexed survey observation storage, footprint queries, and pointing loaders.
+
+/// Argus Array parquet pointing loader and co-add exposure stacker.
 pub mod argus;
+/// LVK O4/O5 observing-scenario HDF5 gravitational-wave event catalog loader.
 pub mod observing_scenario;
+/// Vera C. Rubin Observatory LSST OpSim SQLite database loader.
 pub mod rubin;
+/// Target-of-Opportunity (ToO) tiling schedules for optical and UV facilities.
 pub mod too;
+/// Zwicky Transient Facility CSV, IRSA HDF5, and BOOM 64-quadrant survey loaders.
 pub mod ztf;
 
 use crate::instrument::InstrumentConfig;
@@ -19,22 +26,30 @@ pub enum FocalPlaneFootprint {
     Ztf64Quadrants,
 }
 
+/// Errors returned when loading or parsing survey pointing databases.
 #[derive(Error, Debug)]
 pub enum SurveyError {
+    /// SQLite query error (e.g. Rubin OpSim database).
     #[error("Database error: {0}")]
     Database(#[from] rusqlite::Error),
+    /// Filesystem I/O error.
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
+    /// CSV parsing error.
     #[error("CSV error: {0}")]
     Csv(#[from] csv::Error),
+    /// HDF5 dataset/attribute read error.
     #[error("HDF5 error: {0}")]
     Hdf5(#[from] hdf5::Error),
+    /// Apache Parquet schema or read error.
     #[error("Parquet error: {0}")]
     Parquet(String),
+    /// Malformed header, missing column, or inconsistent array length.
     #[error("Invalid data: {0}")]
     InvalidData(String),
 }
 
+/// Convenience `Result` alias for survey loading operations.
 pub type Result<T> = std::result::Result<T, SurveyError>;
 
 /// A single observation from a survey schedule.
@@ -64,8 +79,11 @@ pub struct SurveyObservation {
 
 /// Trait for loading survey observations from various formats.
 pub trait SurveyLoader: Send + Sync {
+    /// Load and normalize all survey pointings from the underlying data source.
     fn load(&self) -> Result<Vec<SurveyObservation>>;
+    /// Distinct photometric bands expected from this survey loader.
     fn bands(&self) -> Vec<Band>;
+    /// Human-readable name of the survey loader (e.g. `"Rubin LSST"`, `"ZTF-Boom"`).
     fn name(&self) -> &str;
     /// Return the instrument configuration for this survey, if known.
     fn instrument(&self) -> Option<InstrumentConfig> {
@@ -77,8 +95,9 @@ pub trait SurveyLoader: Send + Sync {
 pub struct SurveyStore {
     observations: Vec<SurveyObservation>,
     spatial_index: SpatialIndex,
-    /// MJD range of the survey.
+    /// Earliest observation epoch in the survey (MJD).
     pub mjd_min: f64,
+    /// Latest observation epoch in the survey (MJD).
     pub mjd_max: f64,
     /// Duration of the survey in years.
     pub duration_years: f64,

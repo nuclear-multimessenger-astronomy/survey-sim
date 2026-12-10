@@ -14,7 +14,10 @@ Foundational types used throughout the crate.
 ```rust
 pub struct SkyCoord { pub ra: f64, pub dec: f64 }
 pub struct Band(pub String);
-pub enum TransientType { Kilonova, SupernovaIa, SupernovaII, SupernovaIbc, Tde, Afterglow, Custom }
+pub enum TransientType {
+    Kilonova, SupernovaIa, SupernovaII, SupernovaIbc, SupernovaIIb,
+    SupernovaIax, CsmInteraction, ShockedCocoon, Tde, Fbot, Afterglow, Custom,
+}
 pub struct Cosmology { pub h: f64, pub omega_m: f64, pub omega_lambda: f64 }
 pub struct TransientInstance {
     pub coord: SkyCoord,

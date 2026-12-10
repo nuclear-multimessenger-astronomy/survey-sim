@@ -23,7 +23,22 @@ FIESTA_FILTERS = list(_BAND_TO_FIESTA.values())
 
 
 class FiestaCsmModel(FiestaAnalyticalAdapter):
-    """Dense CSM interaction light-curve model adapter wrapping fiestaEM ``CSMInteractionModel``."""
+    """Dense circumstellar interaction (CSM) light-curve adapter wrapping fiestaEM ``CSMInteractionModel``.
+
+    Models shock kinetic conversion in dense wind/shell CSM
+    (`Chatzopoulos et al. 2012 <https://ui.adsabs.harvard.edu/abs/2012ApJ...746..121C/abstract>`_).
+
+    Parameters
+    ----------
+    survey : str, optional
+        Survey preset (``"ztf"`` or ``"lsst"``/``"rubin"``; defaults to ``"ztf"``).
+    filters : list[str] or None, optional
+        Explicit fiesta filter list (e.g. ``["ztfg", "ztfr"]``).
+    band_map : dict[str, str] or None, optional
+        Custom ``{band: fiesta_filter}`` mapping.
+    max_phase_days : float or None, optional
+        Maximum rest-frame phase (days) before returning ``99.0`` mag.
+    """
 
     _model_cls = CSMInteractionModel
     _import_error = _FIESTA_IMPORT_ERROR

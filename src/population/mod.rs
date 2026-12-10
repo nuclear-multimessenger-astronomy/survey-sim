@@ -1,5 +1,10 @@
+//! Synthetic transient population generators and cosmological redshift/parameter samplers.
+
+/// Cosmological volume-weighted redshift, isotropic sky, and host/luminosity samplers.
 pub mod distributions;
+/// Built-in physical and phenomenological transient population generators.
 pub mod generator;
+/// CSV-catalog-backed on-axis and off-axis GRB afterglow population generators.
 pub mod grb;
 
 use crate::types::{Cosmology, TransientInstance, TransientType};
@@ -45,13 +50,16 @@ pub trait PopulationGenerator: Send + Sync {
     }
 }
 
-/// A named population with its generator.
+/// A named population pairing an explicit label with its generator.
 pub struct TransientPopulation {
+    /// Explicit population label used to match light-curve models in multi-population pipelines.
     pub name: String,
+    /// Underlying population generator instance.
     pub generator: Box<dyn PopulationGenerator>,
 }
 
 impl TransientPopulation {
+    /// Wrap a `PopulationGenerator` with an explicit pipeline label `name`.
     pub fn new(name: &str, generator: Box<dyn PopulationGenerator>) -> Self {
         Self {
             name: name.to_string(),

@@ -8,6 +8,10 @@ mod py_pipeline;
 mod py_rates;
 mod py_skymap;
 
+/// Compiled Rust core extension powering ``survey_sim`` via PyO3.
+///
+/// Releases CPython's Global Interpreter Lock (GIL, https://docs.python.org/3/glossary.html#term-global-interpreter-lock)
+/// during multi-threaded HEALPix matching, photometry noise simulation, and rate integration.
 #[pymodule]
 fn survey_sim(m: &Bound<'_, PyModule>) -> PyResult<()> {
     py_survey::register(m)?;

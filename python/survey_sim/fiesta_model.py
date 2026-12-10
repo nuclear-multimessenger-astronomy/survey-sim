@@ -42,6 +42,7 @@ class FiestaKNModel:
     apply_host_extinction = True
 
     def __init__(self, name="Bu2026_MLP", survey=None, filters=None, band_map=None, max_phase_days=25.0):
+        """Load the fiesta neural surrogate and precompile sliced JAX/XLA ``vmap`` predictors."""
         self.band_map = resolve_band_map(
             survey=survey, band_map=band_map, filters=filters, default_survey="ztf"
         )

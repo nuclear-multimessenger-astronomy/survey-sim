@@ -1,3 +1,5 @@
+//! Survey return-time and inter-night cadence statistics per band.
+
 use std::collections::HashMap;
 use std::fmt;
 
@@ -6,22 +8,33 @@ use crate::types::SkyCoord;
 
 /// Per-band cadence statistics aggregated over sky positions.
 pub struct BandCadenceStats {
+    /// Photometric band name (or `"all"` for the combined band-agnostic distribution).
     pub band: String,
+    /// Number of consecutive inter-visit intervals (`n_visits - 1` summed across pointings).
     pub n_gaps: usize,
+    /// Number of sampled sky positions that had at least two visits in this band.
     pub n_positions: usize,
+    /// Mean inter-visit gap in days.
     pub mean_days: f64,
+    /// Median inter-visit gap in days.
     pub median_days: f64,
+    /// Sample standard deviation of inter-visit gaps in days.
     pub std_days: f64,
-    /// Percentiles: 10th, 25th, 50th, 75th, 90th.
+    /// Gap distribution percentiles (`10th`, `25th`, `50th`, `75th`, `90th`) in days.
     pub percentiles: [f64; 5],
+    /// Minimum inter-visit gap in days.
     pub min_days: f64,
+    /// Maximum inter-visit gap in days.
     pub max_days: f64,
 }
 
-/// Full cadence analysis result.
+/// Full cadence analysis result across a survey pointing store.
 pub struct ReturnTimeAnalysis {
+    /// Per-band return-time statistics sorted by band name.
     pub band_stats: Vec<BandCadenceStats>,
+    /// Combined return-time statistics across all filters together.
     pub all_bands_stats: BandCadenceStats,
+    /// Total number of unique sky pointings sampled from the survey.
     pub n_positions_sampled: usize,
 }
 

@@ -14,6 +14,7 @@ pub struct RubinLoader {
 }
 
 impl RubinLoader {
+    /// Construct a Rubin LSST OpSim loader reading from SQLite file `db_path`.
     pub fn new(db_path: &str) -> Self {
         Self {
             db_path: db_path.to_string(),

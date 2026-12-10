@@ -47,7 +47,19 @@ def _widen_analytical_nu_grid(analytical_model, max_one_plus_z: float = 6.0, n_n
 
 
 class FiestaAnalyticalAdapter:
-    """Shared base adapter for single-component analytical fiestaEM models."""
+    """Shared base adapter for single-component analytical fiestaEM/JAX models.
+
+    Parameters
+    ----------
+    survey : str, optional
+        Survey preset name (``"ztf"`` or ``"lsst"``/``"rubin"``; defaults to ``"ztf"``).
+    filters : list[str] or None, optional
+        Explicit filter names (e.g. ``["ztfg", "ztfr"]``).
+    band_map : dict[str, str] or None, optional
+        Custom mapping from survey band short name to fiesta filter name.
+    max_phase_days : float or None, optional
+        Maximum rest-frame phase in days before returning ``99.0`` mag.
+    """
 
     apply_host_extinction = True
     _model_cls = None
@@ -55,6 +67,7 @@ class FiestaAnalyticalAdapter:
     _default_params: dict[str, float] = {}
 
     def __init__(self, survey=None, filters=None, band_map=None, max_phase_days=None):
+        """Initialize passband mapping, widen the SED frequency grid, and load the fiestaEM model."""
         if self._model_cls is None:
             raise ImportError(
                 f"{type(self).__name__} requires fiesta to be installed. "
@@ -183,6 +196,7 @@ class FiestaShockCoolingModel:
         t_max_days: float = 60.0,
         n_grid: int = 240,
     ):
+        """Initialize shock-cooling + Arnett 56Ni/56Co models across the configured passbands."""
         if ShockCoolingModel is None or ArnettModel is None:
             raise ImportError(
                 "FiestaShockCoolingModel requires fiesta to be installed. "

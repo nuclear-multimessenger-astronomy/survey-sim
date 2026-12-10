@@ -17,10 +17,14 @@ const SECONDS_PER_DAY: f64 = 86400.0;
 /// Blastwave GRB afterglow lightcurve model.
 ///
 /// Wraps the `blastwave` crate to compute relativistic blast wave dynamics
-/// and synchrotron afterglow emission for each transient instance.
+/// and synchrotron afterglow emission ([Sari, Piran & Narayan 1998](https://ui.adsabs.harvard.edu/abs/1998ApJ...497L..17S/abstract))
+/// via Equal Arrival Time Surface ([EATS](https://ui.adsabs.harvard.edu/abs/1999ApJ...513..679G/abstract)) integration.
 pub struct BlastwaveModel {
+    /// Synchrotron radiation prescription name (e.g. `"sync_ssa_smooth"`, `"sync"`, `"sync_ssc"`).
     pub radiation_model: String,
+    /// Mapping from photometric band name (e.g. `"g"`) to effective observer frequency in Hz.
     pub band_frequencies: HashMap<String, f64>,
+    /// Maximum rest-frame phase in days past burst before clamping to `99.0` mag.
     pub max_phase_days: f64,
 }
 
@@ -68,6 +72,9 @@ impl BlastwaveModel {
         freqs
     }
 
+    /// Construct a `BlastwaveModel` with `radiation_model` and custom `band_frequencies` (Hz).
+    ///
+    /// Falls back to [`BlastwaveModel::default_band_frequencies`] when `band_frequencies` is empty.
     pub fn new(radiation_model: &str, band_frequencies: HashMap<String, f64>) -> Self {
         let freqs = if band_frequencies.is_empty() {
             Self::default_band_frequencies()
@@ -81,6 +88,7 @@ impl BlastwaveModel {
         }
     }
 
+    /// Set the maximum rest-frame phase window in days before returning `99.0` mag.
     pub fn with_max_phase(mut self, max_phase_days: f64) -> Self {
         self.max_phase_days = max_phase_days;
         self

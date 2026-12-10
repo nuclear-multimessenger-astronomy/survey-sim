@@ -1,5 +1,10 @@
+//! Detection efficiency grids, volumetric rate recovery, and imposter analysis.
+
+/// Transient imposter contamination, follow-up dilution, and decontaminated rate recovery.
 pub mod imposters;
+/// Exact unbinned Horvitz-Thompson `<VT>`, Poisson upper limits, and binned rate integrals.
 pub mod rates;
+/// Tidal disruption event luminosity functions, black hole mass functions, and rate forecasts.
 pub mod tde;
 
 use std::collections::HashMap;
@@ -24,12 +29,14 @@ pub struct EfficiencyGrid {
 /// Definition of a single grid axis.
 #[derive(Clone, Debug)]
 pub struct GridAxis {
+    /// Parameter name associated with this axis (e.g. `"z"`).
     pub name: String,
-    /// Bin edges (n_bins + 1 values).
+    /// Bin edges (`n_bins + 1` monotonically increasing values).
     pub edges: Vec<f64>,
 }
 
 impl GridAxis {
+    /// Construct a grid axis from a parameter name and monotonic bin-edge vector.
     pub fn new(name: &str, edges: Vec<f64>) -> Self {
         Self {
             name: name.to_string(),

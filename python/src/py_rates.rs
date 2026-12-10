@@ -11,7 +11,20 @@ use survey_sim::instrument::{BandConfig, InstrumentConfig};
 use survey_sim::lightcurve::kcorrection;
 use survey_sim::types::Cosmology;
 
-/// Python wrapper for TDE rate forecast.
+/// Analytical Tidal Disruption Event (TDE) rate forecast across optical/NIR surveys.
+///
+/// Implements the Karmen et al. (2026) volumetric integral folding Yao et al. (2023,
+/// https://ui.adsabs.harvard.edu/abs/2023ApJ...955L...6Y/abstract) TDE luminosity
+/// functions, Illustris/Shankar black hole mass functions, and broadband K-corrections.
+///
+/// Parameters
+/// ----------
+/// temperature_k : float, default 0.0
+///     Blackbody SED temperature in Kelvin used for broadband K-corrections (0 disables K-corr).
+/// n_mc : int, default 200
+///     Number of Monte Carlo parameter draws propagating LF and evolution uncertainties.
+/// seed : int, default 42
+///     RNG seed for reproducible credible intervals.
 #[pyclass]
 #[pyo3(name = "TdeRateForecast")]
 pub struct PyTdeRateForecast {
@@ -311,7 +324,12 @@ fn builtin_survey(name: &str) -> Option<(TdeRateSurvey, Vec<(BandConfig, f64)>)>
 }
 
 
-/// Python wrapper for Kilonova Imposter and Detection Efficiency Analysis.
+/// Contamination, follow-up dilution, and decontaminated rate recovery for kilonova searches.
+///
+/// Quantifies candidate sample purity, False Discovery Rate (Benjamini & Hochberg 1995,
+/// https://doi.org/10.1111/j.2517-6161.1995.tb02031.x), spectroscopic follow-up budget
+/// dilution, Variance Inflation Factor (VIF), and decontaminated volumetric rate bounds.
+/// Construct via ``for_survey()``, ``from_simulation_result()``, or ``from_counts()``.
 #[pyclass]
 #[pyo3(name = "KilonovaImposterAnalysis")]
 #[derive(Clone)]
@@ -377,6 +395,7 @@ impl PyKilonovaImposterAnalysis {
         ))
     }
 
+    /// Construct imposter analysis explicitly from signal and imposter expected counts.
     #[staticmethod]
     #[pyo3(signature = (
         signal_name,
@@ -419,6 +438,7 @@ impl PyKilonovaImposterAnalysis {
         Self { inner: analysis }
     }
 
+    /// Construct imposter analysis directly from a multi-population ``SimulationResult``.
     #[staticmethod]
     #[pyo3(signature = (result, signal_type="Kilonova", default_sys_err=0.20, followup_budget=None))]
     pub fn from_simulation_result(
@@ -430,6 +450,7 @@ impl PyKilonovaImposterAnalysis {
         result.analyze_imposters(signal_type, default_sys_err, followup_budget)
     }
 
+    /// Construct imposter analysis from a list of ``RateSummary`` objects.
     #[staticmethod]
     #[pyo3(signature = (rate_summaries, signal_type="Kilonova", default_sys_err=0.20, followup_budget=None))]
     pub fn from_rate_summaries(
@@ -457,131 +478,157 @@ impl PyKilonovaImposterAnalysis {
         signal_summary.analyze_imposters(None, Some(imposter_summaries), default_sys_err, followup_budget)
     }
 
+    /// Signal transient name (e.g. ``"Kilonova"``, ``"BNS Kilonova"``).
     #[getter]
     pub fn signal_name(&self) -> String {
         self.inner.kilonova.name.clone()
     }
 
+    /// Expected true signal detections over the survey duration.
     #[getter]
     pub fn signal_detections(&self) -> f64 {
         self.inner.metrics.signal_detections
     }
 
+    /// Expected contaminating imposter detections summed across all background populations.
     #[getter]
     pub fn total_imposters(&self) -> f64 {
         self.inner.metrics.total_imposters
     }
 
+    /// Total expected candidate triggers ``signal_detections + total_imposters``.
     #[getter]
     pub fn total_candidates(&self) -> f64 {
         self.inner.metrics.total_detections
     }
 
+    /// Contamination ratio ``total_imposters / signal_detections``.
     #[getter]
     pub fn imposter_to_signal_ratio(&self) -> f64 {
         self.inner.metrics.imposter_to_signal_ratio
     }
 
+    /// Sample purity (precision): ``signal_detections / total_candidates``.
     #[getter]
     pub fn purity(&self) -> f64 {
         self.inner.metrics.purity
     }
 
+    /// False Discovery Rate (FDR = ``1 - purity``): fraction of candidates that are imposters.
     #[getter]
     pub fn false_discovery_rate(&self) -> f64 {
         self.inner.metrics.false_discovery_rate
     }
 
+    /// Purity-weighted effective efficiency: ``raw_efficiency * purity``.
     #[getter]
     pub fn pure_efficiency(&self) -> f64 {
         self.inner.metrics.pure_efficiency
     }
 
+    /// Uncontaminated signal detection efficiency ``N_det / N_sim``.
     #[getter]
     pub fn raw_efficiency(&self) -> f64 {
         self.inner.kilonova.overall_efficiency
     }
 
+    /// Harmonic mean of purity and raw efficiency (``beta = 1``).
     #[getter]
     pub fn f1_score(&self) -> f64 {
         self.inner.metrics.f1_score
     }
 
+    /// Compute the weighted ``F_beta`` score balancing raw efficiency and purity.
     pub fn f_beta(&self, beta: f64) -> f64 {
         self.inner.metrics.f_beta(beta)
     }
 
+    /// Discovery significance figure of merit ``signal / sqrt(signal + total_imposters)``.
     #[getter]
     pub fn significance_fom(&self) -> f64 {
         self.inner.metrics.significance_fom
     }
 
+    /// Naive volumetric rate recovered assuming all triggers are true signal (Gpc^-3 yr^-1).
     #[getter]
     pub fn naive_recovered_rate(&self) -> f64 {
         self.inner.rate_recovery.naive_recovered_rate
     }
 
+    /// Absolute upward bias on naive recovered rate in Gpc^-3 yr^-1.
     #[getter]
     pub fn rate_bias_absolute(&self) -> f64 {
         self.inner.rate_recovery.rate_bias_absolute
     }
 
+    /// Fractional bias ``(naive_recovered_rate - input_rate) / input_rate``.
     #[getter]
     pub fn rate_bias_fractional(&self) -> f64 {
         self.inner.rate_recovery.rate_bias_fractional
     }
 
+    /// Naive 1-sigma Poisson rate interval ``(lo, hi)`` in Gpc^-3 yr^-1 ignoring contamination.
     #[getter]
     pub fn naive_poisson_1sig_interval(&self) -> (f64, f64) {
         self.inner.rate_recovery.naive_poisson_1sig_interval
     }
 
+    /// Background-subtracted volumetric rate estimate in Gpc^-3 yr^-1.
     #[getter]
     pub fn decontaminated_recovered_rate(&self) -> f64 {
         self.inner.rate_recovery.decontaminated_recovered_rate
     }
 
+    /// Decontaminated 1-sigma rate interval ``(lo, hi)`` in Gpc^-3 yr^-1 including systematic errors.
     #[getter]
     pub fn decontaminated_1sig_interval(&self) -> (f64, f64) {
         self.inner.rate_recovery.decontaminated_1sig_interval
     }
 
+    /// Decontaminated 2-sigma rate interval ``(lo, hi)`` in Gpc^-3 yr^-1 including systematic errors.
     #[getter]
     pub fn decontaminated_2sig_interval(&self) -> (f64, f64) {
         self.inner.rate_recovery.decontaminated_2sig_interval
     }
 
+    /// Variance Inflation Factor ``Var(R_decontam) / Var(R_ideal)`` from background subtraction.
     #[getter]
     pub fn variance_inflation_factor(&self) -> f64 {
         self.inner.rate_recovery.variance_inflation_factor
     }
 
+    /// Uncertainty multiplier ``sqrt(VIF)`` relative to an imposter-free survey.
     #[getter]
     pub fn uncertainty_inflation_factor(&self) -> f64 {
         self.inner.rate_recovery.uncertainty_inflation_factor
     }
 
+    /// True if the injected signal rate falls inside ``decontaminated_1sig_interval``.
     #[getter]
     pub fn consistent_1sig(&self) -> bool {
         self.inner.rate_recovery.consistent_1sig
     }
 
+    /// True if the injected signal rate falls inside ``decontaminated_2sig_interval``.
     #[getter]
     pub fn consistent_2sig(&self) -> bool {
         self.inner.rate_recovery.consistent_2sig
     }
 
+    /// Per-imposter breakdown as ``list[(name, expected_count)]``.
     #[getter]
     pub fn imposter_breakdown(&self) -> Vec<(String, f64)> {
         self.inner.metrics.imposter_breakdown.clone()
     }
 
+    /// Return a new analysis incorporating spectroscopic follow-up budget dilution.
     pub fn with_followup_budget(&self, budget: f64) -> Self {
         Self {
             inner: self.inner.clone().with_followup_budget(budget),
         }
     }
 
+    /// Follow-up budget dilution metrics dict, or None if no budget was configured.
     #[getter]
     pub fn followup_metrics<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
         if let Some(ref fb) = self.inner.followup_budget {
@@ -599,6 +646,7 @@ impl PyKilonovaImposterAnalysis {
         }
     }
 
+    /// Export summary metrics and decontaminated rate recovery fields as a plain dict.
     pub fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let dict = PyDict::new(py);
         dict.set_item("signal_name", self.inner.kilonova.name.clone())?;
