@@ -23,7 +23,23 @@ FIESTA_FILTERS = list(_BAND_TO_FIESTA.values())
 
 
 class FiestaCocoonModel(FiestaAnalyticalAdapter):
-    """Relativistic shocked cocoon light-curve model adapter wrapping fiestaEM ``ShockedCocoonModel``."""
+    """Relativistic shocked cocoon light-curve adapter wrapping fiestaEM ``ShockedCocoonModel``.
+
+    Models emission from a relativistic jet cocoon breaking out of merger/stellar ejecta
+    (`Nakar & Piran 2017 <https://ui.adsabs.harvard.edu/abs/2017ApJ...834...28N/abstract>`_;
+    `Gottlieb et al. 2018 <https://ui.adsabs.harvard.edu/abs/2018MNRAS.473..576G/abstract>`_).
+
+    Parameters
+    ----------
+    survey : str, optional
+        Survey preset (``"ztf"`` or ``"lsst"``/``"rubin"``; defaults to ``"ztf"``).
+    filters : list[str] or None, optional
+        Explicit fiesta filter list (e.g. ``["ztfg", "ztfr"]``).
+    band_map : dict[str, str] or None, optional
+        Custom ``{band: fiesta_filter}`` mapping.
+    max_phase_days : float or None, optional
+        Maximum rest-frame phase (days) before returning ``99.0`` mag.
+    """
 
     _model_cls = ShockedCocoonModel
     _import_error = _FIESTA_IMPORT_ERROR

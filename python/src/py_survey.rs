@@ -11,7 +11,14 @@ use survey_sim::survey::ztf::{ZtfLoader, ZtfHdf5Loader, ZtfBoomLoader};
 use survey_sim::survey::{SurveyLoader, SurveyStore};
 use survey_sim::types::SkyCoord;
 
-/// Python wrapper for SurveyStore.
+/// Spatially-indexed catalog of telescope survey observations powered by HEALPix.
+///
+/// Indexes visit sky positions via HEALPix nested cells (Gorski et al. 2005, ApJ 622, 759,
+/// https://ui.adsabs.harvard.edu/abs/2005ApJ...622..759G/abstract) and IVOA Multi-Order
+/// Coverage (MOC, https://www.ivoa.net/documents/MOC/) cone queries to retrieve overlapping
+/// exposures in O(1) pixel lookups, enforcing circular fields of view or ZTF's exact
+/// 64-quadrant camera silicon footprint. Construct via ``from_rubin``, ``from_ztf_boom``,
+/// ``from_ztf_hdf5``, ``from_argus``, ``from_arrays``, or ``from_too``.
 #[pyclass]
 pub struct PySurveyStore {
     pub(crate) inner: SurveyStore,
@@ -432,7 +439,12 @@ impl PySurveyStore {
     }
 }
 
-/// Python wrapper for InstrumentConfig.
+/// Telescope, detector, passband, and extinction configuration for a survey facility.
+///
+/// Maps photometric bandpasses and Cardelli, Clayton & Mathis (1989, ApJ 345, 245,
+/// https://ui.adsabs.harvard.edu/abs/1989ApJ...345..245C/abstract) R_V=3.1 Milky Way
+/// extinction ratios (A_band / A_V). Construct via ``Instrument.rubin()``, ``Instrument.ztf()``,
+/// ``Instrument.ultrasat()``, ``Instrument.uvex()``, ``Instrument.argus()``, or ``from_yaml()``.
 #[pyclass(name = "Instrument")]
 pub struct PyInstrument {
     inner: InstrumentConfig,
@@ -536,7 +548,10 @@ impl PyInstrument {
     }
 }
 
-/// Python wrapper for GW observing scenario events.
+/// Simulated gravitational-wave compact-binary event from LVK observing scenarios.
+///
+/// Metadata follows the LVK Public Alerts User Guide
+/// (https://emfollow.docs.ligo.org/userguide/content.html). Loaded via ``load_gw_events()``.
 #[pyclass(name = "GwEvent")]
 pub struct PyGwEvent {
     pub(crate) inner: survey_sim::survey::observing_scenario::GwEvent,
@@ -544,38 +559,55 @@ pub struct PyGwEvent {
 
 #[pymethods]
 impl PyGwEvent {
+    /// Unique event simulation index within the observing scenario run.
     #[getter]
     fn simulation_id(&self) -> u64 { self.inner.simulation_id }
+    /// True injected right ascension in degrees (ICRS).
     #[getter]
     fn ra(&self) -> f64 { self.inner.ra }
+    /// True injected declination in degrees (ICRS).
     #[getter]
     fn dec(&self) -> f64 { self.inner.dec }
+    /// True injected luminosity distance in Mpc.
     #[getter]
     fn distance_mpc(&self) -> f64 { self.inner.distance_mpc }
+    /// Primary component mass m_1 in solar masses.
     #[getter]
     fn mass1(&self) -> f64 { self.inner.mass1 }
+    /// Secondary component mass m_2 in solar masses.
     #[getter]
     fn mass2(&self) -> f64 { self.inner.mass2 }
+    /// Binary orbital inclination angle in radians.
     #[getter]
     fn inclination(&self) -> f64 { self.inner.inclination }
+    /// Network matched-filter gravitational-wave SNR across active interferometers.
     #[getter]
     fn snr(&self) -> f64 { self.inner.snr }
+    /// 90% credible sky localization area in square degrees.
     #[getter]
     fn area_90(&self) -> f64 { self.inner.area_90 }
+    /// 50% credible sky localization area in square degrees.
     #[getter]
     fn area_50(&self) -> f64 { self.inner.area_50 }
+    /// Marginal posterior mean luminosity distance in Mpc from BAYESTAR 3D localization.
     #[getter]
     fn dist_mean(&self) -> f64 { self.inner.dist_mean }
+    /// Marginal posterior standard deviation on luminosity distance in Mpc.
     #[getter]
     fn dist_std(&self) -> f64 { self.inner.dist_std }
+    /// Comma-separated active gravitational-wave detector network (e.g. ``"H1,L1,V1"``).
     #[getter]
     fn ifos(&self) -> &str { &self.inner.ifos }
+    /// True if both component masses are <= 3 M_sun (binary neutron star).
     #[getter]
     fn is_bns(&self) -> bool { self.inner.is_bns() }
+    /// True if m_1 > 3 M_sun and m_2 <= 3 M_sun (neutron star-black hole binary).
     #[getter]
     fn is_nsbh(&self) -> bool { self.inner.is_nsbh() }
+    /// True if both component masses exceed 3 M_sun (binary black hole).
     #[getter]
     fn is_bbh(&self) -> bool { self.inner.is_bbh() }
+    /// Binary chirp mass M_c = (m_1 * m_2)^(3/5) / (m_1 + m_2)^(1/5) in solar masses.
     #[getter]
     fn chirp_mass(&self) -> f64 { self.inner.chirp_mass() }
 

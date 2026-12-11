@@ -1,17 +1,24 @@
+//! Telescope, detector, passband, and dust-extinction instrument presets.
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 
-/// Location of the telescope.
+/// Observing site location of the telescope.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "location")]
 pub enum Location {
+    /// Ground-based observatory specified by geodetic coordinates.
     #[serde(rename = "ground")]
     Ground {
+        /// Observatory geodetic latitude in degrees.
         latitude_deg: f64,
+        /// Observatory longitude in degrees East.
         longitude_deg: f64,
+        /// Observatory elevation above sea level in meters.
         altitude_m: f64,
     },
+    /// Space-based observatory (L2, Sun-synchronous LEO, etc.) free of atmospheric airmass.
     #[serde(rename = "space")]
     Space,
 }
@@ -96,10 +103,13 @@ pub struct InstrumentConfig {
     pub extinction_coefficients: HashMap<String, f64>,
 }
 
+/// Errors returned when loading or parsing an instrument YAML configuration.
 #[derive(Debug, thiserror::Error)]
 pub enum InstrumentError {
+    /// Filesystem I/O error reading the YAML file.
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
+    /// YAML deserialization error.
     #[error("YAML parse error: {0}")]
     Yaml(#[from] serde_yaml::Error),
 }

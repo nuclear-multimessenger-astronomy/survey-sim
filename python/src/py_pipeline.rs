@@ -63,7 +63,41 @@ fn extract_population_generator(
     }
 }
 
-/// Python wrapper for SimulationPipeline.
+/// Multi-threaded 3-phase Monte Carlo survey simulation pipeline.
+///
+/// Orchestrates (1) HEALPix + MOC spatial-temporal matching, (2) zero-false-negative
+/// pre-filtering and light-curve evaluation (native parallel Rust via Rayon or batched
+/// columnar arrays for Python/JAX callbacks with CPython's GIL released between phases),
+/// and (3) linear-flux noise simulation, stacking, and exact unbinned Horvitz-Thompson
+/// ``<VT>`` rate estimation (Horvitz & Thompson 1952, https://doi.org/10.1080/01621459.1952.10483446;
+/// Tiwari 2018, CQG 35, 145009, https://ui.adsabs.harvard.edu/abs/2018CQGra..35n5009T/abstract).
+///
+/// Parameters
+/// ----------
+/// survey : SurveyStore
+///     Spatially-indexed survey observations.
+/// populations : list
+///     Population generator objects (or ``(label, pop)`` 2-tuples) to inject.
+/// models : dict[str, object]
+///     Mapping from population label or transient type name to a light-curve model.
+/// detection : DetectionCriteria
+///     Flux SNR and light-curve selection criteria.
+/// n_transients : int, default 100000
+///     Number of simulated transients drawn per population.
+/// seed : int, default 42
+///     Master RNG seed for deterministic population and per-source noise streams.
+/// stack_windows_s : list[float] or None, default None
+///     Optional flux co-addition window durations (s) evaluated independently per visit cluster.
+/// time_window_days : float or None, default None
+///     Rest-frame light-curve duration override (days); defaults to ``model.max_phase_days()``.
+/// skymap : Skymap or None, default None
+///     Optional 2D/3D gravitational-wave skymap overriding isotropic sky/distance draws.
+/// trigger_mjd : float or None, default None
+///     Optional fixed explosion/trigger epoch (MJD) overriding uniform draws.
+/// population_labels : list[str] or None, default None
+///     Optional explicit labels parallel to ``populations``.
+/// pre_survey_padding_days : float, default 0.0
+///     Pre-survey explosion padding in days (``t_exp`` drawn over ``[mjd_min - pad, mjd_max]``).
 #[pyclass]
 #[pyo3(name = "SimulationPipeline")]
 pub struct PySimulationPipeline {
@@ -1151,7 +1185,7 @@ impl DetectedSourceData {
     }
 }
 
-/// Python-visible detected source with photometry and truth.
+/// Simulated detected (or saved undetected) transient with photometry and injected truth.
 #[pyclass]
 #[pyo3(name = "DetectedSource")]
 #[derive(Clone)]
@@ -1161,7 +1195,7 @@ pub struct PyDetectedSource {
 
 #[pymethods]
 impl PyDetectedSource {
-    /// True model parameters as a dict.
+    /// True injected model parameters dict.
     #[getter]
     fn true_params<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
@@ -1171,27 +1205,35 @@ impl PyDetectedSource {
         Ok(d)
     }
 
+    /// True cosmological redshift z.
     #[getter]
     fn z(&self) -> f64 { self.data.z }
 
+    /// Injected right ascension in degrees (ICRS).
     #[getter]
     fn ra(&self) -> f64 { self.data.ra }
 
+    /// Injected declination in degrees (ICRS).
     #[getter]
     fn dec(&self) -> f64 { self.data.dec }
 
+    /// Milky Way dust extinction A_V in magnitudes (Planck Collaboration XI 2014).
     #[getter]
     fn mw_extinction_av(&self) -> f64 { self.data.mw_extinction_av }
 
+    /// Host-galaxy rest-frame dust extinction A_V in magnitudes (CCM89, R_V=3.1).
     #[getter]
     fn host_extinction_av(&self) -> f64 { self.data.host_extinction_av }
 
+    /// Injected peak absolute magnitude (AB).
     #[getter]
     fn peak_abs_mag(&self) -> f64 { self.data.peak_abs_mag }
 
+    /// True explosion/merger epoch in MJD.
     #[getter]
     fn t_exp(&self) -> f64 { self.data.t_exp }
 
+    /// Population label or transient class name (e.g. ``"Kilonova"``, ``"SNIa"``).
     #[getter]
     fn transient_type(&self) -> &str { &self.data.transient_type }
 
@@ -1240,21 +1282,27 @@ impl PyDetectedSource {
     }
 }
 
-/// Python result from the simulation pipeline.
+/// Aggregated outputs from a completed ``SimulationPipeline.run()`` or ``run_multi()``.
 #[pyclass]
 #[pyo3(name = "SimulationResult")]
 pub struct PySimulationResult {
+    /// Total Monte Carlo transients generated across all populations.
     #[pyo3(get)]
     pub n_simulated: usize,
+    /// Total transients passing all detection criteria across all populations.
     #[pyo3(get)]
     pub n_detected: usize,
+    /// Total undetected transients recorded (only populated when ``include_undetected=True``).
     #[pyo3(get)]
     pub n_undetected: usize,
+    /// Per-population rate, efficiency, and sensitive spacetime volume ``<VT>`` summaries.
     #[pyo3(get)]
     pub rate_summaries: Vec<PyRateSummary>,
+    /// Per-population 1D redshift efficiency curves mapping label -> list of ``(z_mid, eff)``.
     #[pyo3(get)]
     pub efficiency_grids: HashMap<String, Vec<(f64, f64)>>,
     pub detected_sources: Vec<PyDetectedSource>,
+    /// Undetected sources with synthetic photometry/limits (when ``include_undetected=True``).
     #[pyo3(get)]
     pub undetected_sources: Vec<PyDetectedSource>,
 }
@@ -1373,7 +1421,7 @@ impl PySimulationResult {
     }
 }
 
-/// Python rate summary.
+/// Per-population volumetric rate forecast and sensitive spacetime volume ``<VT>`` summary.
 #[pyclass]
 #[pyo3(name = "RateSummary")]
 #[derive(Clone)]
@@ -1529,13 +1577,15 @@ impl PyRateSummary {
 
 /// Poisson upper limit on a volumetric rate.
 ///
-/// Result of `PyRateSummary.upper_limit(cl, n_observed)`. The count limit is the
-/// exact (Garwood) one-sided Poisson upper limit; for n_observed = 0 this is
-/// R_upper = -ln(1 - CL) / VT_eff.
+/// Result of ``RateSummary.upper_limit(confidence_level, n_observed)``. Uses the
+/// exact Garwood (1936, https://doi.org/10.2307/2333958) / Gehrels (1986, ApJ 303, 336)
+/// one-sided Poisson confidence bound; for ``n_observed = 0``,
+/// ``rate_upper = -ln(1 - CL) / VT_eff`` (e.g. ``2.996 / VT_eff`` at 95% CL).
 #[pyclass]
 #[pyo3(name = "RateUpperLimit")]
 #[derive(Clone)]
 pub struct PyRateUpperLimit {
+    /// Transient class or population label.
     #[pyo3(get)]
     pub transient_type: String,
     /// Observed detection count used as `n` in the Poisson formula.
@@ -1553,8 +1603,10 @@ pub struct PyRateUpperLimit {
     /// Upper limit on volumetric rate in Gpc^-3 yr^-1.
     #[pyo3(get)]
     pub rate_upper: f64,
+    /// Effective survey duration in years.
     #[pyo3(get)]
     pub survey_duration_years: f64,
+    /// Estimated survey footprint solid angle in steradians.
     #[pyo3(get)]
     pub survey_omega_sr: f64,
 }
@@ -1575,16 +1627,20 @@ impl PyRateUpperLimit {
     }
 }
 
-/// Python wrapper for ToO simulation results.
+/// Results from a Target-of-Opportunity (ToO) GW follow-up simulation (``run_too_simulation``).
 #[pyclass]
 #[pyo3(name = "TooSimulationResult")]
 pub struct PyTooSimulationResult {
+    /// Built-in ToO strategy identifier (e.g. ``"rubin_gold"``, ``"ztf"``).
     #[pyo3(get)]
     pub strategy_name: String,
+    /// Total number of simulated GW events evaluated.
     #[pyo3(get)]
     pub n_events: usize,
+    /// Number of GW events whose counterpart was detected.
     #[pyo3(get)]
     pub n_detected: usize,
+    /// Overall electromagnetic counterpart recovery fraction ``n_detected / n_events``.
     #[pyo3(get)]
     pub efficiency: f64,
     /// Per-event detection flags (parallel to input events).

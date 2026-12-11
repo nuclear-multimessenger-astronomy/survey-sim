@@ -14,16 +14,16 @@ pub trait PopulationGenerator: Send + Sync {
 
 All populations share the same sampling strategy for extrinsic parameters:
 
-- **Redshift**: rejection sampling from \(dN/dz \propto dV/dz\) (comoving volume element)
+- **Redshift**: continuous [rejection sampling](https://en.wikipedia.org/wiki/Rejection_sampling) from \(dN/dz \propto dV/dz\) (exact comoving volume element without histogram binning; flat \(\Lambda\)CDM cosmology)
 - **Sky position**: uniform on the sphere (isotropic)
-- **Explosion time**: uniform within the survey's MJD range
-- **MW extinction**: Gaussian \(A_V^\mathrm{MW} \sim \mathcal{N}(0.1, 0.1)\), clipped to \([0, 2]\)
+- **Explosion time**: uniform within the survey's MJD range (plus any optional `pre_survey_padding_days`)
+- **Milky Way extinction**: evaluated deterministically at `(ra, dec)` from an embedded all-sky [Planck Collaboration XI (2014)](https://ui.adsabs.harvard.edu/abs/2014A%26A...571A..11P/abstract) \(E(B-V)\) map with \(R_V = 3.1\) and [Cardelli, Clayton & Mathis (1989; CCM89)](https://ui.adsabs.harvard.edu/abs/1989ApJ...345..245C/abstract) band coefficients
 
 ## Built-in Populations
 
 ### KilonovaPopulation
 
-Metzger (2017) parametric kilonova model.
+[Metzger (2017)](https://ui.adsabs.harvard.edu/abs/2017LRR....20....3M/abstract) parametric kilonova model.
 
 | Parameter | Distribution | Range |
 |-----------|-------------|-------|
@@ -31,10 +31,18 @@ Metzger (2017) parametric kilonova model.
 | `vej` | Gaussian | \(\mathcal{N}(0.2, 0.05)\), clipped \([0.05, 0.5]\) c |
 | `kappa` | Log-uniform | \([0.5, 30]\) cm\(^2\)/g |
 | `peak_abs_mag` | Gaussian | \(\mathcal{N}(-16, 1)\), clipped \(\pm 3\) |
-| Host \(A_V\) | Gaussian | \(\mathcal{N}(0.1, 0.2)\), clipped \([0, 3]\) |
+| Host \(A_V\) | Disabled by default | `0.0` unless configured via `host_av_max > 0` |
 
 ```python
 pop = KilonovaPopulation(rate=1000.0, z_max=0.3, peak_abs_mag=-16.0)
+```
+
+### FixedMetzgerKilonovaPopulation
+
+Same 1-zone [Metzger (2017)](https://ui.adsabs.harvard.edu/abs/2017LRR....20....3M/abstract) blackbody ejecta model with fixed `(mej, vej, kappa)` while sampling redshift, sky position, explosion time, and optional host extinction.
+
+```python
+pop = FixedMetzgerKilonovaPopulation(mej=0.04, vej=0.15, kappa=5.0, rate=1000.0, z_max=0.3)
 ```
 
 ### Bu2026KilonovaPopulation
@@ -85,16 +93,27 @@ pop = SupernovaIaPopulation(rate=30000.0, z_max=1.0, peak_abs_mag=-19.3)
 
 ### SupernovaIIPopulation
 
-Type II supernovae with plateau characteristics.
+Type II supernovae with superphot+ / [Villar et al. (2019)](https://ui.adsabs.harvard.edu/abs/2019ApJ...884...83V/abstract) plateau priors ([Kenworthy et al. 2024](https://ui.adsabs.harvard.edu/abs/2024A%26A...691A.328K/abstract)).
 
 | Parameter | Distribution | Range |
 |-----------|-------------|-------|
-| `plateau_duration` | Gaussian | \(\mathcal{N}(80, 20)\), clipped \([30, 150]\) days |
-| `plateau_slope` | Gaussian | \(\mathcal{N}(0.01, 0.005)\), clipped \([0, 0.05]\) mag/day |
+| `log10_A` | Gaussian | \(\mathcal{N}(0.096, 0.058)\), clipped \([-0.3, 0.5]\) |
+| `beta` | Gaussian | \(\mathcal{N}(0.008, 0.004)\), clipped \([0, 0.03]\) day\(^{-1}\) |
+| `log10_gamma` | Gaussian | \(\mathcal{N}(1.43, 0.31)\), clipped \([0.0, 2.2]\) days |
+| `log10_tau_rise` | Gaussian | \(\mathcal{N}(0.67, 0.43)\), clipped \([-1.5, 0.95]\) days |
+| `log10_tau_fall` | Gaussian | \(\mathcal{N}(1.53, 0.30)\), clipped \([0.0, 2.5]\) days |
 | `peak_abs_mag` | Gaussian | \(\mathcal{N}(-17, 0.8)\), clipped \(\pm 3\) |
 
 ```python
 pop = SupernovaIIPopulation(rate=70000.0, z_max=0.5, peak_abs_mag=-17.0)
+```
+
+### FbotPopulation
+
+Fast Blue Optical Transients (FBOTs) parameterized by Bazin rise/fade half-light times ([Ho et al. 2023, ApJ 949, 120](https://ui.adsabs.harvard.edu/abs/2023ApJ...949..120H/abstract)).
+
+```python
+pop = FbotPopulation(rate=65.0, z_max=0.3, peak_abs_mag=-18.7)
 ```
 
 ### SupernovaIIbPopulation

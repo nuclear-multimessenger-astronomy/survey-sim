@@ -427,11 +427,17 @@ pub fn apply_post_detection_cuts(
 /// observed magnitude/uncertainty with the underlying post-extinction noiseless model magnitude.
 #[derive(Clone, Debug)]
 pub struct PhotometryMeasurement {
+    /// Modified Julian Date (MJD) of the observation (or weighted mid-time of a stacked bin).
     pub mjd: f64,
+    /// Noisy observed AB magnitude inferred from linear flux density (`23.9 - 2.5 log10(F_uJy)`).
     pub observed_mag: f64,
+    /// Photometric magnitude uncertainty `1.0857 / SNR` in AB magnitudes.
     pub mag_err: f64,
+    /// Noiseless post-extinction model apparent AB magnitude (`99.0` for inactive/zero-flux stacked bins).
     pub model_mag: f64,
+    /// Photometric band identifier.
     pub band: String,
+    /// Whether this measurement passed the detection SNR threshold.
     pub is_detected: bool,
 }
 

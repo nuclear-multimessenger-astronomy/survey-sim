@@ -96,10 +96,12 @@ impl GrbCatalog {
         Ok(Self { rows })
     }
 
+    /// Number of GRB events in the loaded catalog.
     pub fn len(&self) -> usize {
         self.rows.len()
     }
 
+    /// Whether the catalog contains zero events.
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }
@@ -110,14 +112,20 @@ const MPC_CM: f64 = 3.09e24;
 
 /// GRB afterglow population generator that samples from a pre-computed CSV catalog.
 pub struct GrbPopulation {
+    /// Shared reference to the loaded GRB parameter catalog.
     pub catalog: Arc<GrbCatalog>,
+    /// Volumetric rate in `Gpc^-3 yr^-1`.
     pub rate: f64,
+    /// Upper redshift limit `z_max` of the simulation volume.
     pub z_max: f64,
+    /// Earliest allowed explosion epoch (MJD).
     pub mjd_min: f64,
+    /// Latest allowed explosion epoch (MJD).
     pub mjd_max: f64,
 }
 
 impl GrbPopulation {
+    /// Construct a CSV-catalog GRB afterglow population generator.
     pub fn new(catalog: Arc<GrbCatalog>, rate: f64, z_max: f64, mjd_min: f64, mjd_max: f64) -> Self {
         Self {
             catalog,
@@ -220,6 +228,7 @@ impl PopulationGenerator for GrbPopulation {
 /// pre-filters to only simulate GRBs bright enough for optical detection,
 /// matching Freeburn's methodology.
 pub struct OnAxisGrbPopulation {
+    /// Shared reference to the loaded on-axis GRB parameter catalog.
     pub catalog: Arc<GrbCatalog>,
     /// Indices into catalog.rows eligible for sampling (detectable=true).
     eligible_indices: Vec<usize>,
@@ -229,15 +238,20 @@ pub struct OnAxisGrbPopulation {
     pub n_swift: usize,
     /// Number of Fermi/GBM-detectable GRBs (flux > 7.5e-8 erg/cm²/s).
     pub n_fermi: usize,
+    /// Full un-filtered volumetric rate in `Gpc^-3 yr^-1` (internally scaled by `n_eligible / n_total`).
     pub rate: f64,
+    /// Upper redshift cutoff `z_max`.
     pub z_max: f64,
+    /// Earliest allowed explosion epoch (MJD).
     pub mjd_min: f64,
+    /// Latest allowed explosion epoch (MJD).
     pub mjd_max: f64,
     /// If set, place all transients at this (RA, Dec) instead of random sky.
     pub fixed_coord: Option<(f64, f64)>,
 }
 
 impl OnAxisGrbPopulation {
+    /// Construct an on-axis GRB population filtering catalog rows with `detectable = true`.
     pub fn new(catalog: Arc<GrbCatalog>, rate: f64, z_max: f64, mjd_min: f64, mjd_max: f64) -> Self {
         let n_total = catalog.rows.len();
 
@@ -280,11 +294,13 @@ impl OnAxisGrbPopulation {
         }
     }
 
+    /// Pin all generated GRBs to a fixed sky coordinate `(ra, dec)` in degrees.
     pub fn with_fixed_coord(mut self, ra: f64, dec: f64) -> Self {
         self.fixed_coord = Some((ra, dec));
         self
     }
 
+    /// Number of optically eligible (`detectable = true`) catalog entries.
     pub fn n_eligible(&self) -> usize {
         self.eligible_indices.len()
     }
@@ -350,15 +366,22 @@ impl PopulationGenerator for OnAxisGrbPopulation {
 /// This produces the physically correct distribution of "orphan afterglows"
 /// that are not associated with a detected gamma-ray burst.
 pub struct OffAxisGrbPopulation {
+    /// Shared reference to the GRB catalog providing intrinsic jet and microphysical draws.
     pub catalog: Arc<GrbCatalog>,
+    /// Volumetric rate of off-axis events in `Gpc^-3 yr^-1`.
     pub rate: f64,
+    /// Maximum redshift `z_max` of the simulated volume.
     pub z_max: f64,
+    /// Earliest allowed explosion epoch (MJD).
     pub mjd_min: f64,
+    /// Latest allowed explosion epoch (MJD).
     pub mjd_max: f64,
+    /// Cosmology used for comoving-volume redshift sampling and `d_L(z)`.
     pub cosmology: Cosmology,
 }
 
 impl OffAxisGrbPopulation {
+    /// Construct an off-axis (orphan) GRB afterglow population generator.
     pub fn new(catalog: Arc<GrbCatalog>, rate: f64, z_max: f64, mjd_min: f64, mjd_max: f64) -> Self {
         Self {
             catalog,

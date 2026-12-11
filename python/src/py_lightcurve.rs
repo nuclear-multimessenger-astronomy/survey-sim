@@ -13,7 +13,18 @@ use survey_sim::lightcurve::{LightcurveEvaluation, LightcurveModel, LightcurveEr
 use survey_sim::lightcurve::parametric::{parse_svi_model_name, ParametricModel};
 use survey_sim::types::{Band, SkyCoord, TransientInstance, TransientType};
 
-/// Python wrapper for ParametricModel (MetzgerKN, etc.).
+/// Native Rust 300-shell 1-zone Metzger kilonova model (Metzger 2017, LRR 20, 3).
+///
+/// Solves radioactive r-process heating, expansion cooling, and the receding tau=1
+/// photosphere across 300 velocity shells in parallel without Python GIL overhead
+/// (https://ui.adsabs.harvard.edu/abs/2017LRR....20....3M/abstract).
+///
+/// Parameters
+/// ----------
+/// peak_abs_mag : float, default -16.0
+///     Reference peak absolute magnitude (used only when evaluating fallback templates).
+/// max_phase_days : float, default 25.0
+///     Maximum rest-frame days past merger evaluated before clamping to 99.0 mag.
 #[pyclass]
 #[pyo3(name = "MetzgerKNModel")]
 pub struct PyMetzgerKNModel {
@@ -586,7 +597,22 @@ impl PythonCallbackModel {
     }
 }
 
-/// Python wrapper for BlastwaveModel (GRB afterglow).
+/// Relativistic GRB afterglow blastwave model computed in parallel Rust.
+///
+/// Integrates coupled forward-reverse shock hydrodynamics and synchrotron radiation
+/// (Sari, Piran & Narayan 1998, https://ui.adsabs.harvard.edu/abs/1998ApJ...497L..17S/abstract)
+/// over the Equal Arrival Time Surface (EATS; Granot et al. 1999).
+///
+/// Parameters
+/// ----------
+/// radiation_model : str, default "sync_ssa_smooth"
+///     Synchrotron radiation prescription ("sync", "sync_smooth", "sync_ssa",
+///     "sync_ssa_smooth", "sync_dnp", or "sync_ssc").
+/// band_frequencies : dict[str, float] or None, default None
+///     Mapping from survey band name to effective frequency in Hz. Defaults to
+///     standard Rubin, ZTF, Argus, and Johnson-Cousins frequencies.
+/// max_phase_days : float, default 100.0
+///     Maximum rest-frame phase in days past burst before clamping to 99.0 mag.
 #[pyclass]
 #[pyo3(name = "BlastwaveModel")]
 pub struct PyBlastwaveModel {

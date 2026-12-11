@@ -1,7 +1,13 @@
+//! Light-curve model traits, cosmological distance/dust corrections, and native implementations.
+
+/// Relativistic GRB afterglow blast-wave radiation model wrapping the `blastwave` crate.
 pub mod blastwave_model;
+/// Flat ΛCDM cosmological distances, Planck Galactic extinction, CCM89 host dust, and K-corrections.
 pub mod cosmology;
 pub mod kcorrection;
+/// Fast native Rust parametric and 300-shell Metzger kilonova models.
 pub mod parametric;
+/// Rust-to-Python callback helper converting `(times, mags)` results into `LightcurveEvaluation`.
 pub mod python_model;
 
 use std::collections::HashMap;
@@ -10,16 +16,21 @@ use thiserror::Error;
 
 use crate::types::{Band, TransientInstance, TransientType};
 
+/// Errors raised during light-curve model evaluation.
 #[derive(Error, Debug)]
 pub enum LightcurveError {
+    /// Model failed to compute fluxes/magnitudes (e.g. hydro failure or out-of-domain parameters).
     #[error("Model evaluation failed: {0}")]
     EvaluationFailed(String),
+    /// Caller supplied incomplete or physically invalid model parameters.
     #[error("Invalid parameters: {0}")]
     InvalidParameters(String),
+    /// Error propagated from a Python callback `.predict()` or `.batch_evaluate_arrays()`.
     #[error("Python callback error: {0}")]
     PythonError(String),
 }
 
+/// Convenience `Result` alias for light-curve evaluations.
 pub type Result<T> = std::result::Result<T, LightcurveError>;
 
 /// Result of evaluating a lightcurve model at specific times and bands.

@@ -2,7 +2,13 @@ use pyo3::prelude::*;
 use rand::SeedableRng;
 use survey_sim::skymap::Skymap;
 
-/// Python wrapper for a rasterized HEALPix skymap.
+/// Rasterized HEALPix gravitational-wave localization skymap with optional 3D distance layers.
+///
+/// Uses NESTED HEALPix pixel ordering (Gorski et al. 2005, ApJ 622, 759,
+/// https://ui.adsabs.harvard.edu/abs/2005ApJ...622..759G/abstract) and the BAYESTAR 3D
+/// distance posterior p(r | n) ~ r^2 N(r; DISTMU, DISTSIGMA) (Singer et al. 2016,
+/// https://ui.adsabs.harvard.edu/abs/2016ApJ...829L..15S/abstract). Construct via
+/// ``Skymap.from_hdf5()`` or ``Skymap.from_arrays()``.
 #[pyclass(name = "Skymap")]
 pub struct PySkymap {
     pub(crate) inner: Skymap,

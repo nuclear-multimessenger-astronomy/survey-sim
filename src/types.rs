@@ -1,3 +1,5 @@
+//! Core coordinates, passband labels, cosmology, and transient metadata types.
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
@@ -5,13 +7,14 @@ use std::fmt;
 /// Sky coordinate in equatorial (ICRS) frame.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct SkyCoord {
-    /// Right ascension in degrees [0, 360).
+    /// Right ascension in degrees `[0, 360)`.
     pub ra: f64,
-    /// Declination in degrees [-90, 90].
+    /// Declination in degrees `[-90, 90]`.
     pub dec: f64,
 }
 
 impl SkyCoord {
+    /// Construct a sky coordinate from ICRS `(ra, dec)` in decimal degrees.
     pub fn new(ra: f64, dec: f64) -> Self {
         Self { ra, dec }
     }
@@ -26,7 +29,7 @@ impl SkyCoord {
         self.dec.to_radians()
     }
 
-    /// Galactic latitude b in degrees [-90, 90].
+    /// Galactic latitude b in degrees `[-90, 90]`.
     ///
     /// Uses the standard ICRS → Galactic transformation with the NGP at
     /// (ra, dec) = (192.85948°, 27.12825°) and l_NCP = 122.93192°.
@@ -60,6 +63,7 @@ impl SkyCoord {
 pub struct Band(pub String);
 
 impl Band {
+    /// Construct a photometric band label (e.g. `"g"`, `"ztfr"`, `"F062"`).
     pub fn new(name: &str) -> Self {
         Self(name.to_string())
     }
@@ -71,20 +75,32 @@ impl fmt::Display for Band {
     }
 }
 
-/// Classification of transient type.
+/// Astrophysical classification of a simulated transient population.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TransientType {
+    /// Neutron-star merger kilonova powered by r-process radioactive decay.
     Kilonova,
+    /// Thermonuclear Type Ia supernova (cosmological standardizable candle).
     SupernovaIa,
+    /// Hydrogen-rich core-collapse Type II supernova.
     SupernovaII,
+    /// Stripped-envelope core-collapse Type Ib/c supernova.
     SupernovaIbc,
+    /// Type IIb supernova with an early shock-cooling flash from an extended low-mass envelope.
     SupernovaIIb,
+    /// Subluminous Type Iax thermonuclear white-dwarf deflagration transient.
     SupernovaIax,
+    /// Core-collapse or stripped supernova powered by ejecta-CSM shock interaction.
     CsmInteraction,
+    /// Relativistic cocoon shock-cooling emission following a choked or emerging jet.
     ShockedCocoon,
+    /// Tidal disruption event of a star by a massive black hole.
     Tde,
+    /// Fast blue optical transient evolving on ~1–5 day timescales.
     Fbot,
+    /// Relativistic jet synchrotron afterglow (e.g. short/long GRB).
     Afterglow,
+    /// User-defined or arbitrary custom transient population.
     Custom,
 }
 
@@ -107,11 +123,14 @@ impl fmt::Display for TransientType {
     }
 }
 
-/// Flat LCDM cosmology parameters.
+/// Flat LCDM cosmology parameters (defaults to Planck 2018: H0=67.4 km/s/Mpc, Ωm=0.315, ΩΛ=0.685).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Cosmology {
+    /// Dimensionless Hubble constant h = H0 / (100 km/s/Mpc).
     pub h: f64,
+    /// Present-day total matter density parameter Ω_m.
     pub omega_m: f64,
+    /// Present-day dark energy density parameter Ω_Λ (= 1 - Ω_m for flat geometry).
     pub omega_lambda: f64,
 }
 

@@ -23,6 +23,7 @@ pub trait Sed {
 /// Planck blackbody at a fixed temperature.
 #[derive(Clone, Debug)]
 pub struct BlackbodySed {
+    /// Blackbody photospheric temperature in Kelvin.
     pub temperature_k: f64,
 }
 
@@ -42,6 +43,7 @@ impl Sed for BlackbodySed {
 /// Power-law SED: F_nu proportional to nu^alpha.
 #[derive(Clone, Debug)]
 pub struct PowerLawSed {
+    /// Spectral index `α` in `F_ν ∝ ν^α`.
     pub spectral_index: f64,
 }
 

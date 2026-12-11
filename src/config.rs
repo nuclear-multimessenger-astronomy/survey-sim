@@ -59,6 +59,7 @@ impl Default for DetectionConfig {
 /// Population configuration for a single transient type.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PopulationConfig {
+    /// Astrophysical transient class represented by this population.
     pub transient_type: TransientType,
     /// Volumetric rate in Gpc^-3 yr^-1.
     pub rate: f64,

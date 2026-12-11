@@ -33,8 +33,16 @@ survey = SurveyStore.from_argus([
     "argussim_hpx_6132.parquet",
 ])
 
-# ZTF from HDF5
+# ZTF from BOOM monthly HDF5 files (with 64-quadrant depth & liveness imputation)
+survey = SurveyStore.from_ztf_boom(h5_paths, program_ids=[1, 2])
+# Or auto-download from Hugging Face via top-level helper:
+from survey_sim import load_ztf_survey
+survey = load_ztf_survey(start="201803", end="202103")
+
+# ZTF from IRSA HDF5 or CSV, or direct NumPy arrays
+survey = SurveyStore.from_ztf_hdf5(h5_paths)
 survey = SurveyStore.from_ztf("ztf_fields.hdf5")
+survey = SurveyStore.from_arrays(mjd, ra, dec, depth, bands)
 ```
 
 ---
@@ -78,6 +86,26 @@ FixedBu2026KilonovaPopulation(
 ```
 
 All ejecta parameters are required positional arguments.
+
+### `FixedMetzgerKilonovaPopulation`
+
+```python
+FixedMetzgerKilonovaPopulation(mej, vej, kappa, rate=1000.0, z_max=0.3)
+```
+
+Fixed `(mej, vej, kappa)` 1-zone [Metzger (2017)](https://ui.adsabs.harvard.edu/abs/2017LRR....20....3M/abstract) kilonova population.
+
+### `FbotPopulation`
+
+```python
+FbotPopulation(rate=65.0, z_max=0.3, peak_abs_mag=-18.7)
+```
+
+### `AfterglowPopulation`, `OnAxisGrbPopulation`, `OffAxisGrbPopulation`
+
+- `AfterglowPopulation(rate=1.0, z_max=1.0, peak_abs_mag=-22.0)` — parametric GRB optical afterglows
+- `OnAxisGrbPopulation(csv_path, rate=1.3, z_max=6.0, fixed_coord=None)` — optically eligible (`detectable=true`) on-axis GRBs
+- `OffAxisGrbPopulation(csv_path, rate=800.0, z_max=1.0)` — orphan afterglows drawn with volumetric redshift and `theta_v > theta_j`
 
 ### `SupernovaIaPopulation`
 
@@ -194,6 +222,11 @@ FiestaKNModel(survey="lsst")  # LSST filters ("lsstu", "lsstg", ...)
 
 Two-component kilonova neural network surrogate model via fiestaEM/JAX. Pass `survey="ztf"` or `survey="lsst"` to automatically configure instrument filter passbands.
 
+### `FiestaAfterglowModel` & `FiestaSALT3Model`
+
+- `FiestaAfterglowModel(survey="ztf", max_phase_days=100.0)` — CVAE GRB afterglow surrogate via fiestaEM/JAX (`batch_evaluate_arrays` + Rust parallel interpolation)
+- `FiestaSALT3Model(survey="ztf", max_phase_days=70.0)` — SALT3 Type Ia model binned by `round(z, 2)` with Tripp (1998) standardization
+
 ### `FiestaShockCoolingModel`
 
 ```python
@@ -280,9 +313,17 @@ SimulationPipeline(
 | `n_transients` | int | 100000 | Number of transients per population |
 | `seed` | int | 42 | RNG seed for reproducibility |
 
-#### `run() -> SimulationResult`
+#### `run(include_undetected=False) -> SimulationResult`
 
 Execute the 3-phase pipeline. Returns a `SimulationResult`.
+
+#### `run_multi(criteria, include_undetected=False) -> dict[str, SimulationResult] | list[SimulationResult]`
+
+Evaluate up to 128 `DetectionCriteria` regimes in one shared Phase 0/1/2 pass with `0`-ULP parity to separate `run()` calls.
+
+### `RateSummary` attributes (selected)
+
+`transient_type`, `volumetric_rate`, `detections_per_year`, `detections_total`, `overall_efficiency`, `n_simulated`, `n_detected`, `z_max`, `survey_omega_sr`, `survey_duration_years`, `effective_vt_gpc3_yr`, plus `.upper_limit(confidence_level=0.90, n_observed=0)` (exact Garwood Poisson upper limit).
 
 ### `SimulationResult`
 

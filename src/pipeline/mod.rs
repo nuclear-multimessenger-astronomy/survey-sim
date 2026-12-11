@@ -81,6 +81,7 @@ impl std::fmt::Display for SimulationResult {
 }
 
 impl SimulationPipeline {
+    /// Create a 3-phase Monte Carlo simulation pipeline for `n_transients` per population using `seed`.
     pub fn new(
         survey: SurveyStore,
         criteria: DetectionCriteria,
@@ -102,30 +103,36 @@ impl SimulationPipeline {
         }
     }
 
+    /// Attach a 2D/3D HEALPix gravitational-wave localization skymap to override sky/distance draws.
     pub fn with_skymap(mut self, skymap: Skymap) -> Self {
         self.skymap = Some(skymap);
         self
     }
 
+    /// Fix the explosion/trigger epoch for all simulated transients to `trigger_mjd` (MJD).
     pub fn with_trigger_mjd(mut self, trigger_mjd: f64) -> Self {
         self.trigger_mjd = Some(trigger_mjd);
         self
     }
 
+    /// Extend explosion times to `[survey.mjd_min - padding_days, survey.mjd_max]` (non-negative days).
     pub fn with_pre_survey_padding_days(mut self, padding_days: f64) -> Self {
         self.pre_survey_padding_days = padding_days.max(0.0);
         self
     }
 
+    /// Append a transient population generator keyed by its default `TransientType` name.
     pub fn add_population(&mut self, pop: Box<dyn PopulationGenerator>) {
         self.populations.push(pop);
     }
 
+    /// Append a population generator under a custom `label` (matched against `models` keys).
     pub fn add_labeled_population(&mut self, label: &str, pop: Box<dyn PopulationGenerator>) {
         self.populations
             .push(Box::new(TransientPopulation::new(label, pop)));
     }
 
+    /// Register a light-curve model under `name` (matching a population label or `TransientType` name).
     pub fn add_model(&mut self, name: &str, model: Box<dyn LightcurveModel>) {
         self.models.insert(name.to_string(), model);
     }

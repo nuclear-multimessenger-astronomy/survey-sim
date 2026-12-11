@@ -83,6 +83,7 @@ pub struct ZtfLoader {
 }
 
 impl ZtfLoader {
+    /// Construct a ZTF CSV pointing loader reading from `csv_path`.
     pub fn new(csv_path: &str) -> Self {
         Self {
             csv_path: csv_path.to_string(),
@@ -168,6 +169,7 @@ pub struct ZtfHdf5Loader {
 }
 
 impl ZtfHdf5Loader {
+    /// Construct a loader across one or more IRSA per-year ZTF HDF5 pointing files.
     pub fn new(paths: &[&str]) -> Self {
         Self {
             h5_paths: paths.iter().map(|s| s.to_string()).collect(),
@@ -175,6 +177,7 @@ impl ZtfHdf5Loader {
         }
     }
 
+    /// Filter exposures/quadrants to the specified ZTF `programid` values (e.g. `1` = MSIP public, `2` = partnership).
     pub fn with_program_ids(mut self, program_ids: Vec<i8>) -> Self {
         self.program_ids = Some(program_ids);
         self
@@ -260,6 +263,7 @@ impl ZtfHdf5Loader {
         (observations, quadrants)
     }
 
+    /// Load per-exposure observations alongside per-exposure 64-quadrant 5σ depth arrays (`0.0` = missing `rcid`).
     pub fn load_with_quadrants(&self) -> Result<(Vec<SurveyObservation>, Vec<[f32; 64]>)> {
         let file_results: Vec<std::result::Result<Vec<ZtfCcdObs>, String>> = self
             .h5_paths
@@ -354,6 +358,7 @@ pub struct ZtfBoomLoader {
 }
 
 impl ZtfBoomLoader {
+    /// Construct a loader across one or more BOOM-pipeline monthly ZTF HDF5 files.
     pub fn new(paths: &[&str]) -> Self {
         Self {
             h5_paths: paths.iter().map(|s| s.to_string()).collect(),
@@ -696,6 +701,7 @@ impl ZtfBoomLoader {
     }
 
     /// Load aggregated exposures alongside their compact `[f32; 64]` per-quadrant `diffmaglim` table.
+    /// Load per-exposure observations alongside per-exposure 64-quadrant 5σ depth arrays (`0.0` = missing `rcid`).
     pub fn load_with_quadrants(&self) -> Result<(Vec<SurveyObservation>, Vec<[f32; 64]>)> {
         let cache_path = self.cache_path();
         if let Some(ref cp) = cache_path {

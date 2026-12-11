@@ -43,6 +43,7 @@ class FiestaSALT3Model:
     apply_host_extinction = False
 
     def __init__(self, survey=None, filters=None, band_map=None, times_grid=None, max_phase_days=70.0):
+        """Initialize SALT3 filter passbands, rest-frame time grid, and per-redshift model cache."""
         from survey_sim.survey_config import resolve_band_map
         band_map = resolve_band_map(survey=survey, band_map=band_map, filters=filters, default_survey="ztf")
         self.band_map = band_map

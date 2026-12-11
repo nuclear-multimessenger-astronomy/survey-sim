@@ -1,3 +1,5 @@
+//! HEALPix sky indexing and exact ZTF 64-quadrant focal-plane chip-gap geometry.
+
 use std::collections::HashMap;
 
 use crate::types::SkyCoord;
@@ -6,12 +8,15 @@ use crate::types::SkyCoord;
 /// corners of the ZTF camera (`max sqrt(xi^2 + eta^2) ≈ 5.23 deg`; Bellm et al. 2019, Table 1).
 pub const ZTF_CIRCUMSCRIBED_RADIUS_DEG: f64 = 5.40;
 
-/// ZTF 4x4 CCD pitch and active quadrant dimensions in tangent-plane degrees
-/// (Bellm et al. 2019, PASP 131, 018002, Table 1; Masci et al. 2019, PASP 131, 018003, Fig. 1:
-/// 16 e2v CCD231-C6 6144x6160 detectors at 1.012"/pix, ~47 deg^2 active area across 64 quadrants).
+/// ZTF 4x4 CCD center-to-center spacing along the east-west (`ξ`) tangent axis in degrees
+/// ([Bellm et al. 2019, PASP 131, 018002](https://ui.adsabs.harvard.edu/abs/2019PASP..131a8002B/abstract), Table 1).
 pub const ZTF_CCD_PITCH_XI_DEG: f64 = 1.860;
+/// ZTF 4x4 CCD center-to-center spacing along the north-south (`η`) tangent axis in degrees
+/// ([Masci et al. 2019, PASP 131, 018003](https://ui.adsabs.harvard.edu/abs/2019PASP..131a8003M/abstract), Fig. 1).
 pub const ZTF_CCD_PITCH_ETA_DEG: f64 = 1.916;
+/// Active silicon width of a single ZTF readout quadrant (`ξ` axis) in degrees (`~0.856 deg`).
 pub const ZTF_QUAD_WIDTH_XI_DEG: f64 = 0.856;
+/// Active silicon height of a single ZTF readout quadrant (`η` axis) in degrees (`~0.858 deg`).
 pub const ZTF_QUAD_HEIGHT_ETA_DEG: f64 = 0.858;
 
 /// Map a sky position `target` onto the ZTF 16-CCD / 64-readout-channel (`rcid = 0..63`)

@@ -279,10 +279,15 @@ fn log_lg_min(m_limit: f64, mu: f64, k_corr: f64) -> f64 {
 /// Survey parameters for TDE rate computation.
 #[derive(Clone, Debug)]
 pub struct TdeRateSurvey {
+    /// Human-readable survey or filter tier identifier (e.g. `"Rubin (LSST)"`).
     pub name: String,
+    /// Effective survey sky area in square degrees.
     pub area_deg2: f64,
+    /// Primary bandpass filter configuration used for K-corrections and magnitude limits.
     pub best_filter: BandConfig,
+    /// Effective peak detection threshold in AB magnitudes (e.g. single-visit 5σ depth minus classification margin).
     pub m_limit: f64,
+    /// Whether the survey takes time-domain light curves (if true, survey duration is scaled by `1 / (1 + z)` dilation).
     pub is_time_domain: bool,
     /// Fraction of the year the survey actively observes (e.g., 0.5 for DDFs).
     pub seasonal_coverage: f64,

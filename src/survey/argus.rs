@@ -28,6 +28,7 @@ pub struct ArgusLoader {
 }
 
 impl ArgusLoader {
+    /// Construct an Argus Array parquet loader for `parquet_paths` and photometric `band`.
     pub fn new(parquet_paths: Vec<String>, band: &str) -> Self {
         Self {
             parquet_paths,
@@ -36,6 +37,7 @@ impl ArgusLoader {
         }
     }
 
+    /// Enable co-adding consecutive sub-exposures within each `window_s`-second bin.
     pub fn with_stacking(mut self, window_s: f64) -> Self {
         self.stack_window_s = Some(window_s);
         self

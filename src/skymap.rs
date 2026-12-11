@@ -186,8 +186,10 @@ pub fn bayestar_conditional_cdf(d_max: f64, mu: f64, sigma: f64) -> f64 {
 /// Errors from skymap operations.
 #[derive(Error, Debug)]
 pub enum SkymapError {
+    /// HDF5 file open or dataset read error.
     #[error("HDF5 error: {0}")]
     Hdf5(#[from] hdf5::Error),
+    /// Invalid NSIDE or mismatched `PROB`/`DIST*` dataset dimensions.
     #[error("Invalid skymap: {0}")]
     Invalid(String),
 }
@@ -318,6 +320,11 @@ impl Skymap {
         nested::hash(self.depth, ra_deg.to_radians(), dec_deg.to_radians()) as usize
     }
 
+    /// Override `instances` sky coordinates and luminosity distances by sampling the 2D/3D skymap posterior.
+    ///
+    /// Draws HEALPix pixels proportional to `PROB`, randomizes positions uniformly within the pixel area,
+    /// and (when 3D distance layers are present) samples `r` from the BAYESTAR `r^2 * N(r; DISTMU, DISTSIGMA)`
+    /// ansatz ([Singer et al. 2016](https://ui.adsabs.harvard.edu/abs/2016ApJ...829L..15S/abstract)), inverting `Cosmology` to set `z`.
     pub fn place_instances(
         &self,
         instances: &mut [TransientInstance],
